@@ -26,6 +26,8 @@ a = Analysis(
         'numpy',
         'yt_dlp',
         'mutagen',
+        'PyQt6.QtMultimedia',
+        'PyQt6.QtSvg',
     ],
     hookspath=[],
     hooksconfig={},
