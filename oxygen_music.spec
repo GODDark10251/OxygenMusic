@@ -1,16 +1,32 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
 
 block_cipher = None
+
+binaries = []
+for _exe in ('ffmpeg.exe', 'ffprobe.exe'):
+    if os.path.exists(_exe):
+        binaries.append((_exe, '.'))
+
+datas = [
+    ('oxygenmusic.svg', '.'),
+    ('oxygencloud_server.py', '.'),
+]
+if os.path.exists('oxygenmusic.ico'):
+    datas.append(('oxygenmusic.ico', '.'))
 
 a = Analysis(
     ['oxygen_music.py'],
     pathex=[],
-    binaries=[],
-    datas=[
-        ('oxygenmusic.svg', '.'),
-        ('oxygencloud_server.py', '.'),
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=[
+        'oxygencloud_server',
+        'scipy.special.cython_special',
+        'numpy',
+        'yt_dlp',
+        'mutagen',
     ],
-    hiddenimports=['oxygencloud_server', 'scipy.special.cython_special', 'numpy', 'yt_dlp'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -34,11 +50,12 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     runtime_tmpdir=None,
-    console=False,  # Hides the black terminal window on Windows for a clean GUI app experience
+    console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_env=None,
+    icon='oxygenmusic.ico' if os.path.exists('oxygenmusic.ico') else None,
 )

@@ -9,6 +9,7 @@ import uuid
 import random
 import hashlib
 import secrets
+import shutil
 from urllib.parse import urlencode, quote
 import glob
 import math
@@ -20,12 +21,51 @@ import warnings
 from pathlib import Path
 from io import BytesIO
 
-# Suppress stderr to keep terminal clean
-try:
-    null_fd = os.open(os.devnull, os.O_RDWR)
-    os.dup2(null_fd, 2)
-except Exception:
-    pass
+IS_WINDOWS = sys.platform == "win32"
+
+# Suppress stderr on POSIX terminals while keeping PyInstaller --noconsole stdio valid
+if IS_WINDOWS:
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8", errors="ignore")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8", errors="ignore")
+else:
+    try:
+        null_fd = os.open(os.devnull, os.O_RDWR)
+        os.dup2(null_fd, 2)
+    except Exception:
+        pass
+
+if getattr(sys, "frozen", False):
+    for _bdir in (getattr(sys, "_MEIPASS", ""), os.path.dirname(os.path.abspath(sys.executable))):
+        if _bdir and os.path.isdir(_bdir):
+            if _bdir not in sys.path:
+                sys.path.insert(0, _bdir)
+            os.environ["PATH"] = _bdir + os.pathsep + os.environ.get("PATH", "")
+
+def _subproc_run_kwargs() -> dict:
+    if IS_WINDOWS:
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+def _subproc_popen_kwargs() -> dict:
+    if IS_WINDOWS:
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {"start_new_session": True}
+
+def _kill_proc(proc) -> None:
+    if not proc:
+        return
+    try:
+        if not IS_WINDOWS and hasattr(os, "killpg") and hasattr(os, "getpgid"):
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        else:
+            proc.kill()
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
 
 warnings.filterwarnings("ignore")
 
@@ -1500,7 +1540,8 @@ class CoverArtWorker(QThread):
                     proc = subprocess.run(
                         ['ffmpeg', '-nostats', '-loglevel', 'quiet', '-i', self.source,
                          '-an', '-vcodec', 'png', '-frames:v', '1', '-f', 'image2pipe', '-'],
-                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=4
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=4,
+                        **_subproc_run_kwargs()
                     )
                     if proc.returncode == 0 and proc.stdout:
                         cand = QImage.fromData(proc.stdout)
@@ -1523,11 +1564,7 @@ class AudioAnalysisWorker(QThread):
 
     def stop(self):
         self._is_stopped = True
-        if self.proc:
-            try:
-                os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
-            except Exception:
-                pass
+        _kill_proc(self.proc)
 
     def run(self):
         try:
@@ -1539,7 +1576,8 @@ class AudioAnalysisWorker(QThread):
                 '-t', '900', '-f', 'wav', '-ac', '1', '-ar', '16000', '-'
             ]
             self.proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                **_subproc_popen_kwargs()
             )
             raw_audio, _ = self.proc.communicate()
 
@@ -1863,8 +1901,12 @@ class DownloadWorker(QThread):
                 'outtmpl': output_template,
                 'quiet': True,
                 'no_warnings': True,
+                'windowsfilenames': IS_WINDOWS,
                 'postprocessors': [pp, {'key': 'FFmpegMetadata'}],
             }
+            ff_bin = shutil.which("ffmpeg")
+            if ff_bin:
+                ydl_opts['ffmpeg_location'] = os.path.dirname(ff_bin)
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(self.url, download=True)
                 filename = ydl.prepare_filename(info)
@@ -1906,7 +1948,10 @@ class DownloadWorker(QThread):
                 else:
                     cmd += ['-c:a', 'aac', '-b:a', '256k']
                 cmd.append(out_path)
-                proc = subprocess.run(cmd, timeout=60)
+                proc = subprocess.run(
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                    timeout=60, **_subproc_run_kwargs()
+                )
                 if proc.returncode == 0 and os.path.exists(out_path):
                     try:
                         os.remove(tmp_src)
@@ -3378,11 +3423,7 @@ class EqRenderWorker(QThread):
 
     def stop(self):
         self._stopped = True
-        if self.proc:
-            try:
-                os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
-            except Exception:
-                pass
+        _kill_proc(self.proc)
 
     @staticmethod
     def build_filter(gains, safe: bool = False) -> str:
@@ -3410,7 +3451,7 @@ class EqRenderWorker(QThread):
                 cmd = ['ffmpeg', '-y', '-nostats', '-loglevel', 'error', '-i', self.source, '-vn',
                        '-af', self.build_filter(self.gains, safe), '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', str(out)]
                 self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                             stdin=subprocess.DEVNULL, start_new_session=True)
+                                             stdin=subprocess.DEVNULL, **_subproc_popen_kwargs())
                 self.proc.wait()
                 if self._stopped or self.proc.returncode == 0:
                     break
@@ -6976,7 +7017,8 @@ class LyricsWorker(QThread):
                 try:
                     proc = subprocess.run(
                         ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", self.source_uri],
-                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=4
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=4,
+                        **_subproc_run_kwargs()
                     )
                     if proc.returncode == 0 and proc.stdout:
                         fmt = (json.loads(proc.stdout.decode("utf-8", errors="ignore")).get("format") or {})
@@ -11109,6 +11151,12 @@ class OxygenMusic(QMainWindow):
             item.setHidden(text.lower() not in (item.data(Qt.ItemDataRole.ToolTipRole) or item.text()).lower())
 
 if __name__ == "__main__":
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("OxygenMusic.Desktop.Player.2")
+        except Exception:
+            pass
     app = QApplication(sys.argv)
     app.setApplicationName("oxygenmusic")
     app.setApplicationDisplayName("OxygenMusic")

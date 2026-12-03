@@ -35,3 +35,8 @@ git clone https://github.com/GODDark10251/OxygenMusic.git
 cd OxygenMusic
 makepkg -si
 ```
+
+## Windows (`.exe`)
+
+- **Pre-built executable:** Download `OxygenMusic-<version>-Windows.zip` from the [GitHub Releases](https://github.com/GODDark10251/OxygenMusic/releases) page (built automatically by [build_windows.yml](.github/workflows/build_windows.yml) with bundled `ffmpeg.exe` and `ffprobe.exe`).
+- **Build locally on Windows:** Run `build_windows.bat` (or `pip install pyinstaller -r requirements.txt && pyinstaller --noconfirm oxygen_music.spec`) to generate `dist\OxygenMusic.exe`.

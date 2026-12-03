@@ -3,6 +3,9 @@ __pycache__/
 *$py.class
 build/
 dist/
+release_folder/
+ffmpeg.exe
+ffprobe.exe
 .venv/
 venv/
 .DS_Store

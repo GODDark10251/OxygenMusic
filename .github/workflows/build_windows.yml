@@ -1,6 +1,7 @@
 name: Build Windows Release
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - 'v*'
@@ -18,28 +19,58 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
-        python-version: '3.10'
+        python-version: '3.11'
 
     - name: Install Dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install pyinstaller numpy scipy requests yt-dlp PyQt6 mutagen
+        pip install pyinstaller -r requirements.txt
+
+    - name: Download Bundled FFmpeg for Windows
+      shell: pwsh
+      run: |
+        try {
+          $url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+          Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip -UseBasicParsing
+          Expand-Archive -Path ffmpeg.zip -DestinationPath ffmpeg_tmp -Force
+          $ff = Get-ChildItem -Path ffmpeg_tmp -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          $fp = Get-ChildItem -Path ffmpeg_tmp -Recurse -Filter ffprobe.exe | Select-Object -First 1
+          if ($ff) { Copy-Item $ff.FullName -Destination "ffmpeg.exe" -Force }
+          if ($fp) { Copy-Item $fp.FullName -Destination "ffprobe.exe" -Force }
+          Remove-Item -Recurse -Force ffmpeg.zip, ffmpeg_tmp -ErrorAction SilentlyContinue
+        } catch {
+          Write-Warning "Could not download bundled ffmpeg: $_"
+        }
 
     - name: Build Executable with PyInstaller
       run: |
-        pyinstaller --noconsole --onefile --name "OxygenMusic" --add-data "oxygencloud_server.py;." --hidden-import oxygencloud_server oxygen_music.py
+        pyinstaller --noconfirm oxygen_music.spec
 
-    - name: Create Release Archive
+    - name: Package Windows Zip
+      shell: pwsh
       run: |
-        mkdir release_folder
-        copy dist\OxygenMusic.exe release_folder\
-        copy oxygen_music.py release_folder\
-        copy oxygencloud_server.py release_folder\
-        Compress-Archive -Path release_folder\* -DestinationPath OxygenMusic-${{ github.ref_name }}-Windows.zip
+        $ver = "${{ github.ref_name }}"
+        if (-not $ver -or $ver -eq "main") { $ver = "v2.0.0-dev" }
+        New-Item -ItemType Directory -Force -Path release_folder | Out-Null
+        Copy-Item "dist\OxygenMusic.exe" "release_folder\OxygenMusic.exe" -Force
+        Copy-Item "oxygen_music.py" "release_folder\oxygen_music.py" -Force
+        Copy-Item "oxygencloud_server.py" "release_folder\oxygencloud_server.py" -Force
+        $zip = "OxygenMusic-$ver-Windows.zip"
+        Compress-Archive -Path release_folder\* -DestinationPath $zip -Force
+        echo "ZIP_NAME=$zip" >> $env:GITHUB_ENV
+
+    - name: Upload Windows Build Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: OxygenMusic-Windows-exe
+        path: |
+          dist/OxygenMusic.exe
+          ${{ env.ZIP_NAME }}
 
     - name: Release to GitHub
-      uses: softprops/action-gh-release@v1
+      if: startsWith(github.ref, 'refs/tags/v')
+      uses: softprops/action-gh-release@v2
       with:
-        files: OxygenMusic-${{ github.ref_name }}-Windows.zip
+        files: ${{ env.ZIP_NAME }}
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
