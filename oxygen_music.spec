@@ -8,8 +8,9 @@ a = Analysis(
     binaries=[],
     datas=[
         ('oxygenmusic.svg', '.'),
+        ('oxygencloud_server.py', '.'),
     ],
-    hiddenimports=['scipy.special.cython_special', 'numpy', 'yt_dlp'],
+    hiddenimports=['oxygencloud_server', 'scipy.special.cython_special', 'numpy', 'yt_dlp'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

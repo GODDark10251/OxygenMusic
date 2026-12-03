@@ -1,29 +1,37 @@
-# 🎵 OxygenMusic
+# OxygenMusic
 
-A high-performance, lightweight native Linux music player designed for Arch Linux and custom tiling window managers (like Hyprland and Caelestia Shell), featuring an iOS 27 "Liquid Glass" aesthetic, real-time spatial visualizers, and online streaming.
-
----
-
-## ✨ Core Features
-
-- **iOS 27 Liquid Glass UI:** Frosted glass aesthetics, dynamic blur boundaries, and a sleek modern layout.
-- **120Hz Spatial Visualizer:** Non-blocking multithreaded fast Fourier transform (FFT) powered by SciPy and NumPy for real-time reactive audio spectrums.
-- **Online Search & Streaming:** Direct search and lightning-fast streaming/downloading of tracks directly inside the app.
-- **Dark/Light Mode Shortcut:** Instantly toggle between dark and light themes using **`Ctrl+T`**.
-- **Auto-Play & Queue Management:** Continuous track progression for both local audio libraries and downloaded streaming searches.
-- **MPRIS v2 D-Bus Integration:** Full desktop shell integration allowing global media keys (`playerctl`) to control playback seamlessly.
-- **Custom Minimalist Branding:** Programmatically styled dark and red desktop application and system tray icon.
+A native Linux desktop music player built with PyQt6 for Arch / CachyOS and modern Wayland compositors (Hyprland / end4 / Quickshell), featuring **ColorOS 17 Liquid Glass** aesthetics, a built-in **OxygenCloud** local & LAN media server, synced multi-source lyrics, curated Tamil playlists & artists, real-time spatial audio visualizers, and high-bitrate streaming & downloads.
 
 ---
 
-## 📦 Installation on Arch Linux
+## Core Features
 
-You can easily build and install OxygenMusic directly from source using `makepkg`:
+- **ColorOS 17 Liquid Glass Spatial UI:** Smooth translucent glass surfaces, fluid sliding animations, dynamic album-art color tinting, full-size album artwork framing, and a custom minimalist `OxygenMusic` emblem.
+- **Built-in OxygenCloud Server (`oxygencloud_server.py`):** Automatic Subsonic-compatible local & LAN HTTP cloud server with artwork fetching, library rescanning, favorites sync, and track streaming.
+- **Collection View for Playlists, Artists & Singers:** Opening any Home mix, artist, playback singer, or search opens cleanly inside the dedicated collection view (`DetailPage`) with header artwork, Play/Shuffle/Queue controls, and up to 35+ online tracks.
+- **Online Streaming & 320 kbps MP3 / FLAC Downloads:** Search and stream directly from YouTube Music, SoundCloud, and Internet Archive FLAC, or save tracks locally at up to 320 kbps MP3 / lossless FLAC.
+- **Synced Lyrics Engine:** Fetches time-synced LRC & plain lyrics online (with automatic instrumental detection for funk/phonk tracks) rendered in a smooth interactive Now Playing view.
+- **Real-time Audio Visualizer:** Low-overhead FFT spectrum visualizer reactive to live playback.
+- **MPRIS v2 D-Bus Integration:** Full media-key, desktop widget (`playerctl`, Quickshell / end4, Waybar), artwork URI, and track metadata broadcast on Linux.
+- **Dark / Light Theme Toggle:** Press **`Ctrl+T`** to switch themes anytime.
+
+---
+
+## Running from Source
 
 ```bash
-# 1. Clone the repository
-git clone [https://github.com/GODDark10251/OxygenMusic.git](https://github.com/GODDark10251/OxygenMusic.git)
+git clone https://github.com/GODDark10251/OxygenMusic.git
 cd OxygenMusic
+pip install -r requirements.txt
+python3 oxygen_music.py
+```
 
-# 2. Build and install the Arch package
+`ffmpeg` is required on `PATH` for MP3/FLAC conversion and audio decoding (`yt-dlp`).
+
+## Installation on Arch Linux / CachyOS
+
+```bash
+git clone https://github.com/GODDark10251/OxygenMusic.git
+cd OxygenMusic
 makepkg -si
+```

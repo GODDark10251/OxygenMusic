@@ -23,22 +23,23 @@ jobs:
     - name: Install Dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install pyinstaller numpy scipy requests yt-dlp PyQt6
+        pip install pyinstaller numpy scipy requests yt-dlp PyQt6 mutagen
 
     - name: Build Executable with PyInstaller
       run: |
-        pyinstaller --noconsole --onefile --name "OxygenMusic" oxygen_music.py
+        pyinstaller --noconsole --onefile --name "OxygenMusic" --add-data "oxygencloud_server.py;." --hidden-import oxygencloud_server oxygen_music.py
 
     - name: Create Release Archive
       run: |
         mkdir release_folder
         copy dist\OxygenMusic.exe release_folder\
         copy oxygen_music.py release_folder\
-        Compress-Archive -Path release_folder\* -DestinationPath OxygenMusic-v1.0.2-Windows.zip
+        copy oxygencloud_server.py release_folder\
+        Compress-Archive -Path release_folder\* -DestinationPath OxygenMusic-${{ github.ref_name }}-Windows.zip
 
     - name: Release to GitHub
       uses: softprops/action-gh-release@v1
       with:
-        files: OxygenMusic-v1.0.2-Windows.zip
+        files: OxygenMusic-${{ github.ref_name }}-Windows.zip
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

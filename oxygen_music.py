@@ -1,11 +1,15 @@
+#!/usr/bin/env python3
 import os
 import sys
 import re
 import json
-import bisect
 import time
-from urllib.parse import quote_plus
-from difflib import SequenceMatcher
+import html
+import uuid
+import random
+import hashlib
+import secrets
+from urllib.parse import urlencode, quote
 import glob
 import math
 import signal
@@ -29,29 +33,44 @@ import numpy as np
 from scipy.io import wavfile
 import requests
 
+try:
+    _SCRATCH_DIR = str(Path(__file__).resolve().parent)
+    if _SCRATCH_DIR not in sys.path:
+        sys.path.insert(0, _SCRATCH_DIR)
+    import oxygencloud_server
+    HAS_CLOUD = True
+except Exception:
+    oxygencloud_server = None
+    HAS_CLOUD = False
+
 from PyQt6.QtCore import (
-    Qt, QUrl, QTimer, QThread, pyqtSignal, QRectF, QPointF, QPropertyAnimation, QEasingCurve,
-    QVariantAnimation
+    Qt, QUrl, QTimer, QThread, pyqtSignal, pyqtProperty, pyqtClassInfo, pyqtSlot, QRectF, QPointF, QPropertyAnimation, QEasingCurve,
+    QVariantAnimation, QObject, QThreadPool, QRunnable, QSize, QRect, QPoint, QEvent
 )
 from PyQt6.QtGui import (
     QColor, QPainter, QBrush, QPen, QLinearGradient, QRadialGradient, 
-    QFont, QFontMetrics, QPainterPath, QIcon, QShortcut, QKeySequence, QPixmap, QAction, QImage, QDesktopServices
+    QFont, QFontMetrics, QPainterPath, QIcon, QShortcut, QKeySequence, QPixmap, QAction, QImage,
+    QCursor, QConicalGradient
 )
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QSlider, QListWidget, QListWidgetItem,
     QLineEdit, QFileDialog, QSplitter, QMessageBox, QFrame,
-    QStackedWidget, QAbstractButton, QSystemTrayIcon, QMenu, QInputDialog, QDialog, QPlainTextEdit
+    QStackedWidget, QAbstractButton, QSystemTrayIcon, QMenu, QInputDialog, QDialog,
+    QTabWidget, QCheckBox, QComboBox, QFontComboBox, QColorDialog, QStyledItemDelegate, QStyle, QListView,
+    QAbstractItemView, QTableWidget, QTableWidgetItem, QHeaderView, QScrollArea, QSizePolicy, QGridLayout,
+    QGraphicsOpacityEffect, QStylePainter, QStyleOptionButton, QSpacerItem
 )
-from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
+from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
 
-# MPRIS D-Bus Linux Desktop Integration
+# MPRIS D-Bus Linux Desktop Integration (exact D-Bus types via dbus-python + Qt's GLib dispatcher)
 try:
-    from PyQt6.QtDBus import (
-        QDBusConnection, QDBusAbstractAdaptor, pyqtSlot, QDBusMessage, QDBusVariant
-    )
+    import dbus
+    import dbus.service
+    from dbus.mainloop.glib import DBusGMainLoop
+    DBusGMainLoop(set_as_default=True)
     HAS_DBUS = True
-except ImportError:
+except Exception:
     HAS_DBUS = False
 
 # -------------------------------------------------------------------------
@@ -61,6 +80,152 @@ APP_DIR = Path.home() / ".local" / "share" / "oxygenmusic"
 APP_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = APP_DIR / "library.db"
 
+# -------------------------------------------------------------------------
+# USER SETTINGS (themes, visualizer, equalizer, layout) - saved as JSON
+# -------------------------------------------------------------------------
+SETTINGS_PATH = APP_DIR / "settings.json"
+EQ_CACHE_DIR = APP_DIR / "eq_cache"
+COVER_DIR = APP_DIR / "covers"
+STREAM_CACHE_DIR = APP_DIR / "stream_cache"
+MPRIS_ART_DIR = APP_DIR / "mpris_art"
+MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
+
+EQ_BANDS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+EQ_BAND_LABELS = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"]
+EQ_PRESETS = {
+    "Flat":         [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "Bass Boost":   [6, 5, 4, 2, 0, 0, 0, 0, 0, 0],
+    "Treble Boost": [0, 0, 0, 0, 0, 1, 2, 4, 5, 6],
+    "Vocal":        [-2, -2, -1, 1, 3, 4, 3, 1, 0, -1],
+    "Rock":         [4, 3, 2, -1, -2, -1, 2, 3, 4, 4],
+    "Pop":          [-1, 1, 3, 4, 3, 0, -1, -1, 1, 2],
+    "Electronic":   [5, 4, 1, 0, -2, 2, 1, 2, 4, 5],
+    "Acoustic":     [3, 3, 2, 1, 2, 2, 3, 3, 2, 1],
+}
+ACCENT_PRESETS = [("Crimson", "#eb0029"), ("Rose", "#ff2d78"), ("Amber", "#ff9f0a"), ("Emerald", "#16c47f"),
+                  ("Ocean", "#0a84ff"), ("Violet", "#8e5cff")]
+DEFAULT_FONT = "-apple-system"
+
+DEFAULT_SETTINGS = {
+    "dark": True,
+    "accent": "#eb0029",
+    "font": "",                    # "" = default
+    "animated_backdrop": True,     # legacy (replaced by glass_fx)
+    "glass_fx": "full",            # full (60 fps) / balanced (30 fps) / off
+    "settings_version": 4,
+    "bg_video": False,             # disabled: song-synced backdrop replaces background video
+    "bg_video_file": "",
+    "bg_dim": 62,
+    "bg_video_offset": 0,
+    "show_center_cover": True,     # album cover in the middle of the visualizer
+    "dot_cursor": True,            # glowing accent-colored dot as the mouse pointer
+    "viz_style": "peaks",          # bars / wave / dots / peaks
+    "viz_color": "sync",           # sync / accent / rainbow / mono
+    "viz_gain": 1.0,
+    "eq_on": False,
+    "eq_gains": [0] * 10,
+    "eq_preset": "Flat",
+    "show_sidebar": True,
+    "show_search": True,
+    "show_visualizer": True,
+    "show_progress": True,
+    "show_title": True,
+    "show_volume": True,
+    "show_queue": False,
+    "dynamic_color": True,         # tint backdrop / headers from the album art
+    "play_white": True,            # Spotify-style white play button (off = accent colored)
+    "shuffle": False,
+    "repeat": "off",               # off / all / one
+    "server": {},                  # saved Navidrome / Jellyfin login (token only - the password is never stored)
+    "dl_format": "mp3_320",        # mp3_320 (320 kbps MP3 max) / flac (lossless 700+ kbps) / m4a
+}
+SETTINGS = json.loads(json.dumps(DEFAULT_SETTINGS))
+
+def load_settings():
+    try:
+        if SETTINGS_PATH.exists():
+            data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+            for k, v in data.items():
+                if k in DEFAULT_SETTINGS and type(v) == type(DEFAULT_SETTINGS[k]):
+                    SETTINGS[k] = v
+            if "glass_fx" not in data and data.get("animated_backdrop") is False:
+                SETTINGS["glass_fx"] = "off"          # keep the choice made with the old on/off switch
+    except Exception:
+        pass
+    g = SETTINGS.get("eq_gains")
+    if not (isinstance(g, list) and len(g) == 10 and all(isinstance(x, (int, float)) for x in g)):
+        SETTINGS["eq_gains"] = [0] * 10
+    if SETTINGS["viz_style"] not in ("bars", "wave", "dots", "peaks"):
+        SETTINGS["viz_style"] = "peaks"
+    if SETTINGS["viz_color"] not in ("sync", "accent", "rainbow", "mono"):
+        SETTINGS["viz_color"] = "sync"
+    migrated = False
+    if "data" in locals() and isinstance(data, dict):
+        ver = data.get("settings_version", 2)
+        if ver < 3 and SETTINGS["viz_color"] == "accent":
+            SETTINGS["viz_color"] = "sync"
+        if ver < 4 and SETTINGS["viz_style"] == "bars":
+            SETTINGS["viz_style"] = "peaks"
+        if ver < 5:
+            SETTINGS["show_center_cover"] = True
+            migrated = True
+    SETTINGS["bg_video"] = False
+    if SETTINGS["repeat"] not in ("off", "all", "one"):
+        SETTINGS["repeat"] = "off"
+    if SETTINGS["glass_fx"] not in ("full", "balanced", "off"):
+        SETTINGS["glass_fx"] = "full"
+    SETTINGS["bg_dim"] = max(0, min(95, int(SETTINGS["bg_dim"])))
+    SETTINGS["settings_version"] = 5
+    if migrated:
+        save_settings()
+
+def save_settings():
+    try:
+        SETTINGS_PATH.write_text(json.dumps(SETTINGS, indent=2), encoding="utf-8")
+        os.chmod(SETTINGS_PATH, 0o600)          # holds a server access token
+    except Exception:
+        pass
+
+# Live accent colour + font: every widget reads these when it paints / restyles
+ACCENT = QColor("#eb0029")
+FONT_FAMILY = DEFAULT_FONT
+
+def apply_global_style_settings():
+    global ACCENT, FONT_FAMILY
+    c = QColor(SETTINGS.get("accent", "#eb0029"))
+    ACCENT = c if c.isValid() else QColor("#eb0029")
+    FONT_FAMILY = SETTINGS.get("font") or DEFAULT_FONT
+
+def _with_alpha(c: QColor, a) -> QColor:
+    c = QColor(c)
+    c.setAlpha(max(0, min(255, int(a))))
+    return c
+
+def accent(a=255) -> QColor:
+    return _with_alpha(ACCENT, a)
+
+def accent_light(a=255) -> QColor:
+    r, g, b = ACCENT.red(), ACCENT.green(), ACCENT.blue()
+    return _with_alpha(QColor(int(r + (255 - r) * 0.38), int(g + (255 - g) * 0.38), int(b + (255 - b) * 0.38)), a)
+
+def accent_dark(a=255) -> QColor:
+    return _with_alpha(ACCENT.darker(125), a)
+
+def accent_shift(deg, a=255) -> QColor:
+    h, s, v, _ = ACCENT.getHsvF()
+    h = 0.0 if h < 0 else h
+    return _with_alpha(QColor.fromHsvF((h + deg / 360.0) % 1.0, s, v), a)
+
+def accent_hex() -> str:
+    return ACCENT.name()
+
+def accent_rgba(alpha: float) -> str:
+    return f"rgba({ACCENT.red()}, {ACCENT.green()}, {ACCENT.blue()}, {alpha})"
+
+def accent_light_rgba(alpha: float) -> str:
+    c = accent_light()
+    return f"rgba({c.red()}, {c.green()}, {c.blue()}, {alpha})"
+
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
@@ -68,224 +233,1284 @@ def init_db():
         CREATE TABLE IF NOT EXISTS songs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             title TEXT,
-            filepath TEXT UNIQUE
+            filepath TEXT UNIQUE,
+            liked INTEGER DEFAULT 0
         )
     """)
-    cur.execute("CREATE TABLE IF NOT EXISTS lyrics_cache (key TEXT PRIMARY KEY, data TEXT)")
-    cur.execute("CREATE TABLE IF NOT EXISTS imported_lyrics (key TEXT PRIMARY KEY, data TEXT)")
-    cur.execute("CREATE TABLE IF NOT EXISTS lyric_offsets (key TEXT PRIMARY KEY, offset_ms INTEGER)")
-    cur.execute("DELETE FROM lyrics_cache WHERE key NOT LIKE 'v4|%'")   # drop results from the old loose matcher
+    try:
+        cur.execute("ALTER TABLE songs ADD COLUMN liked INTEGER DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS liked_tracks (
+            track_key TEXT PRIMARY KEY,
+            title TEXT,
+            liked_at INTEGER
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS lyrics_offsets (
+            track_key TEXT PRIMARY KEY,
+            offset_ms INTEGER DEFAULT 0
+        )
+    """)
     conn.commit()
     conn.close()
 
 init_db()
 
+def get_lyrics_offset(track_key: str) -> int:
+    if not track_key:
+        return 0
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        row = conn.cursor().execute("SELECT offset_ms FROM lyrics_offsets WHERE track_key = ?", (track_key,)).fetchone()
+        conn.close()
+        return int(row[0]) if row and row[0] is not None else 0
+    except Exception:
+        return 0
+
+def set_lyrics_offset(track_key: str, offset_ms: int):
+    if not track_key:
+        return
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        if int(offset_ms) == 0:
+            conn.cursor().execute("DELETE FROM lyrics_offsets WHERE track_key = ?", (track_key,))
+        else:
+            conn.cursor().execute(
+                "INSERT OR REPLACE INTO lyrics_offsets (track_key, offset_ms) VALUES (?, ?)",
+                (track_key, int(offset_ms))
+            )
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+def is_local_track_liked(filepath: str) -> bool:
+    if not filepath:
+        return False
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        row = conn.cursor().execute("SELECT COALESCE(liked, 0) FROM songs WHERE filepath = ?", (filepath,)).fetchone()
+        conn.close()
+        return bool(row and row[0])
+    except Exception:
+        return False
+
+def set_local_track_liked(filepath: str, liked: bool):
+    if not filepath:
+        return
+    conn = sqlite3.connect(DB_PATH, timeout=5)
+    conn.cursor().execute("UPDATE songs SET liked = ? WHERE filepath = ?", (1 if liked else 0, filepath))
+    conn.commit()
+    conn.close()
+
+def is_stream_liked(track_key: str) -> bool:
+    if not track_key:
+        return False
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        row = conn.cursor().execute("SELECT 1 FROM liked_tracks WHERE track_key = ?", (track_key,)).fetchone()
+        conn.close()
+        return row is not None
+    except Exception:
+        return False
+
+def set_stream_liked(track_key: str, title: str, liked: bool):
+    if not track_key:
+        return
+    conn = sqlite3.connect(DB_PATH, timeout=5)
+    if liked:
+        conn.cursor().execute(
+            "INSERT OR REPLACE INTO liked_tracks (track_key, title, liked_at) VALUES (?, ?, ?)",
+            (track_key, title, int(time.time()))
+        )
+    else:
+        conn.cursor().execute("DELETE FROM liked_tracks WHERE track_key = ?", (track_key,))
+    conn.commit()
+    conn.close()
+
+def split_track_title(title: str):
+    t = re.sub(r'\(.*?\)|\[.*?\]|【.*?】', ' ', title)
+    t = re.split(r'\s*[|•]\s*', t)[0]
+    t = re.sub(
+        r'(?i)\b(official\s+(music\s+)?(video|audio|lyric\s+video)|lyric\s+video|lyrical\s+(video|song)?|'
+        r'video\s+song|audio\s+song|full\s+(video|song|audio)|promo(\s+song)?|teaser|lyrics?|'
+        r'visuali[sz]er|tamil|hindi|telugu|malayalam|kannada|4k|hd|hq)\b',
+        ' ', t,
+    )
+    t = re.sub(r'\s+', ' ', t).strip(' -–—')
+    artist, track = "", t
+    parts = re.split(r'\s[-–—]\s', t, maxsplit=1)
+    if len(parts) == 2:
+        artist, track = parts[0].strip(), parts[1].strip()
+    track = re.sub(r'(?i)\s+(ft\.?|feat\.?|featuring)\s+.*$', '', track).strip()
+    artist = re.sub(r'(?i)\s*-?\s*(topic|vevo)$', '', artist).lstrip('@').strip()
+    return artist, track
+
+
+def extract_title_hints(raw_title: str) -> list:
+    """Pull artist/composer/film tokens after `|` or inside brackets for lyrics scoring."""
+    noise = re.compile(
+        r'(?i)^(lyric\s+video|lyrical|video\s+song|audio\s+song|official|music\s+video|'
+        r'full\s+song|full\s+video|4k|hd|hq|tamil|hindi|telugu|malayalam|kannada)$'
+    )
+    parts = re.split(r'\s*[|•]\s*', raw_title or '')
+    hints = []
+    for seg in parts[1:]:
+        s = re.sub(r'\(.*?\)|\[.*?\]', ' ', seg).strip(' -–—@')
+        if s and not noise.match(s) and len(s) >= 2:
+            hints.append(s)
+    return hints
+
+
+def _humanize_name(name: str) -> str:
+    s = (name or '').lstrip('@').replace('_', ' ').strip()
+    s = re.sub(r'(?<=[a-z])(?=[A-Z])', ' ', s)
+    return re.sub(r'\s+', ' ', s).strip()
+
+
+def is_instrumental_or_funk(title: str, artist: str = "", raw_title: str = "") -> bool:
+    """Return True for phonk / funk / beat / instrumental tracks that do not use standard vocal lyrics."""
+    hay = f"{title} {artist} {raw_title}".lower()
+    return bool(re.search(
+        r'\b(phonk|funk|montagem|krushfunk|drift\s+phonk|brazilian\s+funk|funk\s+br|'
+        r'type\s+beat|instrumental|karaoke|bgm)\b',
+        hay,
+    ))
+
 # -------------------------------------------------------------------------
-# GENERATE BLACK THEMED APP LOGO ICON
+# MINIMAL AESTHETIC APP LOGO ICON
 # -------------------------------------------------------------------------
+def draw_oxygen_emblem(painter: QPainter, rect: QRectF):
+    """Minimal geometric Liquid Glass mark: broken resonance ring cradling 3 precision wave bars."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    s = min(rect.width(), rect.height())
+    cx, cy = rect.center().x(), rect.center().y()
+
+    # Open precision ring arc (285 deg sweep) in luminous frosted platinum -> accent
+    ring_r = s * 0.34
+    arc_rect = QRectF(cx - ring_r, cy - ring_r, ring_r * 2.0, ring_r * 2.0)
+    rg = QLinearGradient(arc_rect.topLeft(), arc_rect.bottomRight())
+    rg.setColorAt(0.0, QColor(255, 255, 255, 245))
+    rg.setColorAt(0.55, QColor(220, 228, 245, 225))
+    rg.setColorAt(1.0, accent_light(235))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(QPen(QBrush(rg), max(1.6, s * 0.068), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.drawArc(arc_rect, 48 * 16, 268 * 16)
+
+    # Three minimal precision soundwave pills inside the open ring
+    bar_w = max(1.6, s * 0.068)
+    gap = s * 0.125
+    heights = (s * 0.16, s * 0.28, s * 0.20)
+    painter.setPen(Qt.PenStyle.NoPen)
+    for idx, bh in enumerate(heights):
+        bx = cx + (idx - 1) * gap - bar_w * 0.5
+        by = cy - bh * 0.5
+        bg = QLinearGradient(bx, by, bx, by + bh)
+        if idx == 1:
+            bg.setColorAt(0.0, QColor(255, 255, 255, 250))
+            bg.setColorAt(1.0, accent_light(235))
+        else:
+            bg.setColorAt(0.0, QColor(240, 245, 255, 225))
+            bg.setColorAt(1.0, QColor(195, 208, 232, 200))
+        painter.setBrush(QBrush(bg))
+        painter.drawRoundedRect(QRectF(bx, by, bar_w, bh), bar_w * 0.5, bar_w * 0.5)
+    painter.restore()
+
+
 def create_app_icon():
-    pixmap = QPixmap(64, 64)
+    size = 128
+    pixmap = QPixmap(size, size)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-    grad = QLinearGradient(0, 0, 64, 64)
-    grad.setColorAt(0.0, QColor(22, 24, 30))
-    grad.setColorAt(1.0, QColor(10, 11, 14))
+    r = QRectF(8, 8, size - 16, size - 16)
+    grad = QLinearGradient(r.topLeft(), r.bottomRight())
+    grad.setColorAt(0.0, QColor(26, 30, 42))
+    grad.setColorAt(0.55, QColor(14, 17, 24))
+    grad.setColorAt(1.0, QColor(8, 10, 15))
     painter.setBrush(QBrush(grad))
-    
-    painter.setPen(QPen(QColor("#eb0029"), 2.0))
-    painter.drawRoundedRect(QRectF(4, 4, 56, 56), 16, 16)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.drawRoundedRect(r, 28.0, 28.0)
 
-    painter.setPen(QPen(QColor("#eb0029"), 4.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    # Subtle internal ambient nebula glow + glass specular rim
+    glow = QRadialGradient(QPointF(r.left() + r.width() * 0.30, r.top() + r.height() * 0.25), r.width() * 0.72)
+    glow.setColorAt(0.0, accent_rgba(0.30) if isinstance(accent_rgba(0.30), QColor) else QColor(255, 255, 255, 42))
+    glow.setColorAt(1.0, QColor(0, 0, 0, 0))
+    path = QPainterPath()
+    path.addRoundedRect(r, 28.0, 28.0)
+    painter.save()
+    painter.setClipPath(path)
+    painter.fillRect(r, QBrush(glow))
+    painter.restore()
+
+    rim = QLinearGradient(r.topLeft(), r.bottomRight())
+    rim.setColorAt(0.0, QColor(255, 255, 255, 115))
+    rim.setColorAt(0.45, QColor(255, 255, 255, 28))
+    rim.setColorAt(1.0, accent_light(110))
     painter.setBrush(Qt.BrushStyle.NoBrush)
-    painter.drawEllipse(QRectF(20, 24, 24, 24))
-    painter.drawLine(QPointF(44, 36), QPointF(44, 16))
+    painter.setPen(QPen(QBrush(rim), 2.2))
+    painter.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 28.0, 28.0)
 
+    draw_oxygen_emblem(painter, r.adjusted(10, 10, -10, -10))
     painter.end()
     return QIcon(pixmap)
 
 # -------------------------------------------------------------------------
-# FULL MPRIS V2 D-BUS ADAPTOR
+# FULL MPRIS V2 D-BUS SERVER (Exact D-Bus types for Quickshell / end4-pC / Waybar / playerctl)
 # -------------------------------------------------------------------------
-if HAS_DBUS:
-    class MprisRootAdaptor(QDBusAbstractAdaptor):
-        def __init__(self, parent):
-            super().__init__(parent)
-            self.setAutoRelaySignals(True)
-            self.win = parent
+_MPRIS_INTROSPECT_XML = """<node>
+  <interface name="org.mpris.MediaPlayer2">
+    <method name="Quit"/>
+    <method name="Raise"/>
+    <property name="CanQuit" type="b" access="read"/>
+    <property name="CanRaise" type="b" access="read"/>
+    <property name="HasTrackList" type="b" access="read"/>
+    <property name="Identity" type="s" access="read"/>
+    <property name="DesktopEntry" type="s" access="read"/>
+    <property name="SupportedUriSchemes" type="as" access="read"/>
+    <property name="SupportedMimeTypes" type="as" access="read"/>
+  </interface>
+  <interface name="org.mpris.MediaPlayer2.Player">
+    <method name="PlayPause"/>
+    <method name="Play"/>
+    <method name="Pause"/>
+    <method name="Stop"/>
+    <method name="Next"/>
+    <method name="Previous"/>
+    <method name="Seek"><arg name="Offset" type="x" direction="in"/></method>
+    <method name="SetPosition"><arg name="TrackId" type="o" direction="in"/><arg name="Position" type="x" direction="in"/></method>
+    <signal name="Seeked"><arg name="Position" type="x"/></signal>
+    <property name="PlaybackStatus" type="s" access="read"/>
+    <property name="LoopStatus" type="s" access="readwrite"/>
+    <property name="Shuffle" type="b" access="readwrite"/>
+    <property name="Volume" type="d" access="readwrite"/>
+    <property name="Rate" type="d" access="read"/>
+    <property name="MinimumRate" type="d" access="read"/>
+    <property name="MaximumRate" type="d" access="read"/>
+    <property name="Position" type="x" access="read"/>
+    <property name="CanGoNext" type="b" access="read"/>
+    <property name="CanGoPrevious" type="b" access="read"/>
+    <property name="CanPlay" type="b" access="read"/>
+    <property name="CanPause" type="b" access="read"/>
+    <property name="CanSeek" type="b" access="read"/>
+    <property name="CanControl" type="b" access="read"/>
+    <property name="Metadata" type="a{sv}" access="read"/>
+  </interface>
+  <interface name="org.freedesktop.DBus.Properties">
+    <method name="Get">
+      <arg name="interface_name" type="s" direction="in"/>
+      <arg name="property_name" type="s" direction="in"/>
+      <arg name="value" type="v" direction="out"/>
+    </method>
+    <method name="Set">
+      <arg name="interface_name" type="s" direction="in"/>
+      <arg name="property_name" type="s" direction="in"/>
+      <arg name="value" type="v" direction="out"/>
+    </method>
+    <method name="GetAll">
+      <arg name="interface_name" type="s" direction="in"/>
+      <arg name="properties" type="a{sv}" direction="out"/>
+    </method>
+    <signal name="PropertiesChanged">
+      <arg name="interface_name" type="s"/>
+      <arg name="changed_properties" type="a{sv}"/>
+      <arg name="invalidated_properties" type="as"/>
+    </signal>
+  </interface>
+  <interface name="org.freedesktop.DBus.Introspectable">
+    <method name="Introspect"><arg name="xml_data" type="s" direction="out"/></method>
+  </interface>
+</node>"""
 
-        @pyqtSlot(result=bool)
-        def CanQuit(self):
-            return True
 
-        @pyqtSlot(result=bool)
-        def CanRaise(self):
-            return True
+class MprisBridge(QObject):
+    """Main-thread MPRIS2 D-Bus bridge (pumped by Qt's GLib dispatcher) with exact D-Bus types."""
+    sig_play_pause = pyqtSignal()
+    sig_play = pyqtSignal()
+    sig_pause = pyqtSignal()
+    sig_stop = pyqtSignal()
+    sig_next = pyqtSignal()
+    sig_prev = pyqtSignal()
+    sig_seek_rel_ms = pyqtSignal(int)
+    sig_set_pos_ms = pyqtSignal(int)
+    sig_set_loop = pyqtSignal(str)
+    sig_set_shuffle = pyqtSignal(bool)
+    sig_set_volume = pyqtSignal(float)
+    sig_raise = pyqtSignal()
+    sig_quit = pyqtSignal()
 
-        @pyqtSlot(result=str)
-        def Identity(self):
-            return "OxygenMusic"
+    def __init__(self, service_name: str = "org.mpris.MediaPlayer2.oxygenmusic", parent=None):
+        super().__init__(parent)
+        self.service_name = service_name
+        self._obj = None
+        self._bus_name = None
+        self._state = {
+            "status": "Stopped",
+            "title": "No track loaded",
+            "artist": "OxygenMusic",
+            "album": "OxygenMusic",
+            "length_us": 0,
+            "pos_us": 0,
+            "art_url": "",
+            "loop": "None",
+            "shuffle": False,
+            "volume": 0.85,
+        }
 
-        @pyqtSlot()
-        def Quit(self):
-            QApplication.instance().quit()
+    def set_position_us(self, pos_us: int):
+        self._state["pos_us"] = max(0, int(pos_us))
 
-        @pyqtSlot()
-        def Raise(self):
-            self.win.showNormal()
-            self.win.activateWindow()
+    def emit_seeked(self, pos_us: int):
+        self._state["pos_us"] = max(0, int(pos_us))
+        try:
+            if self._obj is not None:
+                self._obj.Seeked(dbus.Int64(self._state["pos_us"]))
+        except Exception:
+            pass
 
-    class MprisPlayerAdaptor(QDBusAbstractAdaptor):
-        def __init__(self, parent):
-            super().__init__(parent)
-            self.setAutoRelaySignals(True)
-            self.win = parent
+    def push_state(self, **kwargs):
+        if not kwargs:
+            return
+        self._state.update(kwargs)
+        self._emit_props_idle(set(kwargs.keys()))
 
-        @pyqtSlot(result=str)
-        def PlaybackStatus(self):
-            if self.win.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-                return "Playing"
-            elif self.win.player.playbackState() == QMediaPlayer.PlaybackState.PausedState:
-                return "Paused"
-            return "Stopped"
+    def _emit_props_idle(self, keys: set):
+        try:
+            if self._obj is None:
+                return
+            changed = {}
+            if "status" in keys:
+                changed["PlaybackStatus"] = self._obj._get_status()
+            if "loop" in keys:
+                changed["LoopStatus"] = self._obj._get_loop()
+            if "shuffle" in keys:
+                changed["Shuffle"] = dbus.Boolean(bool(self._state["shuffle"]))
+            if "volume" in keys:
+                changed["Volume"] = dbus.Double(float(self._state["volume"]))
+            if keys & {"title", "artist", "album", "length_us", "art_url"}:
+                changed["Metadata"] = self._obj._build_metadata()
+            if changed:
+                self._obj.PropertiesChanged(
+                    "org.mpris.MediaPlayer2.Player",
+                    dbus.Dictionary(changed, signature="sv"),
+                    dbus.Array([], signature="s"),
+                )
+        except Exception:
+            pass
 
-        @pyqtSlot(result=dict)
-        def Metadata(self):
-            return {
-                "mpris:trackid": "/org/oxygenmusic/current_track",
-                "xesam:title": self.win.current_title,
-                "xesam:artist": ["OxygenMusic"],
-                "xesam:album": "OxygenOS Spatial UI"
-            }
+    def stop_loop(self):
+        try:
+            if self._obj is not None:
+                self._obj.remove_from_connection()
+                self._obj = None
+            self._bus_name = None
+        except Exception:
+            pass
 
-        @pyqtSlot()
-        def PlayPause(self):
-            self.win.toggle_playback()
+    def wait(self, _ms: int = 0):
+        return True
 
-        @pyqtSlot()
-        def Play(self):
-            if self.win.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
-                self.win.toggle_playback()
+    def start(self):
+        if not HAS_DBUS:
+            return
+        try:
+            DBusGMainLoop(set_as_default=True)
+            bus = dbus.SessionBus()
+            try:
+                self._bus_name = dbus.service.BusName(
+                    self.service_name, bus, allow_replacement=True, replace_existing=True
+                )
+            except Exception:
+                self._bus_name = dbus.service.BusName(
+                    f"{self.service_name}.pid{os.getpid()}", bus
+                )
+            bridge = self
 
-        @pyqtSlot()
-        def Pause(self):
-            if self.win.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-                self.win.toggle_playback()
+            class _MprisObj(dbus.service.Object):
+                @dbus.service.method("org.freedesktop.DBus.Introspectable", out_signature="s")
+                def Introspect(self):
+                    return _MPRIS_INTROSPECT_XML
 
-        @pyqtSlot()
-        def Next(self):
-            self.win.play_next()
+                def _get_status(self):
+                    return dbus.String(bridge._state.get("status", "Stopped"))
 
-        @pyqtSlot()
-        def Previous(self):
-            self.win.play_previous()
+                def _get_loop(self):
+                    return dbus.String(bridge._state.get("loop", "None"))
+
+                def _build_metadata(self):
+                    st = bridge._state
+                    title = str(st.get("title") or "No track loaded")
+                    artist = str(st.get("artist") or "OxygenMusic")
+                    album = str(st.get("album") or "OxygenMusic")
+                    seed = hashlib.md5(f"{title}|{artist}|{album}".encode("utf-8")).hexdigest()[:12]
+                    d = {
+                        "mpris:trackid": dbus.ObjectPath(f"/org/oxygenmusic/track/{seed}"),
+                        "xesam:title": dbus.String(title),
+                        "xesam:artist": dbus.Array([dbus.String(artist)], signature="s"),
+                        "xesam:album": dbus.String(album),
+                        "mpris:length": dbus.Int64(max(0, int(st.get("length_us", 0)))),
+                    }
+                    art = str(st.get("art_url") or "")
+                    if art:
+                        d["mpris:artUrl"] = dbus.String(art)
+                    return dbus.Dictionary(d, signature="sv")
+
+                def _root_props(self):
+                    return {
+                        "CanQuit": dbus.Boolean(True),
+                        "CanRaise": dbus.Boolean(True),
+                        "HasTrackList": dbus.Boolean(False),
+                        "Identity": dbus.String("OxygenMusic"),
+                        "DesktopEntry": dbus.String("oxygenmusic"),
+                        "SupportedUriSchemes": dbus.Array(["file", "http", "https"], signature="s"),
+                        "SupportedMimeTypes": dbus.Array(
+                            ["audio/mpeg", "audio/flac", "audio/mp4", "audio/ogg", "audio/wav"],
+                            signature="s",
+                        ),
+                    }
+
+                def _player_props(self):
+                    st = bridge._state
+                    return {
+                        "PlaybackStatus": self._get_status(),
+                        "LoopStatus": self._get_loop(),
+                        "Shuffle": dbus.Boolean(bool(st.get("shuffle", False))),
+                        "Volume": dbus.Double(float(st.get("volume", 0.85))),
+                        "Rate": dbus.Double(1.0),
+                        "MinimumRate": dbus.Double(1.0),
+                        "MaximumRate": dbus.Double(1.0),
+                        "Position": dbus.Int64(max(0, int(st.get("pos_us", 0)))),
+                        "CanGoNext": dbus.Boolean(True),
+                        "CanGoPrevious": dbus.Boolean(True),
+                        "CanPlay": dbus.Boolean(True),
+                        "CanPause": dbus.Boolean(True),
+                        "CanSeek": dbus.Boolean(True),
+                        "CanControl": dbus.Boolean(True),
+                        "Metadata": self._build_metadata(),
+                    }
+
+                @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ss", out_signature="v")
+                def Get(self, iface, prop):
+                    props = self._root_props() if iface == "org.mpris.MediaPlayer2" else self._player_props()
+                    return props[prop]
+
+                @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="ssv")
+                def Set(self, iface, prop, val):
+                    if iface == "org.mpris.MediaPlayer2.Player":
+                        if prop == "LoopStatus":
+                            bridge.sig_set_loop.emit(str(val))
+                        elif prop == "Shuffle":
+                            bridge.sig_set_shuffle.emit(bool(val))
+                        elif prop == "Volume":
+                            bridge.sig_set_volume.emit(float(val))
+
+                @dbus.service.method("org.freedesktop.DBus.Properties", in_signature="s", out_signature="a{sv}")
+                def GetAll(self, iface):
+                    props = self._root_props() if iface == "org.mpris.MediaPlayer2" else self._player_props()
+                    return dbus.Dictionary(props, signature="sv")
+
+                @dbus.service.signal("org.freedesktop.DBus.Properties", signature="sa{sv}as")
+                def PropertiesChanged(self, iface, changed, invalidated):
+                    pass
+
+                @dbus.service.signal("org.mpris.MediaPlayer2.Player", signature="x")
+                def Seeked(self, pos_us):
+                    pass
+
+                @dbus.service.method("org.mpris.MediaPlayer2")
+                def Quit(self):
+                    bridge.sig_quit.emit()
+
+                @dbus.service.method("org.mpris.MediaPlayer2")
+                def Raise(self):
+                    bridge.sig_raise.emit()
+
+                @dbus.service.method("org.mpris.MediaPlayer2.Player")
+                def PlayPause(self):
+                    bridge.sig_play_pause.emit()
+
+                @dbus.service.method("org.mpris.MediaPlayer2.Player")
+                def Play(self):
+                    bridge.sig_play.emit()
+
+                @dbus.service.method("org.mpris.MediaPlayer2.Player")
+                def Pause(self):
+                    bridge.sig_pause.emit()
+
+                @dbus.service.method("org.mpris.MediaPlayer2.Player")
+                def Stop(self):
+                    bridge.sig_stop.emit()
+
+                @dbus.service.method("org.mpris.MediaPlayer2.Player")
+                def Next(self):
+                    bridge.sig_next.emit()
+
+                @dbus.service.method("org.mpris.MediaPlayer2.Player")
+                def Previous(self):
+                    bridge.sig_prev.emit()
+
+                @dbus.service.method("org.mpris.MediaPlayer2.Player", in_signature="x")
+                def Seek(self, offset_us):
+                    bridge.sig_seek_rel_ms.emit(int(offset_us // 1000))
+
+                @dbus.service.method("org.mpris.MediaPlayer2.Player", in_signature="ox")
+                def SetPosition(self, _track_id, pos_us):
+                    bridge.sig_set_pos_ms.emit(max(0, int(pos_us // 1000)))
+
+            self._obj = _MprisObj(bus, "/org/mpris/MediaPlayer2")
+        except Exception:
+            pass
 
 # -------------------------------------------------------------------------
 # APPLE REALISTIC LIQUID GLASS PAINTER
 # -------------------------------------------------------------------------
-GLASS_PHASE = 0.0          # advanced by a timer in the main window -> animates the light
+GLASS_PHASE = 0.0                    # advanced by a timer in the main window -> animates the light
+GLASS_LIGHT = [0.0, 0.0, False]      # eased cursor position (global px) + whether it is valid yet
+GLASS_RIPPLES = []                   # [x_global, y_global, t_start] for the rings you press out
+RIPPLE_LIFE = 1.0
+GLASS_LOW_DETAIL = [False]          # True while a panel is being dragged / animated: cheap drawing keeps it fluid
 _NOISE_PIXMAP = None
+_MOTTLE_PIXMAP = None
+_STREAK_PIXMAP = None
+_SPARKLE_PIXMAP = None
 
-def _glass_noise():
-    """Fine monochrome grain used as the frosted-glass texture."""
+def draw_sf_icon(painter: QPainter, kind: str, center: QPointF, size: float, color: QColor, filled: bool = False):
+    """Crisp, SF-Symbol-inspired vector icons painted smoothly (no broken Unicode glyphs)."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    s = size / 18.0
+    cx, cy = center.x(), center.y()
+    painter.translate(cx, cy)
+    painter.scale(s, s)
+    pen = QPen(color, 1.75, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+
+    if kind == "home":
+        house = QPainterPath()
+        house.moveTo(-6.5, -0.8)
+        house.lineTo(0.0, -6.8)
+        house.lineTo(6.5, -0.8)
+        house.lineTo(6.5, 5.5)
+        house.quadTo(6.5, 6.8, 5.2, 6.8)
+        house.lineTo(2.0, 6.8)
+        house.lineTo(2.0, 2.2)
+        house.lineTo(-2.0, 2.2)
+        house.lineTo(-2.0, 6.8)
+        house.lineTo(-5.2, 6.8)
+        house.quadTo(-6.5, 6.8, -6.5, 5.5)
+        house.closeSubpath()
+        if filled:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+        else:
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(house)
+    elif kind == "search":
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(QPointF(-1.4, -1.4), 5.0, 5.0)
+        painter.drawLine(QPointF(2.4, 2.4), QPointF(6.5, 6.5))
+    elif kind == "now":
+        painter.setPen(pen)
+        painter.setBrush(color if filled else Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(QPointF(-3.8, 4.2), 2.3, 1.9)
+        painter.drawEllipse(QPointF(3.6, 2.8), 2.3, 1.9)
+        painter.drawLine(QPointF(-1.7, 3.8), QPointF(-1.7, -5.2))
+        painter.drawLine(QPointF(5.7, 2.4), QPointF(5.7, -6.5))
+        painter.drawLine(QPointF(-1.7, -5.2), QPointF(5.7, -6.5))
+    elif kind == "discover":
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(QPointF(0.0, 0.0), 6.6, 6.6)
+        dia = QPainterPath()
+        dia.moveTo(2.9, -2.9)
+        dia.lineTo(0.8, 1.4)
+        dia.lineTo(-2.9, 2.9)
+        dia.lineTo(-0.8, -1.4)
+        dia.closeSubpath()
+        painter.setBrush(color if filled else Qt.BrushStyle.NoBrush)
+        painter.drawPath(dia)
+    elif kind == "heart":
+        h = QPainterPath()
+        h.moveTo(0.0, 5.8)
+        h.cubicTo(-9.5, -1.2, -4.8, -7.8, 0.0, -2.8)
+        h.cubicTo(4.8, -7.8, 9.5, -1.2, 0.0, 5.8)
+        if filled:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+        else:
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(h)
+    elif kind == "note":
+        painter.setPen(pen)
+        painter.setBrush(color)
+        painter.drawEllipse(QPointF(-2.0, 4.0), 2.5, 2.0)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawLine(QPointF(0.3, 3.6), QPointF(0.3, -5.8))
+        flag = QPainterPath()
+        flag.moveTo(0.3, -5.8)
+        flag.quadTo(5.0, -4.2, 4.8, -0.5)
+        painter.drawPath(flag)
+    elif kind == "playlists":
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawLine(QPointF(-6.0, -4.2), QPointF(6.0, -4.2))
+        painter.drawLine(QPointF(-6.0, 0.0), QPointF(6.0, 0.0))
+        painter.drawLine(QPointF(-6.0, 4.2), QPointF(2.0, 4.2))
+    elif kind == "albums":
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(QRectF(-6.0, -6.0, 12.0, 12.0), 3.0, 3.0)
+        painter.drawEllipse(QPointF(0.0, 0.0), 2.3, 2.3)
+    elif kind == "artists":
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(QPointF(0.0, -3.0), 2.8, 2.8)
+        arc = QPainterPath()
+        arc.moveTo(-5.5, 5.8)
+        arc.quadTo(0.0, 1.0, 5.5, 5.8)
+        painter.drawPath(arc)
+    elif kind == "offline":
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawLine(QPointF(0.0, -5.5), QPointF(0.0, 2.5))
+        painter.drawLine(QPointF(-3.2, -0.5), QPointF(0.0, 2.8))
+        painter.drawLine(QPointF(3.2, -0.5), QPointF(0.0, 2.8))
+        painter.drawLine(QPointF(-5.5, 5.5), QPointF(5.5, 5.5))
+    painter.restore()
+
+def glass_fx_for(widget):
+    """Static Liquid Glass (no mouse-tracking light glow)."""
+    return None
+
+def _glass_noise_pixmap() -> QPixmap:
+    """Subtle frosted ColorOS 17 micro-grain texture tiled inside glass panes."""
     global _NOISE_PIXMAP
-    if _NOISE_PIXMAP is None:
-        size = 96
-        rng = np.random.default_rng(7)
-        v = rng.integers(0, 256, (size, size), dtype=np.uint8)
-        arr = np.zeros((size, size, 4), dtype=np.uint8)
-        arr[..., 0] = v
-        arr[..., 1] = v
-        arr[..., 2] = v
-        arr[..., 3] = 16
-        data = arr.tobytes()
-        img = QImage(data, size, size, size * 4, QImage.Format.Format_ARGB32)
-        _NOISE_PIXMAP = QPixmap.fromImage(img)
+    if _NOISE_PIXMAP is not None and not _NOISE_PIXMAP.isNull():
+        return _NOISE_PIXMAP
+    sz = 128
+    rng = np.random.default_rng(17)
+    vals = rng.integers(180, 256, size=(sz, sz), dtype=np.uint8)
+    alphas = rng.integers(3, 13, size=(sz, sz), dtype=np.uint8)
+    rgba = np.zeros((sz, sz, 4), dtype=np.uint8)
+    rgba[..., 0] = vals
+    rgba[..., 1] = vals
+    rgba[..., 2] = vals
+    rgba[..., 3] = alphas
+    img = QImage(rgba.data, sz, sz, sz * 4, QImage.Format.Format_RGBA8888).copy()
+    _NOISE_PIXMAP = QPixmap.fromImage(img)
     return _NOISE_PIXMAP
 
-def draw_apple_liquid_glass(painter: QPainter, rect: QRectF, radius: float = 24.0, is_dark: bool = True):
-    """Layered 'liquid glass': translucent body, grain, drifting light sweep,
-    top specular, red caustic at the bottom and a two-tone refractive rim."""
+
+def draw_apple_liquid_glass(painter: QPainter, rect: QRectF, radius: float = 24.0, is_dark: bool = True, fx=None,
+                            veil: float = 1.0):
+    """ColorOS 17 Luminous Liquid Glass: multi-layer frosted obsidian/pearl body, micro-grain glass texture & refractive rim."""
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
     path = QPainterPath()
-    path.addRoundedRect(rect, radius, radius)
+    if radius > 0.0:
+        path.addRoundedRect(rect, radius, radius)
+    else:
+        path.addRect(rect)
 
-    # 1. translucent body (lets the animated backdrop glow through)
+    # 1. Silky frosted glass body (deep neutral obsidian / luminous pearl)
     body = QLinearGradient(rect.topLeft(), rect.bottomRight())
     if is_dark:
-        body.setColorAt(0.0, QColor(34, 37, 46, 150))
-        body.setColorAt(0.5, QColor(18, 19, 24, 172))
-        body.setColorAt(1.0, QColor(10, 11, 14, 205))
+        body.setColorAt(0.0, QColor(36, 40, 52, int(134 * veil)))
+        body.setColorAt(0.45, QColor(20, 22, 30, int(158 * veil)))
+        body.setColorAt(1.0, QColor(12, 14, 20, int(178 * veil)))
     else:
-        body.setColorAt(0.0, QColor(246, 248, 251, 112))
-        body.setColorAt(0.5, QColor(235, 239, 244, 104))
-        body.setColorAt(1.0, QColor(224, 229, 236, 118))
+        body.setColorAt(0.0, QColor(255, 255, 255, int(206 * veil)))
+        body.setColorAt(1.0, QColor(240, 244, 252, int(174 * veil)))
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(QBrush(body))
     painter.drawPath(path)
 
+    # 2. ColorOS 17 frosted glass micro-grain & soft diagonal top-edge sheen
+    painter.save()
     painter.setClipPath(path)
+    sheen = QLinearGradient(rect.topLeft(), QPointF(rect.left() + rect.width() * 0.55, rect.top() + rect.height() * 0.42))
+    sheen.setColorAt(0.0, QColor(255, 255, 255, int(24 * veil) if is_dark else int(85 * veil)))
+    sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+    painter.fillRect(rect, QBrush(sheen))
+    painter.setOpacity(min(1.0, 0.72 * veil))
+    painter.drawTiledPixmap(rect, _glass_noise_pixmap())
+    painter.restore()
 
-    # 2. frosted grain texture
-    painter.setOpacity(0.9 if is_dark else 0.22)
-    painter.fillRect(rect, QBrush(_glass_noise()))
-    painter.setOpacity(1.0)
-
-    # 3. slow drifting light sweep
-    pos = 0.5 + 0.5 * math.sin(GLASS_PHASE * 0.5)
-    c = 0.25 + 0.5 * pos
-    sweep = QLinearGradient(rect.topLeft(), rect.bottomRight())
-    sweep.setColorAt(0.0, QColor(255, 255, 255, 0))
-    sweep.setColorAt(1.0, QColor(255, 255, 255, 0))
-    sweep.setColorAt(c - 0.2, QColor(255, 255, 255, 0))
-    sweep.setColorAt(c, QColor(255, 255, 255, 26 if is_dark else 28))
-    sweep.setColorAt(c + 0.2, QColor(255, 255, 255, 0))
-    painter.fillRect(rect, QBrush(sweep))
-
-    # 4. top specular highlight
-    top_h = min(rect.height() * 0.38, 110.0)
-    spec = QLinearGradient(rect.left(), rect.top(), rect.left(), rect.top() + top_h)
-    spec.setColorAt(0.0, QColor(255, 255, 255, 46 if is_dark else 52))
-    spec.setColorAt(0.45, QColor(255, 255, 255, 12 if is_dark else 18))
-    spec.setColorAt(1.0, QColor(255, 255, 255, 0))
-    painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), top_h), QBrush(spec))
-
-    # 5. warm caustic glow collecting at the bottom edge
-    bot_h = min(rect.height() * 0.25, 90.0)
-    caustic = QLinearGradient(rect.left(), rect.bottom(), rect.left(), rect.bottom() - bot_h)
-    caustic.setColorAt(0.0, QColor(235, 0, 41, 34 if is_dark else 12))
-    caustic.setColorAt(1.0, QColor(235, 0, 41, 0))
-    painter.fillRect(QRectF(rect.left(), rect.bottom() - bot_h, rect.width(), bot_h), QBrush(caustic))
-
-    painter.setClipping(False)
-
-    # 6. refractive rim: lit from top-left and bounce-lit from bottom-right
-    rim = QLinearGradient(rect.topLeft(), rect.bottomRight())
-    if is_dark:
-        rim.setColorAt(0.0, QColor(255, 255, 255, 150))
-        rim.setColorAt(0.25, QColor(255, 255, 255, 40))
-        rim.setColorAt(0.7, QColor(255, 255, 255, 14))
-        rim.setColorAt(1.0, QColor(255, 255, 255, 85))
-    else:
-        rim.setColorAt(0.0, QColor(255, 255, 255, 145))
-        rim.setColorAt(0.5, QColor(255, 255, 255, 48))
-        rim.setColorAt(1.0, QColor(0, 0, 0, 34))
-    painter.setPen(QPen(QBrush(rim), 1.3))
-    painter.setBrush(Qt.BrushStyle.NoBrush)
-    painter.drawRoundedRect(rect.adjusted(0.65, 0.65, -0.65, -0.65), radius, radius)
-
-    # 7. soft inner rim gives the glass thickness
-    painter.setPen(QPen(QColor(255, 255, 255, 255 if is_dark else 38), 1.0))
-    inner_r = max(0.0, radius - 2.0)
-    painter.drawRoundedRect(rect.adjusted(2.0, 2.0, -2.0, -2.0), inner_r, inner_r)
+    # 3. Refractive curved glass bevel rim
+    if radius > 0.0:
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        rim = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        if is_dark:
+            rim.setColorAt(0.0, QColor(255, 255, 255, 132))
+            rim.setColorAt(0.30, QColor(255, 255, 255, 38))
+            rim.setColorAt(0.75, QColor(255, 255, 255, 18))
+            rim.setColorAt(1.0, QColor(255, 255, 255, 62))
+        else:
+            rim.setColorAt(0.0, QColor(255, 255, 255, 240))
+            rim.setColorAt(0.5, QColor(255, 255, 255, 95))
+            rim.setColorAt(1.0, QColor(0, 0, 0, 28))
+        painter.setPen(QPen(QBrush(rim), 1.2))
+        painter.drawRoundedRect(rect.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
     painter.restore()
 
 # -------------------------------------------------------------------------
-# AUDIO FFT ANALYSIS & WORKERS
+# MEDIA SERVER CLIENTS - Navidrome / Subsonic / OpenSubsonic and Jellyfin
+# (all network calls are blocking: the UI always runs them in a worker thread)
 # -------------------------------------------------------------------------
+class ServerError(Exception):
+    pass
+
+def _as_list(x):
+    if x is None:
+        return []
+    return x if isinstance(x, list) else [x]
+
+def normalize_server_url(url: str) -> str:
+    url = (url or "").strip().rstrip("/")
+    if url and not re.match(r"^https?://", url, re.I):
+        local = re.match(r"^(localhost|\d{1,3}(\.\d{1,3}){3}|[^/]*:\d+)", url)
+        url = ("http://" if local else "https://") + url
+    return url
+
+class SubsonicClient:
+    """Navidrome, Gonic, Airsonic, ... (Subsonic / OpenSubsonic REST API, token auth)."""
+    kind = "subsonic"
+    ALBUM_SORTS = {"name": "alphabeticalByName", "newest": "newest", "random": "random",
+                   "frequent": "frequent", "recent": "recent"}
+
+    def __init__(self, url, user, token="", salt=""):
+        self.url = normalize_server_url(url)
+        self.user = user
+        self.token = token
+        self.salt = salt
+        self.session = requests.Session()
+
+    @classmethod
+    def login(cls, url, user, password):
+        salt = secrets.token_hex(8)
+        token = hashlib.md5((password + salt).encode("utf-8")).hexdigest()   # protocol token; password is not kept
+        client = cls(url, user, token, salt)
+        client.ping()
+        return client
+
+    def export(self):
+        return {"type": self.kind, "url": self.url, "user": self.user, "token": self.token, "salt": self.salt}
+
+    def _params(self, extra=None):
+        p = {"u": self.user, "t": self.token, "s": self.salt, "v": "1.16.1", "c": "OxygenMusic", "f": "json"}
+        if extra:
+            p.update(extra)
+        return p
+
+    def _get(self, endpoint, **params):
+        try:
+            r = self.session.get(f"{self.url}/rest/{endpoint}.view", params=self._params(params), timeout=15)
+        except requests.RequestException as e:
+            raise ServerError(f"Could not reach the server ({e.__class__.__name__})")
+        if r.status_code != 200:
+            raise ServerError(f"The server answered HTTP {r.status_code}")
+        try:
+            body = r.json()["subsonic-response"]
+        except Exception:
+            raise ServerError("That does not look like a Subsonic / Navidrome server")
+        if body.get("status") != "ok":
+            raise ServerError((body.get("error") or {}).get("message") or "The server refused the request")
+        return body
+
+    # --- normalised records -------------------------------------------------
+    @staticmethod
+    def _song(s):
+        cover = s.get("coverArt") or (str(s["albumId"]) if s.get("albumId") else None)
+        return {"id": str(s.get("id")), "title": s.get("title") or s.get("name") or "Unknown title",
+                "artist": s.get("artist") or "", "album": s.get("album") or "",
+                "album_id": str(s.get("albumId") or ""), "duration": int(s.get("duration") or 0),
+                "track": int(s.get("track") or 0), "year": int(s.get("year") or 0), "cover": cover,
+                "starred": bool(s.get("starred"))}
+
+    @staticmethod
+    def _album(a):
+        return {"id": str(a.get("id")), "name": a.get("name") or a.get("title") or "Unknown album",
+                "artist": a.get("artist") or "", "artist_id": str(a.get("artistId") or ""),
+                "year": int(a.get("year") or 0), "songs": int(a.get("songCount") or 0),
+                "cover": a.get("coverArt") or (str(a.get("id")) if a.get("id") else None)}
+
+    @staticmethod
+    def _artist(a):
+        return {"id": str(a.get("id")), "name": a.get("name") or "Unknown artist",
+                "albums": int(a.get("albumCount") or 0), "cover": a.get("coverArt")}
+
+    @staticmethod
+    def _playlist(p):
+        return {"id": str(p.get("id")), "name": p.get("name") or "Playlist",
+                "songs": int(p.get("songCount") or 0), "cover": p.get("coverArt")}
+
+    # --- API ---------------------------------------------------------------
+    def ping(self):
+        self._get("ping")
+        return True
+
+    def albums(self, kind="name", offset=0, size=60):
+        body = self._get("getAlbumList2", type=self.ALBUM_SORTS.get(kind, "alphabeticalByName"), size=size, offset=offset)
+        return [self._album(a) for a in _as_list((body.get("albumList2") or {}).get("album"))]
+
+    def artists(self):
+        body = self._get("getArtists")
+        out = []
+        for idx in _as_list((body.get("artists") or {}).get("index")):
+            out.extend(self._artist(a) for a in _as_list(idx.get("artist")))
+        return out
+
+    def artist(self, artist_id):
+        a = self._get("getArtist", id=artist_id).get("artist") or {}
+        return self._artist(a), [self._album(x) for x in _as_list(a.get("album"))]
+
+    def album(self, album_id):
+        a = self._get("getAlbum", id=album_id).get("album") or {}
+        return self._album(a), [self._song(s) for s in _as_list(a.get("song"))]
+
+    def playlists(self):
+        body = self._get("getPlaylists")
+        return [self._playlist(p) for p in _as_list((body.get("playlists") or {}).get("playlist"))]
+
+    def playlist(self, playlist_id):
+        p = self._get("getPlaylist", id=playlist_id).get("playlist") or {}
+        return self._playlist(p), [self._song(s) for s in _as_list(p.get("entry"))]
+
+    def search(self, query):
+        r = self._get("search3", query=query, artistCount=12, albumCount=24, songCount=40).get("searchResult3") or {}
+        return {"artists": [self._artist(a) for a in _as_list(r.get("artist"))],
+                "albums": [self._album(a) for a in _as_list(r.get("album"))],
+                "songs": [self._song(s) for s in _as_list(r.get("song"))]}
+
+    def favorites(self):
+        r = self._get("getStarred2").get("starred2") or {}
+        return [self._song(s) for s in _as_list(r.get("song"))]
+
+    def set_favorite(self, song_id, on=True):
+        self._get("star" if on else "unstar", id=song_id)
+
+    def stream_url(self, song_id):
+        p = self._params({"id": song_id})
+        p.pop("f", None)
+        return f"{self.url}/rest/stream.view?{urlencode(p)}"
+
+    def cover_url(self, cover_id, size=300):
+        p = self._params({"id": cover_id, "size": size})
+        p.pop("f", None)
+        return f"{self.url}/rest/getCoverArt.view?{urlencode(p)}"
+
+    def scrobble(self, song_id):
+        try:
+            self._get("scrobble", id=song_id, submission="true")
+        except ServerError:
+            pass
+
+
+class JellyfinClient:
+    kind = "jellyfin"
+    SORTS = {"name": ("SortName", "Ascending"), "newest": ("DateCreated", "Descending"),
+             "random": ("Random", "Ascending"), "frequent": ("PlayCount", "Descending"),
+             "recent": ("DatePlayed", "Descending")}
+
+    def __init__(self, url, user="", token="", user_id="", device_id=""):
+        self.url = normalize_server_url(url)
+        self.user = user
+        self.token = token
+        self.user_id = user_id
+        self.device_id = device_id or ("oxygenmusic-" + uuid.uuid4().hex[:12])
+        self.session = requests.Session()
+
+    @property
+    def _auth(self):
+        v = f'MediaBrowser Client="OxygenMusic", Device="Linux", DeviceId="{self.device_id}", Version="1.0"'
+        if self.token:
+            v += f', Token="{self.token}"'
+        return v
+
+    def _request(self, method, path, params=None, json_body=None):
+        headers = {"Authorization": self._auth, "X-Emby-Authorization": self._auth, "Accept": "application/json"}
+        if self.token:
+            headers["X-Emby-Token"] = self.token
+        try:
+            r = self.session.request(method, f"{self.url}/{path}", params=params, json=json_body, headers=headers, timeout=15)
+        except requests.RequestException as e:
+            raise ServerError(f"Could not reach the server ({e.__class__.__name__})")
+        if r.status_code in (401, 403):
+            raise ServerError("The server rejected the login (wrong username or password?)")
+        if r.status_code != 200:
+            raise ServerError(f"The server answered HTTP {r.status_code}")
+        try:
+            return r.json()
+        except Exception:
+            raise ServerError("That does not look like a Jellyfin server")
+
+    @classmethod
+    def login(cls, url, user, password):
+        client = cls(url, user)
+        data = client._request("POST", "Users/AuthenticateByName", json_body={"Username": user, "Pw": password})
+        client.token = data.get("AccessToken") or ""
+        client.user_id = (data.get("User") or {}).get("Id") or ""
+        if not client.token or not client.user_id:
+            raise ServerError("Jellyfin did not return a login token")
+        return client
+
+    def export(self):
+        return {"type": self.kind, "url": self.url, "user": self.user, "token": self.token,
+                "user_id": self.user_id, "device_id": self.device_id}
+
+    def ping(self):
+        self._request("GET", "System/Info")
+        return True
+
+    def _items(self, path="Items", **params):
+        base = {"userId": self.user_id}
+        base.update(params)
+        return self._request("GET", path, params=base)
+
+    @staticmethod
+    def _has_img(i):
+        return bool((i.get("ImageTags") or {}).get("Primary"))
+
+    def _album(self, i):
+        artists = i.get("AlbumArtists") or []
+        return {"id": i.get("Id"), "name": i.get("Name") or "Unknown album",
+                "artist": i.get("AlbumArtist") or (artists[0].get("Name") if artists else "") or "",
+                "artist_id": (artists[0].get("Id") if artists else "") or "",
+                "year": int(i.get("ProductionYear") or 0), "songs": int(i.get("ChildCount") or 0),
+                "cover": i.get("Id") if self._has_img(i) else None}
+
+    def _artist(self, i):
+        return {"id": i.get("Id"), "name": i.get("Name") or "Unknown artist", "albums": 0,
+                "cover": i.get("Id") if self._has_img(i) else None}
+
+    def _playlist(self, i):
+        return {"id": i.get("Id"), "name": i.get("Name") or "Playlist", "songs": int(i.get("ChildCount") or 0),
+                "cover": i.get("Id") if self._has_img(i) else None}
+
+    def _song(self, i):
+        artists = i.get("Artists") or []
+        cover = i.get("AlbumId") if i.get("AlbumPrimaryImageTag") else (i.get("Id") if self._has_img(i) else None)
+        return {"id": i.get("Id"), "title": i.get("Name") or "Unknown title",
+                "artist": (artists[0] if artists else i.get("AlbumArtist")) or "", "album": i.get("Album") or "",
+                "album_id": i.get("AlbumId") or "", "duration": int((i.get("RunTimeTicks") or 0) / 10000000),
+                "track": int(i.get("IndexNumber") or 0), "year": int(i.get("ProductionYear") or 0), "cover": cover,
+                "starred": bool((i.get("UserData") or {}).get("IsFavorite"))}
+
+    def favorites(self):
+        data = self._items(IncludeItemTypes="Audio", Recursive="true", Filters="IsFavorite", SortBy="SortName", Limit=500)
+        return [self._song(i) for i in _as_list(data.get("Items"))]
+
+    def set_favorite(self, song_id, on=True):
+        self._request("POST" if on else "DELETE", f"Users/{self.user_id}/FavoriteItems/{song_id}")
+
+    def albums(self, kind="name", offset=0, size=60):
+        sort, order = self.SORTS.get(kind, self.SORTS["name"])
+        extra = {"Filters": "IsPlayed"} if kind == "recent" else {}
+        data = self._items(IncludeItemTypes="MusicAlbum", Recursive="true", SortBy=sort, SortOrder=order,
+                           StartIndex=offset, Limit=size, Fields="ChildCount", **extra)
+        return [self._album(i) for i in _as_list(data.get("Items"))]
+
+    def artists(self):
+        data = self._items("Artists/AlbumArtists", SortBy="SortName", SortOrder="Ascending", Limit=3000)
+        return [self._artist(i) for i in _as_list(data.get("Items"))]
+
+    def artist(self, artist_id):
+        data = self._items(IncludeItemTypes="MusicAlbum", Recursive="true", AlbumArtistIds=artist_id,
+                           SortBy="ProductionYear,SortName", SortOrder="Descending", Fields="ChildCount")
+        return {"id": artist_id, "name": ""}, [self._album(i) for i in _as_list(data.get("Items"))]
+
+    def _item(self, item_id):
+        items = _as_list(self._items(Ids=item_id, Fields="ChildCount").get("Items"))
+        return items[0] if items else {"Id": item_id}
+
+    def album(self, album_id):
+        songs = self._items(ParentId=album_id, IncludeItemTypes="Audio", Recursive="true",
+                            SortBy="ParentIndexNumber,IndexNumber,SortName")
+        return self._album(self._item(album_id)), [self._song(i) for i in _as_list(songs.get("Items"))]
+
+    def playlists(self):
+        data = self._items(IncludeItemTypes="Playlist", Recursive="true", SortBy="SortName", Fields="ChildCount")
+        return [self._playlist(i) for i in _as_list(data.get("Items"))]
+
+    def playlist(self, playlist_id):
+        songs = self._items(f"Playlists/{playlist_id}/Items")
+        return self._playlist(self._item(playlist_id)), [self._song(i) for i in _as_list(songs.get("Items"))]
+
+    def search(self, query):
+        songs = self._items(SearchTerm=query, IncludeItemTypes="Audio", Recursive="true", Limit=40)
+        albums = self._items(SearchTerm=query, IncludeItemTypes="MusicAlbum", Recursive="true", Limit=24)
+        artists = self._items("Artists", searchTerm=query, Limit=12)
+        return {"artists": [self._artist(i) for i in _as_list(artists.get("Items"))],
+                "albums": [self._album(i) for i in _as_list(albums.get("Items"))],
+                "songs": [self._song(i) for i in _as_list(songs.get("Items"))]}
+
+    def stream_url(self, song_id):
+        q = urlencode({"static": "true", "api_key": self.token, "DeviceId": self.device_id})
+        return f"{self.url}/Audio/{song_id}/stream?{q}"
+
+    def cover_url(self, cover_id, size=300):
+        q = urlencode({"maxHeight": size, "quality": 90, "api_key": self.token})
+        return f"{self.url}/Items/{cover_id}/Images/Primary?{q}"
+
+    def scrobble(self, song_id):
+        pass
+
+
+def next_queue_position(i: int, n: int, shuffle: bool, repeat: str, rng=random):
+    """Index of the song that follows position i, or None when playback should stop."""
+    if n <= 0:
+        return None
+    if repeat == "one":
+        return i if 0 <= i < n else 0
+    if shuffle and n > 1:
+        j = rng.randrange(n - 1)
+        return j + 1 if j >= i else j          # any song except the current one
+    if i + 1 < n:
+        return i + 1
+    return 0 if repeat == "all" else None
+
+def make_client(cfg):
+    """Rebuild a client from the saved login (no password involved)."""
+    if not cfg or not cfg.get("url"):
+        return None
+    if cfg.get("type") == "jellyfin":
+        return JellyfinClient(cfg["url"], cfg.get("user", ""), cfg.get("token", ""), cfg.get("user_id", ""), cfg.get("device_id", ""))
+    return SubsonicClient(cfg["url"], cfg.get("user", ""), cfg.get("token", ""), cfg.get("salt", ""))
+
+class VideoUrlWorker(QThread):
+    """Finds a lightweight video-only stream (<= 720p H.264 <= 30fps) so playback stays fluid without stalls."""
+    ready = pyqtSignal(str, int)
+
+    def __init__(self, query: str, token: int, audio_seconds: float = 0.0, page_url: str = ""):
+        super().__init__()
+        self.query, self.token, self.audio_seconds = query, token, float(audio_seconds)
+        self.page_url = page_url              # the exact YouTube page of the song -> perfectly matching video
+
+    @staticmethod
+    def duration_fits(video_s: int, audio_s: float) -> bool:
+        """Reject compilations / loops: the video must be about as long as the song."""
+        if audio_s <= 0 or video_s <= 0:
+            return True
+        return 0.6 * audio_s <= video_s <= 1.6 * audio_s + 30
+
+    @staticmethod
+    def _pick_light_video_url(info) -> str:
+        if not info:
+            return ""
+        if info.get('url') and (info.get('height') or 0) <= 720 and (info.get('fps') or 30) <= 31:
+            return info['url']
+        vids = [f for f in (info.get('formats') or [])
+                if f.get('vcodec') not in (None, 'none') and f.get('url')]
+        if vids:
+            def score(f):
+                h = f.get('height') or 0
+                fps = f.get('fps') or 30
+                vc = str(f.get('vcodec') or '')
+                proto = str(f.get('protocol') or '')
+                in_res = 1 if 360 <= h <= 720 else (0 if h > 0 and h <= 720 else -1)
+                low_fps = 1 if fps <= 31 else 0
+                is_avc = 1 if vc.startswith('avc1') else 0
+                direct = 1 if 'm3u8' not in proto else 0
+                return (in_res, low_fps, direct, is_avc, h if h <= 720 else -h)
+            return max(vids, key=score)['url']
+        return info.get('url') or ""
+
+    def run(self):
+        try:
+            import yt_dlp
+            fmt = (
+                'bestvideo[height<=720][fps<=30][vcodec^=avc1][protocol!=m3u8_native][protocol!=m3u8]/'
+                'bestvideo[height<=720][vcodec^=avc1]/'
+                'bestvideo[height<=720][fps<=30]/'
+                'bestvideo[height<=720]/bestvideo[height<=480]/worst'
+            )
+            opts = {'quiet': True, 'no_warnings': True, 'skip_download': True, 'noplaylist': True, 'format': fmt}
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                if self.page_url:                                 # the very video this audio came from: same timeline
+                    try:
+                        one = ydl.extract_info(self.page_url, download=False)
+                        url = self._pick_light_video_url(one)
+                        if url:
+                            self.ready.emit(url, self.token)
+                            return
+                    except Exception:
+                        pass                                      # fall back to searching
+                info = ydl.extract_info(f"ytsearch3:{self.query}", download=False)
+                for e in (info.get('entries') or []):
+                    if not e:
+                        continue
+                    url = self._pick_light_video_url(e)
+                    if url and self.duration_fits(int(e.get('duration') or 0), self.audio_seconds):
+                        self.ready.emit(url, self.token)
+                        return
+            self.ready.emit("", self.token)
+        except Exception:
+            self.ready.emit("", self.token)
+
+_DOT_CURSORS = {}
+
+def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0) -> QCursor:
+    """Aesthetic Liquid Glass pointer: sleek frosted pearl precision cursor without loud red dot."""
+    dark = bool(SETTINGS.get("dark", True))
+    key = (kind, int(hover_q), int(press_q), dark)
+    if key in _DOT_CURSORS:
+        return _DOT_CURSORS[key]
+    size = 34
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    hv, pr = hover_q / 4.0, press_q / 4.0
+
+    if kind == "text":
+        cx, cy = size / 2.0, size / 2.0
+        p.setPen(QPen(QColor(0, 0, 0, 70), 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(cx, cy - 8.5), QPointF(cx, cy + 8.5))
+        p.setPen(QPen(QColor(255, 255, 255, 240), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(cx, cy - 8.5), QPointF(cx, cy + 8.5))
+        p.drawLine(QPointF(cx - 2.6, cy - 8.5), QPointF(cx + 2.6, cy - 8.5))
+        p.drawLine(QPointF(cx - 2.6, cy + 8.5), QPointF(cx + 2.6, cy + 8.5))
+        p.end()
+        cur = QCursor(pm, size // 2, size // 2)
+        _DOT_CURSORS[key] = cur
+        return cur
+
+    if kind == "resize":
+        cx, cy = size / 2.0, size / 2.0
+        p.setPen(QPen(QColor(0, 0, 0, 75), 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawLine(QPointF(cx - 8.0, cy), QPointF(cx + 8.0, cy))
+        p.setPen(QPen(QColor(255, 255, 255, 240), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawLine(QPointF(cx - 8.0, cy), QPointF(cx + 8.0, cy))
+        for sgn in (-1, 1):
+            tip = cx + sgn * 9.0
+            p.drawLine(QPointF(tip, cy), QPointF(tip - sgn * 3.5, cy - 3.2))
+            p.drawLine(QPointF(tip, cy), QPointF(tip - sgn * 3.5, cy + 3.2))
+        p.end()
+        cur = QCursor(pm, size // 2, size // 2)
+        _DOT_CURSORS[key] = cur
+        return cur
+
+    if hv > 0.05:
+        # Soft frosted glass aura halo on interactive elements
+        c = QPointF(size / 2.0, size / 2.0)
+        ring_r = 8.5 + 3.0 * hv - 2.0 * pr
+        core_r = 3.2 + 0.4 * hv - 0.8 * pr
+        for i, a in enumerate((24, 13, 6)):
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 0, 0, a))
+            p.drawEllipse(QPointF(c.x(), c.y() + 1.0), ring_r + 1.4 + i * 1.2, ring_r + 1.4 + i * 1.2)
+        rg = QRadialGradient(c, ring_r)
+        rg.setColorAt(0.0, QColor(255, 255, 255, int(44 * hv)))
+        rg.setColorAt(1.0, QColor(255, 255, 255, int(14 * hv)))
+        p.setBrush(QBrush(rg))
+        p.setPen(QPen(QColor(255, 255, 255, 210), 1.35))
+        p.drawEllipse(c, ring_r, ring_r)
+        p.setPen(QPen(QColor(255, 255, 255, 245), 0.9))
+        p.setBrush(QColor(255, 255, 255, 235))
+        p.drawEllipse(c, core_r, core_r)
+        p.end()
+        cur = QCursor(pm, size // 2, size // 2)
+        _DOT_CURSORS[key] = cur
+        return cur
+
+    # Default: sleek translucent frosted glass arrow pointer (macOS / iPadOS silhouette)
+    ox, oy = 7.0, 5.0
+    arrow = QPainterPath()
+    arrow.moveTo(ox, oy)
+    arrow.lineTo(ox, oy + 17.0)
+    arrow.lineTo(ox + 4.4, oy + 12.8)
+    arrow.lineTo(ox + 7.6, oy + 19.2)
+    arrow.lineTo(ox + 9.9, oy + 18.1)
+    arrow.lineTo(ox + 6.7, oy + 11.7)
+    arrow.lineTo(ox + 12.4, oy + 11.4)
+    arrow.closeSubpath()
+
+    # Soft ambient drop shadow
+    for i, a in enumerate((26, 14, 7)):
+        p.save()
+        p.translate(0.0, 0.8 + i * 0.45)
+        p.setPen(QPen(QColor(0, 0, 0, a), 1.4 + i * 0.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(QColor(0, 0, 0, a))
+        p.drawPath(arrow)
+        p.restore()
+
+    fill_g = QLinearGradient(QPointF(ox, oy), QPointF(ox + 12, oy + 18))
+    if dark:
+        fill_g.setColorAt(0.0, QColor(245, 248, 255, 235))
+        fill_g.setColorAt(1.0, QColor(200, 210, 232, 215))
+        rim = QColor(20, 24, 34, 215)
+    else:
+        fill_g.setColorAt(0.0, QColor(36, 40, 54, 230))
+        fill_g.setColorAt(1.0, QColor(18, 20, 28, 235))
+        rim = QColor(255, 255, 255, 230)
+    p.setPen(QPen(rim, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.setBrush(QBrush(fill_g))
+    p.drawPath(arrow)
+    p.end()
+    cur = QCursor(pm, int(ox), int(oy))
+    _DOT_CURSORS[key] = cur
+    return cur
+
+class CoverArtWorker(QThread):
+    """Fetches stream cover art from a URL or extracts embedded/sidecar cover art from local audio files."""
+    ready = pyqtSignal(object, int)
+
+    def __init__(self, source: str, token: int, image_url: str = ""):
+        super().__init__()
+        self.source = source or ""
+        self.token = int(token)
+        self.image_url = image_url or ""
+
+    def run(self):
+        img = None
+        try:
+            if self.image_url:
+                resp = requests.get(self.image_url, timeout=7)
+                if resp.ok and resp.content:
+                    cand = QImage.fromData(resp.content)
+                    if not cand.isNull():
+                        img = cand
+            if img is None and self.source and not self.source.startswith(("http://", "https://")) and os.path.exists(self.source):
+                base = os.path.splitext(self.source)[0]
+                for ext in (".jpg", ".jpeg", ".png", ".webp"):
+                    p = base + ext
+                    if os.path.exists(p):
+                        cand = QImage(p)
+                        if not cand.isNull():
+                            img = cand
+                            break
+                if img is None:
+                    folder = os.path.dirname(self.source)
+                    for name in ("cover.jpg", "cover.png", "folder.jpg", "folder.png"):
+                        p = os.path.join(folder, name)
+                        if os.path.exists(p):
+                            cand = QImage(p)
+                            if not cand.isNull():
+                                img = cand
+                                break
+                if img is None:
+                    proc = subprocess.run(
+                        ['ffmpeg', '-nostats', '-loglevel', 'quiet', '-i', self.source,
+                         '-an', '-vcodec', 'png', '-frames:v', '1', '-f', 'image2pipe', '-'],
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=4
+                    )
+                    if proc.returncode == 0 and proc.stdout:
+                        cand = QImage.fromData(proc.stdout)
+                        if not cand.isNull():
+                            img = cand
+        except Exception:
+            img = None
+        self.ready.emit(img, self.token)
+
+
 class AudioAnalysisWorker(QThread):
     analysis_ready = pyqtSignal(object)
 
@@ -306,8 +1531,11 @@ class AudioAnalysisWorker(QThread):
 
     def run(self):
         try:
-            cmd = [
-                'ffmpeg', '-nostats', '-loglevel', 'quiet', '-i', self.source_uri,
+            cmd = ['ffmpeg', '-nostats', '-loglevel', 'quiet']
+            if str(self.source_uri).startswith(('http://', 'https://')):
+                cmd += ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '2']
+            cmd += [
+                '-i', self.source_uri,
                 '-t', '900', '-f', 'wav', '-ac', '1', '-ar', '16000', '-'
             ]
             self.proc = subprocess.Popen(
@@ -321,452 +1549,52 @@ class AudioAnalysisWorker(QThread):
 
             sr, samples = wavfile.read(BytesIO(raw_audio))
             if samples.dtype != np.float32:
-                samples = samples.astype(np.float32) / (np.max(np.abs(samples)) + 1e-6)
+                peak = float(np.max(np.abs(samples)))
+                samples = samples.astype(np.float32) / max(1.0, peak)
 
-            chunk_size = int(sr * 0.040)
-            total_chunks = len(samples) // chunk_size
+            hop = max(1, int(sr * 0.040))
+            win_len = 2048
+            total_chunks = len(samples) // hop
             if total_chunks == 0 or self._is_stopped:
                 self.analysis_ready.emit(None)
                 return
 
-            spectrogram = np.zeros((total_chunks, self.num_bars), dtype=np.float32)
-            freqs = np.fft.rfftfreq(chunk_size, 1.0 / sr)
-            edges = np.logspace(np.log10(30), np.log10(7500), self.num_bars + 1)
-            bin_indices = np.digitize(freqs, edges)
+            padded = np.pad(samples, (win_len // 2, win_len // 2), mode='constant')
+            hann = np.hanning(win_len).astype(np.float32)
+            freqs = np.fft.rfftfreq(win_len, 1.0 / sr)
+            centers = np.logspace(np.log10(35.0), np.log10(min(7200.0, sr * 0.46)), self.num_bars)
+            hi = np.clip(np.searchsorted(freqs, centers), 1, len(freqs) - 1)
+            lo = hi - 1
+            denom = np.maximum(freqs[hi] - freqs[lo], 1e-6)
+            alpha = ((centers - freqs[lo]) / denom).astype(np.float32)
+            tilt = np.linspace(0.62, 2.35, self.num_bars, dtype=np.float32)
 
-            for i in range(total_chunks):
+            spectrogram = np.zeros((total_chunks, self.num_bars), dtype=np.float32)
+            offsets = np.arange(win_len)[None, :]
+            block = 256
+            for start in range(0, total_chunks, block):
                 if self._is_stopped:
                     return
-                segment = samples[i * chunk_size:(i + 1) * chunk_size] * np.hanning(chunk_size)
-                fft_vals = np.abs(np.fft.rfft(segment))
-                for b in range(1, self.num_bars + 1):
-                    mask = (bin_indices == b)
-                    if np.any(mask):
-                        spectrogram[i, b - 1] = np.mean(fft_vals[mask])
+                end = min(total_chunks, start + block)
+                idx = np.arange(start, end)[:, None] * hop + offsets
+                frames = padded[idx] * hann
+                mag = np.abs(np.fft.rfft(frames, axis=1))
+                spectrogram[start:end] = (mag[:, lo] * (1.0 - alpha) + mag[:, hi] * alpha) * tilt
 
+            spectrogram = spectrogram ** 0.58
+            kernel = np.array([0.18, 0.64, 0.18], dtype=np.float32)
             for i in range(total_chunks):
-                row = spectrogram[i]
-                smoothed = np.convolve(row, np.ones(3)/3.0, mode='same')
-                spectrogram[i] = smoothed
+                spectrogram[i] = np.convolve(spectrogram[i], kernel, mode='same')
 
-            max_val = np.percentile(spectrogram, 98)
-            if max_val > 0:
-                spectrogram = np.clip(spectrogram / (max_val * 0.65), 0.0, 1.0)
+            max_val = float(np.percentile(spectrogram, 97.5))
+            if max_val > 1e-6:
+                spectrogram = np.clip(spectrogram / max_val, 0.0, 1.0)
 
             if not self._is_stopped:
                 self.analysis_ready.emit(spectrogram)
         except Exception:
             if not self._is_stopped:
                 self.analysis_ready.emit(None)
-
-# -------------------------------------------------------------------------
-# LYRICS MATCHING HELPERS (strict song match; preserve original lyric language)
-# -------------------------------------------------------------------------
-_EN_WORDS = set("""the and you i to a me my it in is that of for on with be we your love just don't dont i'm im
-its it's like all but so know can got baby oh yeah no not what this are when if up do go say never now one get let see
-way how down back they he she her him will was have had been would could out there from as at or an by tonight time
-feel heart night day want need take make come them our us who why where too more only still than then here over""".split())
-
-_OTHER_WORDS = set("""hai hain tera tere teri mera mere meri tu tum tujhe mujhe mein main nahi nahin kya ke ki ka ko se ho hoon
-bhi aur dil pyaar pyar ishq yaar zindagi jaan kaise kyun raat aaj phir sabse wala wali hum humein woh vo ye yeh jo toh
-na naa nee naan enna ennai oka raa chala el la los las que de y mi te amor corazon corazón para con por una un es en
-pero yo vida je le les des est pas et mon ma ton du um uma não você eu ele nós ich du und nicht der die das ist ein
-sa ne wa ni ga wo ga da yo""".split()) - _EN_WORDS
-
-def _norm_text(s: str) -> str:
-    s = re.sub(r"\(.*?\)|\[.*?\]", " ", (s or "").lower())
-    s = re.sub(r"[^\w\s]", " ", s)
-    return re.sub(r"\s+", " ", s).strip()
-
-def looks_english(synced_text: str) -> bool:
-    """Heuristic language check: English function words dominate, no non-Latin
-    script and no romanised Hindi/Spanish/French/etc. markers."""
-    text = re.sub(r"\[[^\]]*\]", " ", synced_text or "")
-    letters = [c for c in text if c.isalpha()]
-    if len(letters) < 40:
-        return False
-    foreign = sum(1 for c in letters if ord(c) > 0xBF)          # non-ASCII letters (scripts / accents)
-    if foreign / len(letters) > 0.03:
-        return False
-    words = re.findall(r"[a-z]+(?:'[a-z]+)?", text.lower())
-    if len(words) < 20:
-        return False
-    en = sum(1 for w in words if w in _EN_WORDS) / len(words)
-    other = sum(1 for w in words if w in _OTHER_WORDS) / len(words)
-    return en >= 0.22 and other <= 0.10 and en >= other * 2.5
-
-def _sim(a: str, b: str) -> float:
-    if not a or not b:
-        return 0.0
-    r = SequenceMatcher(None, a, b).ratio()
-    if len(a) >= 4 and len(b) >= 4 and (a in b or b in a):
-        r = max(r, 0.9)
-    return r
-
-def score_lyrics_candidate(artist: str, track: str, d: dict, duration_s: float):
-    """Return a match score (higher = better) or None if this is not the same song."""
-    name = _norm_text(d.get("trackName") or "")
-    art = _norm_text(d.get("artistName") or "")
-    if not name:
-        return None
-    nt, na = _norm_text(track), _norm_text(artist)
-
-    t1 = _sim(nt, name)
-    a1 = _sim(na, art) if na else None
-    if na:                                   # title may be written "Song - Artist"
-        t2, a2 = _sim(na, name), _sim(nt, art)
-        if t2 > t1:
-            t1, a1 = t2, a2
-    if t1 < 0.75:
-        return None
-    if a1 is not None and a1 < 0.5:
-        return None
-
-    score = t1 if a1 is None else 0.65 * t1 + 0.35 * a1
-
-    dur = d.get("duration") or 0
-    if duration_s > 0 and dur:
-        diff = abs(dur - duration_s)
-        if diff > 8:                         # different cut -> timing would be wrong
-            return None
-        if a1 is None and diff > 5:
-            return None
-        score -= 0.01 * diff
-    elif a1 is None and t1 < 0.9:
-        return None
-    return score
-
-class LyricsWorker(QThread):
-    """Fetches time-synced lyrics from the lrclib.net community database and preserves the song's original language.
-    Nothing is bundled in the app: lyrics are looked up for the playing song and cached locally."""
-    lyrics_ready = pyqtSignal(list, int)
-
-    HEADERS = {"User-Agent": "OxygenMusic/1.0"}
-
-    def __init__(self, query: str, duration_s: float = 0.0, token: int = 0):
-        super().__init__()
-        self.query = query
-        self.duration_s = duration_s
-        self.token = token
-        self.cache_key = f"v4|{query}"
-
-    @staticmethod
-    def split_title(title: str):
-        t = re.sub(r'\(.*?\)|\[.*?\]|【.*?】', ' ', title)
-        t = re.split(r'\s*[|•]\s*', t)[0]
-        t = re.sub(r'(?i)\b(official\s+(music\s+)?(video|audio|lyric\s+video)|lyric\s+video|lyrics?|visuali[sz]er|full\s+song|hd|hq|4k)\b', ' ', t)
-        t = re.sub(r'\s+', ' ', t).strip(' -–—')
-        artist, track = "", t
-        parts = re.split(r'\s[-–—]\s', t, maxsplit=1)
-        if len(parts) == 2:
-            artist, track = parts[0].strip(), parts[1].strip()
-        track = re.sub(r'(?i)\s+(ft\.?|feat\.?|featuring)\s+.*$', '', track).strip()
-        artist = re.sub(r'(?i)\s*-?\s*(topic|vevo)$', '', artist).strip()
-        return artist, track
-
-    @staticmethod
-    def parse_synced(raw: str):
-        parsed = []
-        for line in raw.split('\n'):
-            stamps = re.findall(r'\[(\d+):(\d{2})(?:[.:](\d{1,3}))?\]', line)
-            if not stamps:
-                continue
-            text = re.sub(r'\[[^\]]*\]', '', line).strip() or "♪"
-            for m, s, frac in stamps:
-                frac = frac or "0"
-                ms = int(frac) * (100 if len(frac) == 1 else 10 if len(frac) == 2 else 1)
-                parsed.append((int(m) * 60000 + int(s) * 1000 + ms, text))
-        parsed.sort(key=lambda x: x[0])
-        return parsed
-
-    def cache_get(self):
-        try:
-            conn = sqlite3.connect(DB_PATH, timeout=5)
-            row = conn.cursor().execute("SELECT data FROM lyrics_cache WHERE key = ?", (self.cache_key,)).fetchone()
-            conn.close()
-            if row:
-                return [(int(t), str(x)) for t, x in json.loads(row[0])]
-        except Exception:
-            pass
-        return []
-
-    def cache_put(self, lyrics):
-        try:
-            conn = sqlite3.connect(DB_PATH, timeout=5)
-            conn.cursor().execute("INSERT OR REPLACE INTO lyrics_cache (key, data) VALUES (?, ?)", (self.cache_key, json.dumps(lyrics)))
-            conn.commit()
-            conn.close()
-        except Exception:
-            pass
-
-    def fetch_online(self):
-        artist, track = self.split_title(self.query)
-        attempts = []
-        if artist and track:
-            attempts.append({"track_name": track, "artist_name": artist})
-            attempts.append({"q": f"{artist} {track}"})
-        attempts.append({"q": track or self.query})
-
-        # gather candidates from every search, then keep only the one that really is this song
-        seen, cands = set(), []
-        for params in attempts:
-            try:
-                res = requests.get("https://lrclib.net/api/search", params=params, headers=self.HEADERS, timeout=8)
-                data = res.json() if res.status_code == 200 else []
-            except Exception:
-                continue
-            for d in data or []:
-                key = d.get("id") or (d.get("trackName"), d.get("artistName"), d.get("duration"))
-                if key in seen or not d.get("syncedLyrics") or d.get("instrumental"):
-                    continue
-                seen.add(key)
-                cands.append(d)
-
-        best, best_score = None, 0.0
-        for d in cands:
-            score = score_lyrics_candidate(artist, track, d, self.duration_s)
-            if score is None:
-                continue
-            if score > best_score:
-                best, best_score = d, score
-        return self.parse_synced(best["syncedLyrics"]) if best else []
-
-    def run(self):
-        try:
-            lyrics = self.cache_get()
-            if not lyrics:
-                lyrics = self.fetch_online()
-                if lyrics:
-                    self.cache_put(lyrics)
-            self.lyrics_ready.emit(lyrics or [], self.token)
-        except Exception:
-            self.lyrics_ready.emit([], self.token)
-
-# -------------------------------------------------------------------------
-# AUTOMATIC LYRIC SYNC (uses the song's own audio - no manual steps)
-# -------------------------------------------------------------------------
-FRAME_MS = 40   # spectrogram frame length (matches AudioAnalysisWorker)
-
-def onset_flux(spec) -> np.ndarray:
-    """How strongly new sound starts in the vocal range (~200 Hz - 3.5 kHz), per 40 ms frame."""
-    S = np.asarray(spec, dtype=np.float32)
-    band = S[:, 16:42] if S.shape[1] >= 42 else S
-    d = np.diff(band, axis=0, prepend=band[:1])
-    flux = np.maximum(d, 0.0).sum(axis=1)
-    k = np.array([1, 2, 3, 2, 1], dtype=np.float32)
-    flux = np.convolve(flux, k / k.sum(), mode="same")
-    p95 = float(np.percentile(flux, 95)) if len(flux) else 0.0
-    return np.clip(flux / p95, 0.0, 1.5) if p95 > 0 else flux
-
-def auto_calibrate_offset(times_ms, flux, max_shift_ms: int = 5000) -> int:
-    """Find how far the lyric timestamps are from the real vocal entries by testing every shift
-    (+-5 s) and keeping the one where lyric line starts land on the strongest onsets.
-    Returns the offset in ms (>0 = show lyrics later); 0 when the timing already fits or the evidence is weak."""
-    starts = np.array([t for t in times_ms if t >= 0], dtype=np.int64)
-    if len(starts) < 8 or len(flux) < 100:
-        return 0
-    max_f = max_shift_ms // FRAME_MS
-    deltas = np.arange(-max_f, max_f + 1)
-    idx = (starts // FRAME_MS)[:, None] + deltas[None, :]
-    valid = (idx >= 0) & (idx < len(flux))
-    vals = np.where(valid, flux[np.clip(idx, 0, len(flux) - 1)], 0.0)
-    cnt = valid.sum(axis=0)
-    score = np.where(cnt >= max(6, int(0.8 * len(starts))), vals.sum(axis=0) / np.maximum(cnt, 1), np.nan)
-    if np.all(np.isnan(score)):
-        return 0
-    zero = max_f
-    best = int(np.nanargmax(score))
-    sd = float(np.nanstd(score))
-    if sd < 1e-6 or not np.isfinite(score[zero]):
-        return 0
-    z = (float(score[best]) - float(np.nanmean(score))) / sd
-    if abs(best - zero) * FRAME_MS < 120:            # already in sync
-        return 0
-    if z < 3.0 or score[best] < 1.25 * score[zero]:   # not convincingly better than the original timing
-        return 0
-    return int(deltas[best] * FRAME_MS)
-
-
-def refine_synced_timing(lines, flux, search_ms=650):
-    """Refine existing LRC line starts against this exact audio.
-
-    The online LRC remains the authoritative text/order.  Only timestamps are
-    moved when the audio contains a clear vocal/onset peak nearby.  This makes
-    a downloaded LRC survive different intros/outros/cuts much better than a
-    single global offset while avoiding large speculative shifts.
-    """
-    if not lines or flux is None or len(flux) < 100:
-        return lines
-
-    arr = np.asarray(flux, dtype=np.float32)
-    frame_ms = FRAME_MS
-    out = []
-    prev = -1
-
-    for t, lyric in lines:
-        base = int(t)
-        center = max(0, min(len(arr) - 1, base // frame_ms))
-        radius = max(1, int(search_ms / frame_ms))
-        lo = max(0, center - radius)
-        hi = min(len(arr), center + radius + 1)
-
-        local = arr[lo:hi]
-        if len(local) == 0:
-            out.append((base, lyric))
-            prev = base
-            continue
-
-        # Prefer a local maximum rather than the loudest frame of a sustained
-        # vowel.  A confidence gate prevents chorus/background beats from
-        # rewriting otherwise-good LRC timestamps.
-        candidates = []
-        for j in range(1, len(local) - 1):
-            if local[j] >= local[j - 1] and local[j] > local[j + 1]:
-                candidates.append((float(local[j]), lo + j))
-        if not candidates:
-            candidates = [(float(np.max(local)), lo + int(np.argmax(local)))]
-
-        peak_val, peak_i = max(candidates, key=lambda x: x[0])
-        baseline = float(np.median(local)) + 1e-6
-        confidence = peak_val / baseline
-
-        candidate_ms = int(peak_i * frame_ms)
-        delta = candidate_ms - base
-
-        # Only trust strong evidence and keep correction deliberately small.
-        if confidence >= 1.45 and abs(delta) <= search_ms:
-            corrected = candidate_ms
-        else:
-            corrected = base
-
-        # Preserve lyric order and avoid collapsing adjacent lines.
-        if prev >= 0:
-            corrected = max(corrected, prev + 80)
-        out.append((corrected, lyric))
-        prev = corrected
-
-    return out
-
-
-def auto_align_plain(lines, duration_ms: int, flux):
-    """Time un-timestamped lines automatically: snap each line to a real vocal onset in the audio,
-    in order, while keeping gaps roughly proportional to line length (dynamic programming).
-    Returns [(ms, line)] or None if the audio gives too little to go on."""
-    n = len(lines)
-    if n < 4 or len(flux) < 100:
-        return None
-    thr = max(0.25, float(np.percentile(flux, 70)))
-    cand = [i for i in range(1, len(flux) - 1) if flux[i] >= thr and flux[i] >= flux[i - 1] and flux[i] > flux[i + 1]]
-    cand.sort(key=lambda i: -flux[i])                 # strongest first, keep them >= 0.4 s apart
-    kept = []
-    for i in cand:
-        if all(abs(i - j) >= 10 for j in kept):
-            kept.append(i)
-        if len(kept) >= 700:
-            break
-    kept.sort()
-    if len(kept) < n:
-        return None
-
-    pt = np.array(kept, dtype=np.float64) * FRAME_MS / 1000.0     # seconds
-    pv = flux[kept].astype(np.float64)
-    dur = (duration_ms if duration_ms and duration_ms > 0 else len(flux) * FRAME_MS) / 1000.0
-    w = np.array([max(len(l), 8) for l in lines], dtype=np.float64)
-    gaps = w[:-1] / w.sum() * (0.86 * dur)                       # expected seconds from line i to i+1
-    lam, lam0, NEG = 0.012, 0.003, -1e9
-
-    G = pt[None, :] - pt[:, None]                                  # G[q, p] = t_p - t_q
-    allowed = G >= 0.6
-    dp = pv - lam0 * (pt - 0.07 * dur) ** 2
-    back = np.zeros((n, len(pt)), dtype=np.int64)
-    for i in range(1, n):
-        cand_m = np.where(allowed, dp[:, None] - lam * (G - gaps[i - 1]) ** 2, NEG)
-        b = np.argmax(cand_m, axis=0)
-        dp = cand_m[b, np.arange(len(pt))] + pv
-        back[i] = b
-    p = int(np.argmax(dp))
-    if dp[p] < NEG / 2:
-        return None
-    order = [p]
-    for i in range(n - 1, 0, -1):
-        p = int(back[i][p])
-        order.append(p)
-    order.reverse()
-    return [(int(pt[j] * 1000), lines[i]) for i, j in enumerate(order)]
-
-# -------------------------------------------------------------------------
-# USER-IMPORTED LYRICS (.lrc / .txt / pasted text) - saved per song, used before any online lookup
-# -------------------------------------------------------------------------
-def parse_user_lyrics(text: str):
-    """('synced', [(ms, line)]) for LRC-style text, ('plain', [line]) otherwise, (None, []) if empty."""
-    raw = (text or "").replace("\r\n", "\n").replace("\r", "\n")
-    synced = LyricsWorker.parse_synced(raw)
-    non_empty = [l for l in raw.split("\n") if l.strip()]
-    if len(synced) >= 3 and len(synced) >= 0.3 * len(non_empty):
-        return "synced", synced
-    plain = [l.strip() for l in non_empty if not re.fullmatch(r"\[[^\]]*\]", l.strip())]   # drop [Chorus], [ar:..]
-    plain = [re.sub(r"\[\d+:\d{2}(?:[.:]\d{1,3})?\]", "", l).strip() for l in plain]
-    plain = [l for l in plain if l]
-    return ("plain", plain) if plain else (None, [])
-
-def spread_plain_lines(lines, duration_ms: int):
-    """Approximate timing for un-timestamped text: spread lines over the song, weighted by line length."""
-    dur = duration_ms if duration_ms and duration_ms > 0 else 180000
-    start, end = dur * 0.06, dur * 0.94
-    weights = [max(len(l), 8) for l in lines]
-    total = float(sum(weights)) or 1.0
-    out, acc = [], 0.0
-    for line, wt in zip(lines, weights):
-        out.append((int(start + (end - start) * acc / total), line))
-        acc += wt
-    return out
-
-def save_imported_lyrics(key: str, kind: str, lines):
-    conn = sqlite3.connect(DB_PATH, timeout=5)
-    conn.cursor().execute("INSERT OR REPLACE INTO imported_lyrics (key, data) VALUES (?, ?)",
-                          (key, json.dumps({"kind": kind, "lines": lines})))
-    conn.commit()
-    conn.close()
-
-def load_imported_lyrics(key: str):
-    try:
-        conn = sqlite3.connect(DB_PATH, timeout=5)
-        row = conn.cursor().execute("SELECT data FROM imported_lyrics WHERE key = ?", (key,)).fetchone()
-        conn.close()
-        if row:
-            obj = json.loads(row[0])
-            return obj["kind"], obj["lines"]
-    except Exception:
-        pass
-    return None
-
-def load_lyric_offset(key: str):
-    """Manually saved timing fix for a song, or None -> timing is automatic."""
-    try:
-        conn = sqlite3.connect(DB_PATH, timeout=5)
-        row = conn.cursor().execute("SELECT offset_ms FROM lyric_offsets WHERE key = ?", (key,)).fetchone()
-        conn.close()
-        return int(row[0]) if row else None
-    except Exception:
-        return None
-
-def delete_lyric_offset(key: str):
-    conn = sqlite3.connect(DB_PATH, timeout=5)
-    conn.cursor().execute("DELETE FROM lyric_offsets WHERE key = ?", (key,))
-    conn.commit()
-    conn.close()
-
-def save_lyric_offset(key: str, ms: int):
-    conn = sqlite3.connect(DB_PATH, timeout=5)
-    conn.cursor().execute("INSERT OR REPLACE INTO lyric_offsets (key, offset_ms) VALUES (?, ?)", (key, int(ms)))
-    conn.commit()
-    conn.close()
-
-def delete_imported_lyrics(key: str):
-    conn = sqlite3.connect(DB_PATH, timeout=5)
-    conn.cursor().execute("DELETE FROM imported_lyrics WHERE key = ?", (key,))
-    conn.commit()
-    conn.close()
 
 class SearchWorker(QThread):
     results_signal = pyqtSignal(bool, list, str)
@@ -798,54 +1626,302 @@ class SearchWorker(QThread):
         except Exception as e:
             self.results_signal.emit(False, [], str(e))
 
-class StreamUrlWorker(QThread):
-    stream_ready = pyqtSignal(bool, str, str, str)
+DL_FORMATS = [
+    ("MP3 · 320 kbps (Max MP3)", "mp3_320", "mp3", "320"),
+    ("FLAC · Lossless (~700–1411 kbps)", "flac", "flac", "0"),
+    ("M4A · Best AAC", "m4a", "m4a", "0"),
+]
 
-    def __init__(self, url: str):
+
+class DiscoverSearchWorker(QThread):
+    """Searches free music catalogs (YouTube Music, SoundCloud, Internet Archive FLAC/MP3)."""
+    results_signal = pyqtSignal(bool, list, str)
+
+    def __init__(self, query: str, source: str = "youtube", limit: int = 35):
         super().__init__()
-        self.url = url
+        self.query = (query or "").strip()
+        self.source = source or "youtube"
+        self.limit = max(10, min(50, int(limit or 35)))
 
     def run(self):
         try:
+            if self.source == "archive":
+                self._search_archive()
+            else:
+                self._search_ytdlp()
+        except Exception as e:
+            self.results_signal.emit(False, [], str(e))
+
+    def _search_ytdlp(self):
+        import yt_dlp
+        prefix = f"scsearch{self.limit}:" if self.source == "soundcloud" else f"ytsearch{self.limit}:"
+        src_label = "SoundCloud" if self.source == "soundcloud" else "YouTube Music"
+        opts = {'quiet': True, 'extract_flat': True, 'skip_download': True, 'no_warnings': True}
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"{prefix}{self.query}", download=False)
+            entries = (info or {}).get('entries') or []
+            out = []
+            for idx, item in enumerate(entries, 1):
+                if not item:
+                    continue
+                raw_title = item.get('title') or 'Unknown Title'
+                url = item.get('webpage_url') or item.get('url')
+                if not url and item.get('id') and self.source == "youtube":
+                    url = f"https://www.youtube.com/watch?v={item['id']}"
+                if not url:
+                    continue
+                artist_hint = item.get('uploader') or item.get('channel') or item.get('artist') or ""
+                a, clean_t = split_track_title(raw_title)
+                thumb = item.get('thumbnail') or ""
+                if not thumb and item.get('thumbnails'):
+                    thumb = item['thumbnails'][-1].get('url') or ""
+                dur = int(item.get('duration') or 0)
+                out.append({
+                    'id': url,
+                    'track': idx,
+                    'title': clean_t or raw_title,
+                    'raw_title': raw_title,
+                    'artist': a or artist_hint or src_label,
+                    'album': src_label,
+                    'duration': dur,
+                    'url': url,
+                    'direct_url': '',
+                    'cover': thumb,
+                    'source': self.source,
+                })
+            self.results_signal.emit(True, out, "")
+
+    def _search_archive(self):
+        params = {
+            "q": f"({self.query}) AND mediatype:(audio)",
+            "fl[]": ["identifier", "title", "creator"],
+            "rows": "12",
+            "output": "json",
+        }
+        r = requests.get("https://archive.org/advancedsearch.php", params=params, timeout=10)
+        r.raise_for_status()
+        docs = ((r.json().get("response") or {}).get("docs")) or []
+        out = []
+        idx = 1
+        for d in docs:
+            ident = d.get("identifier")
+            if not ident:
+                continue
+            creator = d.get("creator")
+            if isinstance(creator, list):
+                creator = ", ".join(str(x) for x in creator if x)
+            try:
+                mr = requests.get(f"https://archive.org/metadata/{ident}", timeout=8)
+                meta = mr.json() if mr.ok else {}
+            except Exception:
+                continue
+            files = meta.get("files") or []
+            picked = {}
+            for f in files:
+                name = str(f.get("name") or "")
+                fmt = str(f.get("format") or "")
+                if not name or name.startswith("_"):
+                    continue
+                if name.lower().endswith(".flac") or "Flac" in fmt:
+                    stem = os.path.splitext(name)[0]
+                    picked[stem] = f
+                elif name.lower().endswith(".mp3") or "MP3" in fmt:
+                    stem = os.path.splitext(name)[0]
+                    if stem not in picked:
+                        picked[stem] = f
+            cover_url = f"https://archive.org/services/img/{ident}"
+            item_title = d.get("title") or ident
+            for stem, f in list(picked.items())[:8]:
+                name = f.get("name") or ""
+                ext = os.path.splitext(name)[1].upper().lstrip(".") or "AUDIO"
+                t_name = str(f.get("title") or os.path.basename(stem)).replace("_", " ").strip()
+                dur_raw = f.get("length")
+                dur_s = 0
+                if isinstance(dur_raw, str) and ":" in dur_raw:
+                    try:
+                        parts = [int(float(p)) for p in dur_raw.split(":")]
+                        dur_s = sum(p * (60 ** k) for k, p in enumerate(reversed(parts)))
+                    except Exception:
+                        dur_s = 0
+                elif dur_raw:
+                    try:
+                        dur_s = int(float(dur_raw))
+                    except Exception:
+                        dur_s = 0
+                file_url = f"https://archive.org/download/{ident}/{quote(name)}"
+                out.append({
+                    'id': file_url,
+                    'track': idx,
+                    'title': t_name,
+                    'raw_title': t_name,
+                    'artist': str(f.get("artist") or f.get("creator") or creator or "Internet Archive"),
+                    'album': f"Archive.org · {ext}",
+                    'duration': dur_s,
+                    'url': file_url,
+                    'direct_url': file_url,
+                    'cover': cover_url,
+                    'source': 'archive',
+                })
+                idx += 1
+        self.results_signal.emit(True, out, "")
+
+
+class StreamUrlWorker(QThread):
+    stream_ready = pyqtSignal(bool, str, str, str)
+    cover_meta = pyqtSignal(str, str)
+
+    def __init__(self, url: str, direct_url: str = "", title: str = "", artist: str = "", cover: str = ""):
+        super().__init__()
+        self.url = url
+        self.direct_url = direct_url or ""
+        self.meta_title = title or ""
+        self.meta_artist = artist or ""
+        self.meta_cover = cover or ""
+
+    def run(self):
+        if self.direct_url:
+            self.cover_meta.emit(self.meta_cover, self.meta_artist)
+            self.stream_ready.emit(True, self.direct_url, self.meta_title or "Online Stream", "")
+            return
+        try:
             import yt_dlp
-            ydl_opts = {'format': 'bestaudio/best', 'quiet': True, 'no_warnings': True}
+            STREAM_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            key = hashlib.md5(self.url.encode("utf-8")).hexdigest()[:16]
+            cached = sorted(STREAM_CACHE_DIR.glob(f"{key}.*"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for c in cached:
+                if c.is_file() and c.stat().st_size > 16384 and not c.name.endswith((".part", ".ytdl")):
+                    self.cover_meta.emit(self.meta_cover, self.meta_artist)
+                    self.stream_ready.emit(True, str(c), self.meta_title or "Online Stream", "")
+                    return
+
+            ydl_opts = {
+                'format': 'bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best',
+                'outtmpl': str(STREAM_CACHE_DIR / f"{key}.%(ext)s"),
+                'quiet': True,
+                'no_warnings': True,
+                'noplaylist': True,
+            }
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(self.url, download=False)
-                stream_url = info.get('url')
-                title = info.get('title', 'Online Stream')
-                if stream_url:
-                    self.stream_ready.emit(True, stream_url, title, "")
+                info = ydl.extract_info(self.url, download=True)
+                local_path = ydl.prepare_filename(info) if info else ""
+                title = (info or {}).get('title') or self.meta_title or 'Online Stream'
+                thumb = (info or {}).get('thumbnail') or self.meta_cover or ""
+                if not thumb and (info or {}).get('thumbnails'):
+                    thumb = info['thumbnails'][-1].get('url') or ""
+                artist = (info or {}).get('artist') or (info or {}).get('creator') or (info or {}).get('uploader') or self.meta_artist or ""
+                if local_path and os.path.exists(local_path) and os.path.getsize(local_path) > 1024:
+                    # Keep stream cache bounded to 12 most recent tracks
+                    try:
+                        all_files = sorted(
+                            [p for p in STREAM_CACHE_DIR.iterdir() if p.is_file()],
+                            key=lambda p: p.stat().st_mtime, reverse=True,
+                        )
+                        for old in all_files[12:]:
+                            old.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    self.cover_meta.emit(thumb, artist)
+                    self.stream_ready.emit(True, local_path, title, "")
                 else:
-                    self.stream_ready.emit(False, "", "", "Could not extract direct stream URL.")
+                    self.stream_ready.emit(False, "", "", "Could not load stream audio.")
         except Exception as e:
             self.stream_ready.emit(False, "", "", str(e))
+
 
 class DownloadWorker(QThread):
     finished_signal = pyqtSignal(bool, str, str)
 
-    def __init__(self, url: str):
+    def __init__(self, url: str, dl_format: str = "mp3_320", custom_title: str = "",
+                 cover_url: str = "", direct_url: str = ""):
         super().__init__()
         self.url = url
+        self.dl_format = dl_format or SETTINGS.get("dl_format", "mp3_320")
+        self.custom_title = custom_title or ""
+        self.cover_url = cover_url or ""
+        self.direct_url = direct_url or ""
+
+    def _fmt_spec(self):
+        for _lbl, key, ext, qual in DL_FORMATS:
+            if key == self.dl_format:
+                return ext, qual
+        return "mp3", "320"
 
     def run(self):
+        ext, qual = self._fmt_spec()
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        if self.direct_url:
+            self._download_direct(ext, qual)
+            return
         import yt_dlp
         output_template = str(APP_DIR / "%(title)s.%(ext)s")
         try:
+            pp = {'key': 'FFmpegExtractAudio', 'preferredcodec': ext}
+            if ext == "mp3":
+                pp['preferredquality'] = qual
             ydl_opts = {
-                'format': 'bestaudio[ext=m4a]/bestaudio/best',
+                'format': 'bestaudio/best',
                 'outtmpl': output_template,
                 'quiet': True,
                 'no_warnings': True,
-                'postprocessors': [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'm4a'}],
+                'postprocessors': [pp, {'key': 'FFmpegMetadata'}],
             }
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(self.url, download=True)
                 filename = ydl.prepare_filename(info)
-                audio_path = os.path.splitext(filename)[0] + ".m4a"
+                audio_path = os.path.splitext(filename)[0] + f".{ext}"
                 if not os.path.exists(audio_path):
                     audio_path = filename
+                thumb = self.cover_url or info.get('thumbnail') or ""
+                if thumb and os.path.exists(audio_path):
+                    try:
+                        r = requests.get(thumb, timeout=6)
+                        if r.ok and r.content:
+                            sidecar = os.path.splitext(audio_path)[0] + ".jpg"
+                            Path(sidecar).write_bytes(r.content)
+                    except Exception:
+                        pass
                 title = info.get('title', 'Unknown Title')
                 self.finished_signal.emit(True, audio_path, title)
+        except Exception as e:
+            self.finished_signal.emit(False, str(e), "")
+
+    def _download_direct(self, target_ext: str, qual: str):
+        try:
+            safe = re.sub(r'[\\/:*?"<>|]+', '_', self.custom_title or "Track").strip() or "Track"
+            src_ext = os.path.splitext(self.direct_url.split("?")[0])[1].lstrip(".").lower() or target_ext
+            tmp_src = str(APP_DIR / f"{safe}.{src_ext}")
+            out_path = str(APP_DIR / f"{safe}.{target_ext}")
+            with requests.get(self.direct_url, stream=True, timeout=25) as r:
+                r.raise_for_status()
+                with open(tmp_src, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=65536):
+                        if chunk:
+                            f.write(chunk)
+            if src_ext != target_ext:
+                cmd = ['ffmpeg', '-y', '-nostats', '-loglevel', 'quiet', '-i', tmp_src, '-vn']
+                if target_ext == 'mp3':
+                    cmd += ['-c:a', 'libmp3lame', '-b:a', f'{qual}k']
+                elif target_ext == 'flac':
+                    cmd += ['-c:a', 'flac']
+                else:
+                    cmd += ['-c:a', 'aac', '-b:a', '256k']
+                cmd.append(out_path)
+                proc = subprocess.run(cmd, timeout=60)
+                if proc.returncode == 0 and os.path.exists(out_path):
+                    try:
+                        os.remove(tmp_src)
+                    except Exception:
+                        pass
+                else:
+                    out_path = tmp_src
+            if self.cover_url and os.path.exists(out_path):
+                try:
+                    r = requests.get(self.cover_url, timeout=6)
+                    if r.ok and r.content:
+                        Path(os.path.splitext(out_path)[0] + ".jpg").write_bytes(r.content)
+                except Exception:
+                    pass
+            self.finished_signal.emit(True, out_path, self.custom_title or safe)
         except Exception as e:
             self.finished_signal.emit(False, str(e), "")
 
@@ -878,8 +1954,8 @@ class CircledDownloadButton(QAbstractButton):
         radius = 15.0 * self.hover_scale
 
         is_hovered = self.underMouse()
-        bg_color = QColor(235, 0, 41) if is_hovered else QColor(255, 255, 255, 18)
-        border_color = QColor(235, 0, 41) if is_hovered else QColor(255, 255, 255, 50)
+        bg_color = accent() if is_hovered else QColor(255, 255, 255, 18)
+        border_color = accent() if is_hovered else QColor(255, 255, 255, 50)
 
         painter.setBrush(bg_color)
         painter.setPen(QPen(border_color, 1.4))
@@ -919,280 +1995,548 @@ class SearchResultItemWidget(QWidget):
 # PURE VISUALIZER STAGE WITH WIDER GAP & HIGH-DENSITY MIRRORED BARS
 # -------------------------------------------------------------------------
 class PureVisualizerStage(QWidget):
+    video_tint_changed = pyqtSignal(object)
+    double_clicked = pyqtSignal()
+
     def __init__(self, is_dark=True, parent=None):
         super().__init__(parent)
         self.is_dark = is_dark
-        self.num_bars_half = 48
+        self.corner_radius = 22.0
+        self.num_bars_half = 96
+        self._bar_x = np.linspace(0.0, 1.0, self.num_bars_half, dtype=np.float32)
+        self._eq_lift = np.linspace(0.86, 1.52, self.num_bars_half, dtype=np.float32)
+        self._sync_pos_ms = 0.0
+        self._sync_ts = time.monotonic()
         self.current_heights = np.zeros(self.num_bars_half, dtype=np.float32)
         self.target_heights = np.zeros(self.num_bars_half, dtype=np.float32)
         self.smooth_targets = np.zeros(self.num_bars_half, dtype=np.float32)
         self.spectrum_data = None
         self.spatial_phase = 0.0
-        self.lyrics = []
-        self.lyric_times = []
-        self.lyric_idx = -2
-        self.lyric_t = 1.0
-        self.lyrics_state = "idle"   # idle / loading / none / ok
-        self.lyric_offset_ms = 0     # >0 shows lyrics later, <0 earlier (saved per song)
-        self.is_playing = False
-        self._pos_base = 0.0         # last position reported by the player (ms)
-        self._pos_stamp = time.monotonic()
-        self.current_lyric_text = ""
+        # customization (set from the Customize dialog)
+        self.viz_style = "peaks"     # bars / wave / dots / peaks
+        self.viz_color = "sync"      # sync / accent / rainbow / mono
+        self.viz_gain = 1.0
+        self.show_bars = True
+        self.has_search = True
+        self.cover_in_card = True    # False in fullscreen so stage paints album cover directly
+        self.peak_heights = np.zeros(self.num_bars_half, dtype=np.float32)
+        self.tint = None             # colour taken from the album art (None = song/accent color)
+        self.cover_pm = None
+        self.cover_in = 1.0          # 0..1 entrance of a new cover (fade + gentle scale)
+        self.video_img = None        # legacy unused
+        self.video_alpha = 0.0
+        self.video_target = 0.0
+        self.bg_dim = 62
+        self.show_cover = True
+        self.playing = False
+        self._last_tick = time.monotonic()
+
+        # music-sync color & beat telemetry
+        self._video_tint_target = None
+        self._video_tint = None
+        self._bg_tint = None
+        self._emitted_vid_tint = None
+        self._vid_tint_sample_ts = 0.0
+        self._vid_tint_emit_ts = 0.0
+        self._prev_bass = 0.0
+        self._beat_pulse = 0.0
+        self._e_bass = 0.0
+        self._e_mid = 0.0
+        self._e_high = 0.0
+        self._e_energy = 0.0
+        self._e_centroid = 0.4
+        self._music_hue_phase = 0.0
 
         self.anim_timer = QTimer(self)
         self.anim_timer.timeout.connect(self.physics_tick)
-        self.anim_timer.start(8)  # ~120 Hz UI interpolation for fluid Liquid Glass motion
+
+    def _wake_anim(self):
+        self._last_tick = time.monotonic()
+        if not self.anim_timer.isActive():
+            self.anim_timer.start(16)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def set_playing(self, playing: bool):
+        self.playing = bool(playing)
+        if self.playing:
+            self._sync_ts = time.monotonic()
+        self._wake_anim()
 
     def set_spectrum(self, spectrum):
         self.spectrum_data = spectrum
-        if spectrum is None:
+        if spectrum is None and not self.playing:
             self.target_heights.fill(0.0)
-
-    def set_lyrics(self, lyrics_list):
-        self.lyrics = list(lyrics_list)
-        self.lyric_times = [t for t, _ in self.lyrics]
-        self.lyrics_state = "ok" if self.lyrics else "none"
-        self.lyric_idx = -2
-        self.lyric_t = 1.0
-
-    def set_lyrics_state(self, state: str):
-        self.lyrics = []
-        self.lyric_times = []
-        self.lyrics_state = state
-        self.lyric_idx = -2
-        self.lyric_t = 1.0
+        self._wake_anim()
 
     def gap_width(self, w: float) -> float:
         return max(160.0, min(340.0, (w - 60.0) * 0.34))
 
-    def set_playing(self, playing: bool):
-        self._pos_base = self._estimated_pos()
-        self._pos_stamp = time.monotonic()
-        self.is_playing = playing
-
-    def _estimated_pos(self) -> float:
-        """High-resolution playback clock between QMediaPlayer positionChanged signals."""
-        if not self.is_playing:
-            return self._pos_base
-        # Keep interpolation bounded so a stalled/late multimedia callback
-        # cannot jump the lyric state by several seconds.
-        return self._pos_base + min(1000.0, (time.monotonic() - self._pos_stamp) * 1000.0)
-
-    def update_lyric_index(self, pos_ms: float):
-        if not self.lyric_times:
-            return
-        # LRC timestamps describe the instant the line begins. Do not use the
-        # old 150 ms look-ahead: it made every line visibly early.  A small
-        # 20 ms display lead compensates for paint/audio scheduling without
-        # changing the actual lyric timestamp.
-        effective_pos = pos_ms - self.lyric_offset_ms + 20.0
-        idx = bisect.bisect_right(self.lyric_times, effective_pos) - 1
-        if idx != self.lyric_idx:
-            step_forward = (idx == self.lyric_idx + 1)
-            self.lyric_idx = idx
-            self.lyric_t = 0.0 if step_forward else 1.0   # animate normal progress, snap on seeks
-
-    def set_lyric_offset(self, ms: int):
-        self.lyric_offset_ms = int(ms)
-        self.update_lyric_index(self._estimated_pos())
-
     def sync_to_timestamp(self, pos_ms: int):
-        if self.spectrum_data is not None:
-            chunk_idx = int(pos_ms / 40)
-            if chunk_idx < len(self.spectrum_data):
-                raw = self.spectrum_data[chunk_idx]
-                xp = np.linspace(0, 1, len(raw))
-                x = np.linspace(0, 1, self.num_bars_half)
-                interpolated = np.interp(x, xp, raw)
-                smoothed = np.copy(interpolated)
-                kernel = np.array([0.2, 0.6, 0.2])
-                smoothed = np.convolve(interpolated, kernel, mode='same')
-                self.target_heights = np.maximum(smoothed, 0.04)
-            else:
-                self.target_heights *= 0.88
-        else:
-            self.target_heights = np.maximum(self.target_heights * 0.88, 0.02)
+        self._sync_pos_ms = float(pos_ms)
+        self._sync_ts = time.monotonic()
+        if self.playing:
+            self._update_live_targets(self._sync_ts)
 
-        self._pos_base = float(pos_ms)
-        self._pos_stamp = time.monotonic()
-        self.update_lyric_index(pos_ms)
+    def _update_live_targets(self, now: float):
+        if not self.playing:
+            return
+        spec = self.spectrum_data
+        if spec is not None and len(spec) > 0:
+            advance_ms = min(650.0, max(0.0, (now - self._sync_ts) * 1000.0))
+            f_idx = max(0.0, (self._sync_pos_ms + advance_ms) / 40.0)
+            i0 = int(f_idx)
+            if i0 < len(spec):
+                frac = f_idx - i0
+                r0 = spec[i0]
+                r1 = spec[min(i0 + 1, len(spec) - 1)]
+                raw = r0 if frac < 1e-4 else (r0 * (1.0 - frac) + r1 * frac)
+                xp = np.linspace(0.0, 1.0, len(raw), dtype=np.float32)
+                interp = np.interp(self._bar_x, xp, raw).astype(np.float32)
+                padded = np.pad(interp, 1, mode='edge')
+                smoothed = np.convolve(padded, np.array([0.16, 0.68, 0.16], dtype=np.float32), mode='valid')
+                self.target_heights = np.maximum(smoothed, 0.025).astype(np.float32)
+            else:
+                self.target_heights *= 0.90
+        else:
+            # fluid multi-harmonic motion across all bands while stream audio analyzes
+            x = self._bar_x * (math.pi * 3.0)
+            wave = (
+                0.18
+                + 0.12 * np.sin(x - self.spatial_phase * 3.4)
+                + 0.08 * np.cos(x * 1.9 + self.spatial_phase * 2.5)
+                + 0.05 * np.sin(x * 3.7 - self.spatial_phase * 4.2)
+            )
+            self.target_heights = np.clip(wave, 0.03, 0.42).astype(np.float32)
 
     def physics_tick(self):
-        self.spatial_phase += 0.010
-        if self.lyric_t < 1.0:
-            # Critically-damped-feeling ease: quick response, no mechanical snap.
-            self.lyric_t = min(1.0, self.lyric_t + 0.095)
-        if self.is_playing and self.lyric_times:
-            self.update_lyric_index(self._estimated_pos())   # line changes land on time, not on the next player tick
-        self.smooth_targets += (self.target_heights - self.smooth_targets) * 0.22
-        for i in range(self.num_bars_half):
-            target = self.smooth_targets[i]
-            curr = self.current_heights[i]
-            if target > curr:
-                self.current_heights[i] += (target - curr) * 0.30
+        now = time.monotonic()
+        dt = max(0.001, min(0.05, now - self._last_tick))
+        self._last_tick = now
+        self.spatial_phase += 0.95 * dt
+        self.video_alpha = 0.0
+        if self.cover_in < 1.0:
+            self.cover_in = min(1.0, self.cover_in + dt * 2.8)
+        if self.playing:
+            self._update_live_targets(now)
+        else:
+            self.target_heights *= math.exp(-dt * 14.0)
+            self.target_heights[self.target_heights < 1e-3] = 0.0
+
+        t_k = 1.0 - math.exp(-dt * 20.0)
+        up_k = 1.0 - math.exp(-dt * 26.0)
+        dn_k = 1.0 - math.exp(-dt * 8.5)
+        self.smooth_targets += (self.target_heights - self.smooth_targets) * t_k
+        rise = self.smooth_targets > self.current_heights
+        self.current_heights = np.where(
+            rise,
+            self.current_heights + (self.smooth_targets - self.current_heights) * up_k,
+            self.current_heights - (self.current_heights - self.smooth_targets) * dn_k,
+        )
+        # Smooth graceful falling peak caps like the reference recording
+        self.peak_heights = np.maximum(self.peak_heights - dt * 0.28, self.current_heights)
+        if not self.playing:
+            self.current_heights[self.current_heights < 1e-4] = 0.0
+            self.peak_heights[self.peak_heights < 1e-4] = 0.0
+
+        # Audio-reactive beat, band energy, and harmonic color phase
+        h = self.current_heights
+        n = len(h)
+        b_end = max(1, n // 5)
+        m_end = max(b_end + 1, (n * 3) // 5)
+        bass = float(np.mean(h[:b_end]))
+        mid = float(np.mean(h[b_end:m_end]))
+        high = float(np.mean(h[m_end:]))
+        energy = float(np.mean(h))
+        wsum = float(np.sum(h))
+        centroid = float(np.sum(np.arange(len(h)) * h) / (wsum * max(1, len(h) - 1))) if wsum > 1e-4 else 0.4
+
+        beat_flux = max(0.0, bass - self._prev_bass)
+        self._prev_bass = bass
+        instant_pulse = min(1.0, beat_flux * 6.0 + max(0.0, bass - 0.48) * 0.90)
+        self._beat_pulse = max(self._beat_pulse * math.exp(-dt * 7.5), instant_pulse)
+
+        ek = 1.0 - math.exp(-dt * 7.5)
+        self._e_bass += (bass - self._e_bass) * ek
+        self._e_mid += (mid - self._e_mid) * ek
+        self._e_high += (high - self._e_high) * ek
+        self._e_energy += (energy - self._e_energy) * ek
+        self._e_centroid += (centroid - self._e_centroid) * (1.0 - math.exp(-dt * 4.5))
+        if self.playing:
+            self._music_hue_phase += dt * (0.45 + 1.45 * self._e_energy + 1.2 * self._beat_pulse)
+
+        # Smoothly blend background color toward active song tint
+        goal_tint = self._active_tint()
+        bg_settling = False
+        if self._bg_tint is None:
+            self._bg_tint = QColor(goal_tint)
+        else:
+            dr = goal_tint.red() - self._bg_tint.red()
+            dg = goal_tint.green() - self._bg_tint.green()
+            db = goal_tint.blue() - self._bg_tint.blue()
+            if abs(dr) + abs(dg) + abs(db) > 2:
+                ck = 1.0 - math.exp(-dt * 4.2)
+                self._bg_tint = QColor(
+                    int(round(self._bg_tint.red() + dr * ck)),
+                    int(round(self._bg_tint.green() + dg * ck)),
+                    int(round(self._bg_tint.blue() + db * ck)),
+                )
+                bg_settling = True
             else:
-                self.current_heights[i] -= (curr - target) * 0.10
+                self._bg_tint = QColor(goal_tint)
+
+        self.update()
+        if (not self.playing and not bg_settling and self.cover_in >= 1.0
+                and self._beat_pulse < 1e-3
+                and float(self.current_heights.max()) == 0.0
+                and float(self.peak_heights.max()) == 0.0):
+            self.anim_timer.stop()
+
+    # ------------------------- music-sync palette & visualizer styles -------------------------
+    def _active_tint(self) -> QColor:
+        if self.tint is not None and SETTINGS.get("dynamic_color", True):
+            return QColor(self.tint)
+        if self._video_tint is not None and SETTINGS.get("dynamic_color", True):
+            return QColor(self._video_tint)
+        return accent()
+
+    def _sync_band_color(self, norm_f: float, intensity: float = 0.5, alpha: int = 230) -> QColor:
+        a = max(0, min(255, int(alpha)))
+        if self.viz_color == "rainbow":
+            hue = (norm_f * 0.85 + self._music_hue_phase * 0.09) % 1.0
+            sat = min(1.0, 0.74 + 0.18 * self._beat_pulse)
+            val = 0.96 if self.is_dark else 0.84
+            return QColor.fromHsvF(hue, sat, val, a / 255.0)
+        if self.viz_color == "mono":
+            base_v = 248 if self.is_dark else 38
+            c = QColor(base_v, base_v + 2, base_v + 6 if self.is_dark else base_v + 8)
+            c.setAlpha(a)
+            return c
+        base = self._bg_tint if self._bg_tint is not None else self._active_tint()
+        if self.viz_color == "accent":
+            c = QColor(base)
+            if self.is_dark and intensity > 0.6:
+                c = c.lighter(int(100 + 25 * (intensity - 0.6)))
+            c.setAlpha(a)
+            return c
+        # Default "sync": rich harmonic music-sync colors reactive to bass, centroid, treble & beats
+        ah, asat, aval, _ = base.getHsvF()
+        if ah < 0.0 or asat < 0.15:
+            fh, fs, _, _ = accent().getHsvF()
+            ah = max(0.0, fh)
+            asat = max(0.76, fs)
+        hue_shift = (
+            -0.022 * self._e_bass
+            + 0.045 * (self._e_centroid - 0.35)
+            + 0.018 * math.sin(self._music_hue_phase)
+            + norm_f * (0.045 + 0.025 * self._e_high)
+        )
+        hue = (ah + hue_shift) % 1.0
+        sat = max(0.74 if self.is_dark else 0.78, min(1.0, asat + 0.12 * self._beat_pulse))
+        val = min(1.0, (0.82 + 0.18 * min(1.0, intensity + 0.45 * self._beat_pulse)) if self.is_dark else (0.64 + 0.24 * min(1.0, intensity + 0.3 * self._beat_pulse)))
+        return QColor.fromHsvF(hue, sat, val, a / 255.0)
+
+    def set_cover(self, pm):
+        if pm is not None and pm is not self.cover_pm:
+            self.cover_in = 0.0
+        self.cover_pm = pm
+        self._wake_anim()
         self.update()
 
-    def draw_lyrics(self, painter, w, h):
-        """Synced lyrics in the empty space between the two visualizer halves:
-        previous / current / next lines glide upward as the song moves on."""
-        gap_w = self.gap_width(w)
-        text_w = gap_w - 20.0
-        cx = w / 2.0
-        x0 = cx - text_w / 2.0
-        fg = QColor(255, 255, 255) if self.is_dark else QColor(29, 29, 31)
-        flags = (Qt.AlignmentFlag.AlignHCenter.value | Qt.AlignmentFlag.AlignTop.value
-                 | Qt.TextFlag.TextWordWrap.value)
+    def set_video_frame(self, img):
+        self.video_img = None
+        self.video_alpha = 0.0
+        self.video_target = 0.0
 
+    def cover_layout(self, w, h):
+        """Album cover centred in fullscreen mode."""
+        pm = self.cover_pm
+        if not self.show_cover or pm is None or pm.isNull() or h < 360:
+            return None
+        s = min(max(160.0, min(320.0, w * 0.28)), h * 0.42)
+        return QRectF(w / 2.0 - s / 2.0, h * 0.44 - s / 2.0, s, s)
+
+    def draw_cover(self, painter, w, h):
+        rect = self.cover_layout(w, h)
+        if rect is None:
+            return
         painter.save()
-        painter.setClipRect(QRectF(cx - gap_w / 2.0, 78.0, gap_w, max(0.0, h - 78.0 - 36.0)))
+        e = 1.0 - (1.0 - self.cover_in) ** 3
+        if e < 0.999:
+            painter.setOpacity(e)
+            sc = 0.94 + 0.06 * e
+            cen = rect.center()
+            painter.translate(cen.x(), cen.y() + (1.0 - e) * 8.0)
+            painter.scale(sc, sc)
+            painter.translate(-cen.x(), -cen.y())
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 22.0, 22.0)
+        painter.setClipPath(clip)
+        painter.drawPixmap(rect.toRect(), self.cover_pm)
+        painter.setClipping(False)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(255, 255, 255, 70), 1.2))
+        painter.drawPath(clip)
+        painter.restore()
 
-        if not self.lyrics:
-            msg = {"loading": "Searching lyrics…", "none": "Lyrics unavailable"}.get(self.lyrics_state, "")
-            if msg:
-                f = QFont("-apple-system")
-                f.setPointSizeF(10.0)
-                painter.setFont(f)
-                painter.setOpacity(0.5)
-                painter.setPen(fg)
-                if self.lyrics_state == "none":
-                    box = QRectF(x0, h * 0.5 - 30.0, text_w, 60.0)
-                    align = Qt.AlignmentFlag.AlignHCenter.value | Qt.AlignmentFlag.AlignBottom.value | Qt.TextFlag.TextWordWrap.value
-                else:
-                    box = QRectF(x0, 78.0, text_w, h - 78.0 - 36.0)
-                    align = Qt.AlignmentFlag.AlignCenter.value
-                painter.drawText(box, align, msg)
+    def _draw_bottom_bars(self, painter, w, h, heights_l, peaks_l, style: str, cap_col: QColor):
+        """Draw crisp full-width mirrored bottom bars + floating peak dots like the second recording."""
+        is_fs = float(self.corner_radius) <= 0.5
+        pad_x = 6.0 if is_fs else 18.0
+        span_w = max(40.0, float(w) - pad_x * 2.0)
+        bot_y = float(h) - (6.0 if is_fs else 12.0)
+        max_bot_h = float(h) * 0.48
+        dark_mode = self.is_dark
+
+        m = max(45, min(205, int(round(span_w / 6.6))))
+        if m % 2 == 0:
+            m += 1
+        bar_w = max(2.4, min(3.8, (span_w / float(m)) * 0.54))
+        step_p = (span_w - bar_w) / float(max(1, m - 1))
+
+        u_arr = np.linspace(0.0, 1.0, m, dtype=np.float32)
+        nf_arr = np.clip(np.abs(2.0 * u_arr - 1.0), 0.0, 1.0).astype(np.float32)
+
+        grid_x = np.linspace(0.0, 1.0, len(heights_l), dtype=np.float32)
+        v_arr = np.interp(nf_arr, grid_x, heights_l).astype(np.float32)
+        p_arr = np.interp(nf_arr, grid_x, peaks_l).astype(np.float32)
+
+        # Gentle center bass punch + lively outer contour matching the reference screenshot
+        center_punch = 1.0 + 0.22 * np.exp(-((u_arr - 0.5) / 0.11) ** 2)
+        v_arr = np.clip(v_arr * center_punch, 0.0, 1.38)
+        p_arr = np.clip(p_arr * center_punch, 0.0, 1.38)
+
+        # Light 3-tap smoothing keeps peaks sharp and musical
+        k_sm = np.array([0.12, 0.76, 0.12], dtype=np.float32)
+        if m >= 5:
+            v_arr = np.convolve(np.pad(v_arr, 1, mode='edge'), k_sm, mode='valid')
+            p_arr = np.convolve(np.pad(p_arr, 1, mode='edge'), k_sm, mode='valid')
+
+        if style == "wave":
+            pts = []
+            for k in range(m):
+                bar_h = max(2.0, float(v_arr[k]) * max_bot_h)
+                pts.append(QPointF(pad_x + k * step_p + bar_w * 0.5, bot_y - bar_h))
+            outline = QPainterPath()
+            outline.moveTo(pts[0])
+            for k in range(1, len(pts)):
+                mid = QPointF((pts[k - 1].x() + pts[k].x()) * 0.5, (pts[k - 1].y() + pts[k].y()) * 0.5)
+                outline.quadTo(pts[k - 1], mid)
+            outline.lineTo(pts[-1])
+            fill = QPainterPath(outline)
+            fill.lineTo(QPointF(pts[-1].x(), bot_y))
+            fill.lineTo(QPointF(pts[0].x(), bot_y))
+            fill.closeSubpath()
+
+            peak_e = float(np.max(v_arr))
+            g = QLinearGradient(0.0, bot_y, 0.0, bot_y - max_bot_h)
+            g.setColorAt(0.0, self._sync_band_color(0.25, peak_e, 18))
+            g.setColorAt(1.0, self._sync_band_color(0.55, peak_e, int(135 if dark_mode else 110)))
+            painter.save()
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(g))
+            painter.drawPath(fill)
+
+            lg = QLinearGradient(pts[0], pts[-1])
+            for s in range(5):
+                t = s / 4.0
+                idx = min(m - 1, int(t * (m - 1)))
+                lg.setColorAt(t, self._sync_band_color(float(nf_arr[idx]), float(v_arr[idx]), 245))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QBrush(lg), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.drawPath(outline)
             painter.restore()
             return
 
-        ease = 1.0 - (1.0 - self.lyric_t) ** 3
+        if style == "dots":
+            painter.save()
+            painter.setPen(Qt.PenStyle.NoPen)
+            dm = max(31, min(140, int(round(span_w / 10.0))))
+            d = 3.2
+            d_step = 8.4
+            step_d = (span_w - d) / float(max(1, dm - 1))
+            for kd in range(dm):
+                k = min(m - 1, int(round(kd * (m - 1) / float(max(1, dm - 1)))))
+                val, peak_v, nf = float(v_arr[k]), float(p_arr[k]), float(nf_arr[k])
+                rest_a = 0.28 + 0.72 * min(1.0, max(val, peak_v) / 0.032)
+                up_d = max(d, val * max_bot_h)
+                cnt = max(1, int(up_d // d_step))
+                bx = pad_x + kd * step_d + d * 0.5
+                col_base = self._sync_band_color(nf, val, 235)
+                for di in range(cnt):
+                    c = QColor(col_base)
+                    c.setAlpha(int((120 + 130 * (di / float(cnt))) * rest_a))
+                    painter.setBrush(c)
+                    painter.drawEllipse(QPointF(bx, bot_y - (d * 0.5 + di * d_step)), d * 0.5, d * 0.5)
+            painter.restore()
+            return
 
-        def base_op(o):
-            a = abs(o)
-            return 1.0 if a == 0 else 0.42 if a == 1 else 0.2 if a == 2 else 0.0
+        # "peaks" (default — matches second recording) & "bars"
+        is_peaks = (style == "peaks")
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        painter.setPen(Qt.PenStyle.NoPen)
 
-        def base_size(o):
-            a = abs(o)
-            return 15.5 if a == 0 else 11.5 if a == 1 else 10.0
+        for k in range(m):
+            val = float(v_arr[k])
+            peak_v = float(p_arr[k])
+            nf = float(nf_arr[k])
 
-        n = len(self.lyrics)
-        items = []
-        for o in range(-2, 3):
-            li = self.lyric_idx + o
-            if not (0 <= li < n):
-                continue
-            # a line at offset o used to sit at offset o+1 -> blend from there
-            op = base_op(o + 1) * (1.0 - ease) + base_op(o) * ease
-            size = base_size(o + 1) * (1.0 - ease) + base_size(o) * ease
-            text = self.lyrics[li][1]
-            font = QFont("-apple-system")
-            font.setPointSizeF(size)
-            font.setWeight(QFont.Weight.Bold if o == 0 else QFont.Weight.DemiBold)
-            fh = QFontMetrics(font).boundingRect(0, 0, int(text_w), 4000, flags, text).height()
-            items.append((o, text, font, fh, op))
+            bar_h = max(2.4, val * max_bot_h)
+            bar_x = pad_x + k * step_p
+            bar_top_y = bot_y - bar_h
 
-        if items:
-            spacing = 16.0
-            ys, y = {}, 0.0
-            for o, _, _, fh, _ in items:
-                ys[o] = y
-                y += fh + spacing
-            cur = next((it for it in items if it[0] == 0), None)
-            anchor = (ys[0] + cur[3] / 2.0) if cur else (y - spacing) / 2.0
-            top = h * 0.5 + 14.0 - anchor + (1.0 - ease) * 36.0
-            painter.setPen(fg)
-            for o, text, font, fh, op in items:
-                painter.setOpacity(max(0.0, min(1.0, op)))
-                painter.setFont(font)
-                painter.drawText(QRectF(x0, top + ys[o], text_w, fh), flags, text)
+            is_idle = (val < 0.015 and peak_v < 0.015)
+            rest_a = 0.28 if is_idle else (0.36 + 0.64 * min(1.0, max(val, peak_v) / 0.04))
+            body_a = int((232 if dark_mode else 224) * rest_a)
+            col = self._sync_band_color(nf, val, body_a)
+
+            # Soft upward halo bloom behind active bars (warm glowing look like reference image)
+            if bar_h > 10.0 and dark_mode:
+                halo_h = min(max_bot_h - 2.0, bar_h + 16.0)
+                halo = QColor(col)
+                halo.setAlpha(int(26 * min(1.0, val * 1.6)))
+                painter.fillRect(QRectF(bar_x - 1.2, bot_y - halo_h, bar_w + 2.4, halo_h), halo)
+
+            # Main crisp bar
+            painter.fillRect(QRectF(bar_x, bar_top_y, bar_w, bar_h), col)
+
+            # Bright top tip highlight
+            if bar_h > 5.0:
+                tip_h = min(2.4, bar_h * 0.16)
+                tip_col = col.lighter(132) if dark_mode else col.darker(118)
+                tip_col.setAlpha(min(255, body_a + 36))
+                painter.fillRect(QRectF(bar_x, bar_top_y, bar_w, tip_h), tip_col)
+
+            # Floating peak cap dot hovering cleanly above the bar
+            if is_peaks and peak_v > 0.008:
+                peak_h = max(bar_h, peak_v * max_bot_h) + 5.5
+                cap_y = bot_y - min(peak_h, max_bot_h - 2.0)
+                if cap_y < bar_top_y - 2.0:
+                    ca = int((242 if dark_mode else 230) * min(1.0, peak_v / 0.028))
+                    cc = QColor(col)
+                    if self.viz_color == "mono":
+                        cc = QColor(cap_col)
+                    else:
+                        cc = cc.lighter(128) if dark_mode else cc.darker(120)
+                    cc.setAlpha(ca)
+                    painter.fillRect(QRectF(bar_x, cap_y, bar_w, 2.2), cc)
+
         painter.restore()
+
+    def draw_visualizer(self, painter, w, h):
+        if not self.show_bars:
+            return
+        heights_l = np.clip(self.current_heights * (self.viz_gain * self._eq_lift), 0.0, 1.38)
+        peaks_l = np.clip(self.peak_heights * (self.viz_gain * self._eq_lift), 0.0, 1.38)
+        cap_col = QColor(255, 255, 255, 235) if self.is_dark else QColor(28, 30, 38, 235)
+        self._draw_bottom_bars(painter, w, h, heights_l, peaks_l, self.viz_style, cap_col)
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+        r = float(self.corner_radius)
+        dst = QRectF(0.0, 0.0, float(w), float(h))
 
-        bg_color = QColor("#060709") if self.is_dark else QColor("#e9edf2")
-        painter.fillRect(self.rect(), bg_color)
+        painter.save()
+        if r > 0.5:
+            clip = QPainterPath()
+            clip.addRoundedRect(dst, r, r)
+            painter.setClipPath(clip)
 
-        avg_energy = float(np.mean(self.current_heights))
-        aura_alpha = int(25 + avg_energy * 80)
-        aura = QRadialGradient(w * 0.5 + math.sin(self.spatial_phase) * 70, h * 0.5, w * 0.55)
-        if self.is_dark:
-            aura.setColorAt(0.0, QColor(235, 0, 41, aura_alpha))
-            aura.setColorAt(1.0, QColor(6, 7, 9, 0))
-        else:
-            aura.setColorAt(0.0, QColor(235, 0, 41, int(aura_alpha * 0.35)))
-            aura.setColorAt(1.0, QColor(245, 245, 247, 0))
-        painter.fillRect(self.rect(), aura)
+        # Base deep canvas
+        bg_base = QColor("#08090e") if self.is_dark else QColor("#eff1f6")
+        painter.fillRect(dst, bg_base)
 
-        stage_rect = QRectF(0, 0, w, h)
-        draw_apple_liquid_glass(painter, stage_rect, radius=0.0, is_dark=self.is_dark)
+        # Song-synced & visualizer-reactive atmospheric glow (replaces background video)
+        tint = self._bg_tint if self._bg_tint is not None else self._active_tint()
+        if SETTINGS.get("dynamic_color", True) or self.playing:
+            th, ts, tv, _ = tint.getHsvF()
+            th = max(0.0, th)
+            ts = max(0.50, ts)
+            pulse = self._beat_pulse
+            energy = self._e_energy
+            active_boost = 1.0 if self.playing else 0.72
 
-        self.draw_lyrics(painter, w, h)
-
-        baseline_y = h - 28
-        side_margin = 30
-        available_w = w - (side_margin * 2)
-        center_gap = self.gap_width(w)
-        half_w = (available_w - center_gap) / 2.0
-        
-        spacing = 3.0
-        bar_w = max(2.0, (half_w - ((self.num_bars_half - 1) * spacing)) / float(self.num_bars_half))
-        max_vis_height = h * 0.55
-
-        for i in range(self.num_bars_half):
-            val = float(self.current_heights[i])
-            up_h = max(6.0, val * max_vis_height)
-
-            x_left = side_margin + i * (bar_w + spacing)
-            y_up_left = baseline_y - up_h
-
-            rev_i = (self.num_bars_half - 1) - i
-            val_rev = float(self.current_heights[rev_i])
-            up_h_rev = max(6.0, val_rev * max_vis_height)
-            x_right = side_margin + half_w + center_gap + i * (bar_w + spacing)
-            y_up_right = baseline_y - up_h_rev
-
-            grad_left = QLinearGradient(x_left, baseline_y, x_left, y_up_left)
             if self.is_dark:
-                grad_left.setColorAt(0.0, QColor(235, 0, 41, 190))
-                grad_left.setColorAt(0.7, QColor(255, 80, 120, 220))
-                grad_left.setColorAt(1.0, QColor(255, 255, 255, 240))
+                # Warm saturated primary glow behind the player card
+                c_main = QColor.fromHsvF(th, min(1.0, ts + 0.10 * pulse), min(0.95, max(0.55, tv)))
+                grad_top = QLinearGradient(0.0, 0.0, 0.0, float(h))
+                top_a = int((92 + 52 * energy + 44 * pulse) * active_boost)
+                mid_a = int((118 + 56 * energy + 52 * pulse) * active_boost)
+                bot_a = int(28 * active_boost)
+                c_t = QColor(c_main); c_t.setAlpha(min(210, top_a))
+                c_m = QColor(c_main); c_m.setAlpha(min(220, mid_a))
+                c_b = QColor(c_main); c_b.setAlpha(bot_a)
+                grad_top.setColorAt(0.0, c_t)
+                grad_top.setColorAt(0.45, c_m)
+                grad_top.setColorAt(0.84, c_b)
+                grad_top.setColorAt(1.0, QColor(6, 7, 11, 215))
+                painter.fillRect(dst, QBrush(grad_top))
+
+                # Radial beat-reactive bloom behind center player block
+                cx = w * (0.5 + 0.05 * math.sin(self._music_hue_phase * 0.7))
+                cy = h * 0.42
+                rad = max(w, h) * (0.48 + 0.08 * energy + 0.09 * pulse)
+                rg = QRadialGradient(QPointF(cx, cy), rad)
+                bloom = QColor.fromHsvF((th + 0.03 * math.sin(self._music_hue_phase)) % 1.0, min(1.0, ts + 0.14), 0.92)
+                bloom.setAlpha(int(min(185, (70 + 60 * energy + 55 * pulse) * active_boost)))
+                rg.setColorAt(0.0, bloom)
+                bloom_out = QColor(bloom); bloom_out.setAlpha(0)
+                rg.setColorAt(1.0, bloom_out)
+                painter.fillRect(dst, QBrush(rg))
+
+                # Bottom darkening floor scrim so the visualizer bars stand out sharply
+                floor_g = QLinearGradient(0.0, h * 0.62, 0.0, float(h))
+                floor_g.setColorAt(0.0, QColor(6, 7, 11, 0))
+                floor_g.setColorAt(1.0, QColor(5, 6, 10, 220))
+                painter.fillRect(QRectF(0.0, h * 0.62, float(w), h * 0.38), QBrush(floor_g))
             else:
-                grad_left.setColorAt(0.0, QColor(235, 0, 41, 210))
-                grad_left.setColorAt(0.75, QColor(190, 15, 45, 230))
-                grad_left.setColorAt(1.0, QColor(28, 30, 38, 245))
+                rg = QRadialGradient(QPointF(w * 0.5, h * 0.42), max(w, h) * 0.56)
+                bloom = QColor(tint)
+                bloom.setAlpha(int(min(130, 58 + 38 * energy + 34 * pulse)))
+                rg.setColorAt(0.0, bloom)
+                rg.setColorAt(1.0, QColor(tint.red(), tint.green(), tint.blue(), 0))
+                painter.fillRect(dst, QBrush(rg))
 
-            painter.setBrush(QBrush(grad_left))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRoundedRect(QRectF(x_left, y_up_left, bar_w, up_h), 2.0, 2.0)
+        # Crisp subtle glass rim in windowed mode
+        if r > 0.5:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            rim_col = QColor(255, 255, 255, 58) if self.is_dark else QColor(0, 0, 0, 24)
+            painter.setPen(QPen(rim_col, 1.15))
+            painter.drawRoundedRect(dst.adjusted(0.6, 0.6, -0.6, -0.6), r, r)
 
-            grad_right = QLinearGradient(x_right, baseline_y, x_right, y_up_right)
-            if self.is_dark:
-                grad_right.setColorAt(0.0, QColor(235, 0, 41, 190))
-                grad_right.setColorAt(0.7, QColor(255, 80, 120, 220))
-                grad_right.setColorAt(1.0, QColor(255, 255, 255, 240))
-            else:
-                grad_right.setColorAt(0.0, QColor(235, 0, 41, 210))
-                grad_right.setColorAt(0.75, QColor(190, 15, 45, 230))
-                grad_right.setColorAt(1.0, QColor(28, 30, 38, 245))
+        painter.restore()
 
-            painter.setBrush(QBrush(grad_right))
-            painter.drawRoundedRect(QRectF(x_right, y_up_right, bar_w, up_h_rev), 2.0, 2.0)
+        if not self.cover_in_card:
+            self.draw_cover(painter, w, h)
+        self.draw_visualizer(painter, w, h)
 
 class Fluid120HzProgressBar(QWidget):
     position_seek = pyqtSignal(int)
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedHeight(20)
+        self.setFixedHeight(22)
         self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.duration_ms, self.target_pos_ms, self.render_pos_ms = 1, 0.0, 0.0
         self.is_hovered, self.is_dragging = False, False
+        self.hover_t = 0.0
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.frame_tick)
-        self.timer.start(8)
+
+    def _wake(self):
+        if not self.timer.isActive():
+            self.timer.start(16)
 
     def set_duration(self, dur_ms: int):
         self.duration_ms = max(1, dur_ms)
@@ -1201,39 +2545,68 @@ class Fluid120HzProgressBar(QWidget):
     def sync_hardware_pos(self, pos_ms: int):
         if not self.is_dragging:
             self.target_pos_ms = float(pos_ms)
+            self._wake()
 
     def frame_tick(self):
+        dirty = False
         if not self.is_dragging:
             diff = self.target_pos_ms - self.render_pos_ms
-            self.render_pos_ms += diff * (0.15 if abs(diff) > 0.5 else 1.0)
-        self.update()
+            if abs(diff) > 0.5:
+                self.render_pos_ms += diff * 0.28
+                dirty = True
+            elif self.render_pos_ms != self.target_pos_ms:
+                self.render_pos_ms = self.target_pos_ms
+                dirty = True
+        goal_h = 1.0 if (self.is_hovered or self.is_dragging) else 0.0
+        if abs(goal_h - self.hover_t) > 0.01:
+            self.hover_t += (goal_h - self.hover_t) * 0.26
+            dirty = True
+        elif self.hover_t != goal_h:
+            self.hover_t = goal_h
+            dirty = True
+        if dirty:
+            self.update()
+        else:
+            self.timer.stop()
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.width(), self.height()
-        track_h = 5.0
+        if w <= 4:
+            return
+        ht = self.hover_t
+        track_h = 4.5 + 2.2 * ht
         track_y = (h - track_h) / 2.0
-        progress_w = max(0.0, min(1.0, self.render_pos_ms / float(self.duration_ms))) * w
+        progress_frac = max(0.0, min(1.0, self.render_pos_ms / float(self.duration_ms)))
+        progress_w = progress_frac * w
+        dark = bool(SETTINGS.get("dark", True))
 
-        painter.setBrush(QColor(150, 150, 150, 40))
+        track_bg = QColor(255, 255, 255, 34) if dark else QColor(0, 0, 0, 26)
+        painter.setBrush(track_bg)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawRoundedRect(QRectF(0, track_y, w, track_h), track_h / 2.0, track_h / 2.0)
 
         if progress_w > 0:
             grad = QLinearGradient(0, 0, progress_w, 0)
-            grad.setColorAt(0.0, QColor("#eb0029"))
-            grad.setColorAt(0.55, QColor("#ff496d"))
-            grad.setColorAt(1.0, QColor("#ffffff"))
+            grad.setColorAt(0.0, accent())
+            grad.setColorAt(1.0, accent_light())
             painter.setBrush(grad)
-            painter.drawRoundedRect(QRectF(0, track_y, progress_w, track_h), track_h / 2.0, track_h / 2.0)
+            painter.drawRoundedRect(QRectF(0, track_y, max(track_h, progress_w), track_h), track_h / 2.0, track_h / 2.0)
 
-            # Tiny luminous glass thumb; it tracks the high-resolution render
-            # position instead of the coarse multimedia callback.
-            r = 4.2
-            painter.setBrush(QColor(255, 255, 255, 235))
-            painter.setPen(QPen(QColor(255, 255, 255, 120), 1.0))
-            painter.drawEllipse(QPointF(progress_w, h / 2.0), r, r)
+        thumb_r = 5.5 + 3.0 * ht
+        thumb_x = max(thumb_r + 1.0, min(w - thumb_r - 1.0, progress_frac * w))
+        thumb_y = h / 2.0
+        if ht > 0.02:
+            glow = QRadialGradient(QPointF(thumb_x, thumb_y), thumb_r * 2.1)
+            glow.setColorAt(0.0, accent(int(100 * ht)))
+            glow.setColorAt(1.0, accent(0))
+            painter.setBrush(QBrush(glow))
+            painter.drawEllipse(QPointF(thumb_x, thumb_y), thumb_r * 2.1, thumb_r * 2.1)
+        painter.setBrush(QColor(0, 0, 0, 65))
+        painter.drawEllipse(QPointF(thumb_x, thumb_y + 0.8), thumb_r + 0.8, thumb_r + 0.8)
+        painter.setBrush(QColor(255, 255, 255))
+        painter.drawEllipse(QPointF(thumb_x, thumb_y), thumb_r, thumb_r)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -1248,80 +2621,368 @@ class Fluid120HzProgressBar(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             self.is_dragging = False
             self.seek(event.position().x())
+            self._wake()
 
     def seek(self, x):
-        pos = int(max(0.0, min(1.0, x / float(self.width()))) * self.duration_ms)
+        pos = int(max(0.0, min(1.0, x / float(max(1, self.width())))) * self.duration_ms)
         self.target_pos_ms, self.render_pos_ms = float(pos), float(pos)
         self.position_seek.emit(pos)
         self.update()
 
-class AnimatedPlayPauseButton(QAbstractButton):
+    def enterEvent(self, event):
+        self.is_hovered = True
+        self._wake()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.is_hovered = False
+        self._wake()
+        super().leaveEvent(event)
+
+
+class WavyProgressBar(Fluid120HzProgressBar):
+    """Apple Music-style wavy played progress line + vertical playhead bar for Now Playing."""
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedSize(52, 52)
+        self.setFixedHeight(24)
+        self.is_playing = False
+        self._wave_phase = 0.0
+
+    def set_playing(self, playing: bool):
+        self.is_playing = bool(playing)
+        if self.is_playing:
+            self._wake()
+        self.update()
+
+    def frame_tick(self):
+        dirty = False
+        if not self.is_dragging:
+            diff = self.target_pos_ms - self.render_pos_ms
+            if abs(diff) > 0.5:
+                self.render_pos_ms += diff * 0.28
+                dirty = True
+            elif self.render_pos_ms != self.target_pos_ms:
+                self.render_pos_ms = self.target_pos_ms
+                dirty = True
+        goal_h = 1.0 if (self.is_hovered or self.is_dragging) else 0.0
+        if abs(goal_h - self.hover_t) > 0.01:
+            self.hover_t += (goal_h - self.hover_t) * 0.26
+            dirty = True
+        elif self.hover_t != goal_h:
+            self.hover_t = goal_h
+            dirty = True
+        if self.is_playing:
+            self._wave_phase = (self._wave_phase + 0.085) % (2.0 * math.pi)
+            dirty = True
+        if dirty:
+            self.update()
+        else:
+            self.timer.stop()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        if w <= 8:
+            return
+        cy = h / 2.0
+        ht = self.hover_t
+        dark = bool(SETTINGS.get("dark", True))
+        frac = max(0.0, min(1.0, self.render_pos_ms / float(self.duration_ms)))
+        pad = 3.0
+        span = max(1.0, float(w) - 2.0 * pad)
+        cur_x = pad + frac * span
+
+        # Unplayed track right of playhead
+        unplayed_col = QColor(255, 255, 255, 88) if dark else QColor(0, 0, 0, 56)
+        painter.setPen(QPen(unplayed_col, 2.2 + 0.5 * ht, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        if cur_x + 3.0 < w - pad:
+            painter.drawLine(QPointF(cur_x + 3.0, cy), QPointF(w - pad, cy))
+
+        # Wavy played portion left of playhead
+        played_w = cur_x - pad
+        if played_w > 2.0:
+            amp = 2.6 + 0.7 * ht
+            freq = 0.145
+            steps = max(8, int(played_w / 2.2))
+            path = QPainterPath()
+            for i in range(steps + 1):
+                u = i / float(steps)
+                px = pad + u * max(0.0, played_w - 2.5)
+                edge_env = min(1.0, u * 6.0, (1.0 - u) * 7.5)
+                py = cy + amp * edge_env * math.sin(px * freq - self._wave_phase)
+                if i == 0:
+                    path.moveTo(px, py)
+                else:
+                    path.lineTo(px, py)
+            played_col = QColor(255, 255, 255, 212) if dark else accent(230)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(played_col, 2.3 + 0.4 * ht, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.drawPath(path)
+
+        # Vertical needle playhead
+        bar_w = 2.4 + 0.8 * ht
+        bar_h = 13.0 + 3.5 * ht
+        needle_col = QColor(255, 255, 255, 240) if dark else QColor(20, 22, 28, 240)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(needle_col)
+        painter.drawRoundedRect(QRectF(cur_x - bar_w / 2.0, cy - bar_h / 2.0, bar_w, bar_h), bar_w / 2.0, bar_w / 2.0)
+
+
+class FluidVolumeSlider(QWidget):
+    """iOS 27 Control Center capsule volume slider (replaces boxy Linux QSlider handle)."""
+    valueChanged = pyqtSignal(int)
+
+    def __init__(self, initial: int = 85, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(102, 22)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._val = max(0, min(100, int(initial)))
+        self._render_val = float(self._val)
+        self._hover_t = 0.0
+        self._hovered = False
+        self._dragging = False
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+
+    def value(self) -> int:
+        return self._val
+
+    def setValue(self, v: int):
+        v = max(0, min(100, int(v)))
+        if v != self._val:
+            self._val = v
+            self.valueChanged.emit(v)
+        self._ensure_timer()
+
+    def _ensure_timer(self):
+        if not self._timer.isActive():
+            self._timer.start(12)
+
+    def _tick(self):
+        dirty = False
+        dv = self._val - self._render_val
+        if abs(dv) > 0.15:
+            self._render_val += dv * 0.28
+            dirty = True
+        elif self._render_val != self._val:
+            self._render_val = float(self._val)
+            dirty = True
+        goal = 1.0 if (self._hovered or self._dragging) else 0.0
+        dh = goal - self._hover_t
+        if abs(dh) > 0.015:
+            self._hover_t += dh * 0.25
+            dirty = True
+        elif self._hover_t != goal:
+            self._hover_t = goal
+            dirty = True
+        if dirty:
+            self.update()
+        else:
+            self._timer.stop()
+
+    def _set_from_x(self, x: float):
+        pad = 7.0
+        span = max(1.0, self.width() - 2 * pad)
+        frac = max(0.0, min(1.0, (x - pad) / span))
+        self.setValue(int(round(frac * 100)))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._set_from_x(event.position().x())
+            self._ensure_timer()
+
+    def mouseMoveEvent(self, event):
+        if self._dragging:
+            self._set_from_x(event.position().x())
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            self._set_from_x(event.position().x())
+            self._ensure_timer()
+
+    def wheelEvent(self, event):
+        step = 5 if event.angleDelta().y() > 0 else -5
+        self.setValue(self._val + step)
+        event.accept()
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self._ensure_timer()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self._ensure_timer()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        ht = self._hover_t
+        track_h = 6.0 + 3.0 * ht
+        track_y = (h - track_h) / 2.0
+        pad = 6.0
+        inner_w = w - 2.0 * pad
+        frac = max(0.0, min(1.0, self._render_val / 100.0))
+        fill_w = frac * inner_w
+        dark = bool(SETTINGS.get("dark", True))
+
+        # capsule well
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 255, 255, 36) if dark else QColor(0, 0, 0, 26))
+        painter.drawRoundedRect(QRectF(pad, track_y, inner_w, track_h), track_h / 2.0, track_h / 2.0)
+
+        # filled capsule
+        if fill_w > 0.5:
+            g = QLinearGradient(pad, 0, pad + fill_w, 0)
+            g.setColorAt(0.0, accent())
+            g.setColorAt(1.0, accent_light())
+            painter.setBrush(QBrush(g))
+            painter.drawRoundedRect(QRectF(pad, track_y, max(track_h, fill_w), track_h), track_h / 2.0, track_h / 2.0)
+
+        # sleek circular thumb
+        thumb_r = 6.0 + 1.8 * ht
+        tx = max(pad + thumb_r * 0.6, min(w - pad - thumb_r * 0.6, pad + fill_w))
+        ty = h / 2.0
+        painter.setBrush(QColor(0, 0, 0, 75))
+        painter.drawEllipse(QPointF(tx, ty + 0.9), thumb_r + 0.6, thumb_r + 0.6)
+        painter.setBrush(QColor(255, 255, 255))
+        painter.drawEllipse(QPointF(tx, ty), thumb_r, thumb_r)
+
+
+class AnimatedPlayPauseButton(QAbstractButton):
+    def __init__(self, parent=None, glass_pill=False):
+        super().__init__(parent)
+        self.glass_pill = bool(glass_pill)
+        self.setFixedSize(*( (56, 48) if self.glass_pill else (52, 52) ))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.is_playing, self.morph_ratio, self.hover_scale = False, 0.0, 1.0
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.animate_tick)
-        self.timer.start(8)
-        self.press_t = 0.0
+
+    def _wake(self):
+        if not self.timer.isActive():
+            self.timer.start(16)
 
     def set_playing(self, p: bool):
-        self.is_playing = p
+        if self.is_playing != p:
+            self.is_playing = p
+            self._wake()
+
+    def enterEvent(self, event):
+        self._wake()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._wake()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        self._wake()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._wake()
+        super().mouseReleaseEvent(event)
 
     def animate_tick(self):
-        self.morph_ratio += ((1.0 if self.is_playing else 0.0) - self.morph_ratio) * 0.18
-        self.hover_scale += ((1.055 if self.underMouse() else 1.00) - self.hover_scale) * 0.18
-        target_press = 1.0 if self.isDown() else 0.0
-        self.press_t += (target_press - self.press_t) * 0.28
-        self.update()
+        dirty = False
+        target_m = 1.0 if self.is_playing else 0.0
+        dm = target_m - self.morph_ratio
+        if abs(dm) > 0.004:
+            self.morph_ratio += dm * 0.26
+            dirty = True
+        elif self.morph_ratio != target_m:
+            self.morph_ratio = target_m
+            dirty = True
+        target_scale = 0.90 if self.isDown() else (1.08 if self.underMouse() else 1.00)
+        ds = target_scale - self.hover_scale
+        if abs(ds) > 0.002:
+            self.hover_scale += ds * 0.28
+            dirty = True
+        elif self.hover_scale != target_scale:
+            self.hover_scale = target_scale
+            dirty = True
+        if dirty:
+            self.update()
+        else:
+            self.timer.stop()
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.width(), self.height()
         center = QPointF(w / 2.0, h / 2.0)
-        radius = 23.0 * self.hover_scale * (1.0 - 0.055 * self.press_t)
+        dark_ui = bool(SETTINGS.get("dark", True))
+        if self.glass_pill:
+            pw, ph = 52.0 * self.hover_scale, 44.0 * self.hover_scale
+            pr = QRectF(center.x() - pw / 2.0, center.y() - ph / 2.0, pw, ph)
+            fill = QColor(255, 255, 255, 48 if self.underMouse() else 36) if dark_ui else QColor(0, 0, 0, 26 if self.underMouse() else 18)
+            rim = QColor(255, 255, 255, 72) if dark_ui else QColor(0, 0, 0, 28)
+            painter.setBrush(fill)
+            painter.setPen(QPen(rim, 1.0))
+            painter.drawRoundedRect(pr, 16.0, 16.0)
+            glyph = QColor(255, 255, 255, 240) if dark_ui else QColor(20, 22, 28, 240)
+        else:
+            radius = 23.0 * self.hover_scale
+            white = bool(SETTINGS.get("play_white", True))
+            if white:
+                top, bottom = (QColor(255, 255, 255), QColor(222, 226, 234)) if dark_ui else (QColor(34, 36, 44), QColor(10, 11, 14))
+                glyph = QColor(12, 13, 18) if dark_ui else QColor(255, 255, 255)
+                glow_base = QColor(255, 255, 255) if dark_ui else QColor(0, 0, 0)
+            else:
+                top, bottom, glyph, glow_base = accent(245), accent_dark(255), QColor("#ffffff"), accent()
 
-        glow_a = int(max(0, min(255,
-            28 + 48 * self.morph_ratio + (self.hover_scale - 1.0) * 360 + 30 * self.press_t
-        )))
-        glow = QRadialGradient(center, 26.0)
-        glow.setColorAt(0.55, QColor(235, 0, 41, glow_a))
-        glow.setColorAt(1.0, QColor(235, 0, 41, 0))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(glow))
-        painter.drawEllipse(center, 26.0, 26.0)
+            glow_a = int(max(0, min(255, 25 + 45 * self.morph_ratio + (self.hover_scale - 1.0) * 400)))
+            glow = QRadialGradient(center, 26.0)
+            gc = QColor(glow_base)
+            gc.setAlpha(glow_a)
+            glow.setColorAt(0.55, gc)
+            gc = QColor(glow_base)
+            gc.setAlpha(0)
+            glow.setColorAt(1.0, gc)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(glow))
+            painter.drawEllipse(center, 26.0, 26.0)
 
-        grad = QLinearGradient(0, 0, w, h)
-        grad.setColorAt(0.0, QColor(235, 0, 41, 245))
-        grad.setColorAt(1.0, QColor(195, 0, 30, 255))
-        painter.setBrush(grad)
-        painter.setPen(QPen(QColor(255, 255, 255, 180), 1.2))
-        painter.drawEllipse(center, radius, radius)
+            grad = QLinearGradient(0, 0, w, h)
+            grad.setColorAt(0.0, top)
+            grad.setColorAt(1.0, bottom)
+            painter.setBrush(grad)
+            painter.setPen(Qt.PenStyle.NoPen if white else QPen(QColor(255, 255, 255, 180), 1.2))
+            painter.drawEllipse(center, radius, radius)
 
-        # Liquid-Glass rim: two passes create the thin refractive edge used by
-        # modern Apple-style controls.
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor(255, 255, 255, 165), 1.0))
-        painter.drawEllipse(center, radius - 0.7, radius - 0.7)
-        painter.setPen(QPen(QColor(255, 255, 255, 55), 2.0))
-        painter.drawArc(QRectF(center.x() - radius + 1, center.y() - radius + 1,
-                               2 * radius - 2, 2 * radius - 2), 35 * 16, 115 * 16)
+            glint = self.morph_ratio * (0.0 if SETTINGS.get("glass_fx", "full") == "off" else 1.0)
+            if glint > 0.03:                    # a specular glint orbiting the button while music plays
+                ring_c = accent_light() if not white else (QColor(255, 255, 255) if dark_ui else QColor(60, 64, 80))
+                cg = QConicalGradient(center, (GLASS_PHASE * 55.0) % 360.0)
+                for at, a in ((0.0, 0), (0.05, 190), (0.13, 0), (0.55, 0), (0.62, 90), (0.70, 0), (1.0, 0)):
+                    col = QColor(ring_c)
+                    col.setAlpha(int(a * glint))
+                    cg.setColorAt(at, col)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QBrush(cg), 1.8))
+                painter.drawEllipse(center, radius + 3.0, radius + 3.0)
 
-        # glass gloss on the upper half of the button
-        painter.save()
-        clip = QPainterPath()
-        clip.addEllipse(center, radius, radius)
-        painter.setClipPath(clip)
-        gloss = QLinearGradient(center.x(), center.y() - radius, center.x(), center.y())
-        gloss.setColorAt(0.0, QColor(255, 255, 255, 110))
-        gloss.setColorAt(1.0, QColor(255, 255, 255, 0))
-        painter.fillRect(QRectF(0, center.y() - radius, w, radius), QBrush(gloss))
-        painter.restore()
+            if not white:                       # glass gloss on the upper half (accent style only)
+                painter.save()
+                clip = QPainterPath()
+                clip.addEllipse(center, radius, radius)
+                painter.setClipPath(clip)
+                gloss = QLinearGradient(center.x(), center.y() - radius, center.x(), center.y())
+                gloss.setColorAt(0.0, QColor(255, 255, 255, 110))
+                gloss.setColorAt(1.0, QColor(255, 255, 255, 0))
+                painter.fillRect(QRectF(0, center.y() - radius, w, radius), QBrush(gloss))
+                painter.restore()
 
         m = self.morph_ratio
-        painter.setBrush(QColor("#ffffff"))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(glyph)
         p1_x = center.x() - (6.5 - 2.0 * m)
         p1_w, p1_h = 3.8 + (1.0 * (1.0 - m)), 15.0 - (4.0 * (1.0 - m))
         painter.drawRoundedRect(QRectF(p1_x, center.y() - p1_h / 2.0, p1_w, p1_h), 1.8, 1.8)
@@ -1371,8 +3032,10 @@ class AnimatedVolumeIcon(QWidget):
         painter.scale(scale_factor, scale_factor)
         painter.translate(-6, -cy)
 
+        dark_ui = bool(SETTINGS.get("dark", True))
+        base_col = QColor(175, 180, 192, 215) if dark_ui else QColor(48, 52, 62, 220)
         painter.setPen(Qt.PenStyle.NoPen)
-        color_val = QColor(235, 0, 41) if self.pulse_val > 0 else QColor(150, 155, 165, 210)
+        color_val = accent() if self.pulse_val > 0 else base_col
         painter.setBrush(color_val)
 
         spk = QPainterPath()
@@ -1385,7 +3048,8 @@ class AnimatedVolumeIcon(QWidget):
         painter.drawPath(spk)
 
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        pen_color = color_val if self.pulse_val > 0 else QColor(150, 155, 165, 180)
+        arc_base = QColor(175, 180, 192, 185) if dark_ui else QColor(48, 52, 62, 190)
+        pen_color = color_val if self.pulse_val > 0 else arc_base
         painter.setPen(QPen(pen_color, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
 
         vol = self.current_volume
@@ -1397,56 +3061,114 @@ class AnimatedVolumeIcon(QWidget):
             painter.drawArc(QRectF(13, cy - 10, 11, 20), -50 * 16, 100 * 16)
 
 class SlidingPanel(QWidget):
-    """Library panel whose width follows the mouse (drag the edge handle).
+    """Side panel (library on the left, queue on the right) whose width follows the mouse seamlessly.
 
-    Width is continuous from 0 to the right edge of the window - no snapping, no auto-close.
-    Below MIN_CONTENT the content keeps its size and simply slides out of
-    view to the left, so nothing re-wraps or jumps while you drag.
+    Width is 100% continuous from 0 up to the free space in the window - no jumping, no detents.
+    Below `_min_content` the compact rail keeps its layout width and slides smoothly out of view.
+    `opened_changed` fires whenever the panel goes from hidden to visible or back, however that
+    happened (drag, double-click, shortcut, animation), so saved settings can never go stale.
     """
-    MIN_CONTENT = 220
-    HANDLE_W = 16
+    MIN_CONTENT = 72
+    HANDLE_W = 10
+    opened_changed = pyqtSignal(bool)
+    width_changed = pyqtSignal(int)
 
-    def __init__(self, content: QWidget, full_width: int = 280, parent=None):
+    def __init__(self, content: QWidget, full_width: int = 280, parent=None, reserve=None, min_content: int = 72):
         super().__init__(parent)
         self.last_width = full_width
+        self._min_content = max(1, int(min_content))
+        self.reserve = reserve              # callable -> pixels that belong to the panel on the other side
         self.content = content
         content.setParent(self)
+        self._target_open = full_width > 0
+        self.sliding = False                # True while the open/close glide runs
+        self._slide_w = full_width          # the width the content keeps during the glide
         self.setFixedWidth(full_width)
 
         self.anim = QVariantAnimation(self)
         self.anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
         self.anim.valueChanged.connect(lambda v: self.set_width(float(v)))
+        self.anim.finished.connect(self._anim_done)
 
-    def max_width(self):
-        """The panel may be dragged all the way to the right edge of the window."""
-        return max(0, self.window().width() - self.HANDLE_W)
+    def _anim_done(self):
+        self.sliding = False
+        self._layout_content()
+        GLASS_LOW_DETAIL[0] = False
+        self.width_changed.emit(self.width())          # now (and only now) the layout may adapt to the final width
+        self.window().update()
+
+    def _layout_content(self):
+        if self.sliding:                               # glide: the content keeps its final size and just slides
+            cw = max(self._slide_w, self._min_content)
+        else:
+            cw = max(self.width(), self._min_content)
+        self.content.setGeometry(self.width() - cw, 0, cw, self.height())
+
+    def is_open(self) -> bool:
+        return self.width() > 0
+
+    def max_width(self) -> int:
+        """The panel may be dragged all the way to the right edge, minus the other side panel."""
+        other = int(self.reserve()) if self.reserve else 0
+        return max(0, self.window().width() - self.HANDLE_W - other)
 
     def set_width(self, w):
+        was_open = self.width() > 0
         w = int(max(0, min(self.max_width(), round(w))))
         if w != self.width():
             self.setFixedWidth(w)
+            self.width_changed.emit(w)
+        now_open = w > 0
+        self.content.setVisible(now_open)     # a hidden panel must not keep keyboard focus / shortcuts
+        if now_open != was_open:
+            self.opened_changed.emit(now_open)
+
+    def user_set_width(self, w):
+        """Direct mouse drag: cancels any running animation and becomes the new wanted state."""
+        self.anim.stop()
+        self.sliding = False
+        self._target_open = w > 0
+        self.set_width(w)
+        self._layout_content()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        cw = max(self.width(), self.MIN_CONTENT)
-        self.content.setGeometry(self.width() - cw, 0, cw, self.height())
+        self._layout_content()
 
-    def toggle(self):
-        """Animated open/close (button, Ctrl+B or double-click on the handle)."""
+    def set_open(self, want: bool, animate: bool = True):
+        want = bool(want)
+        if want == self._target_open:
+            return
+        self._target_open = want
         self.anim.stop()
         start = self.width()
-        if start > 0:
-            self.last_width = start if start >= 160 else self.last_width
-            end = 0
-        else:
-            end = self.last_width
-        self.anim.setDuration(max(120, int(340 * abs(end - start) / 280.0)))
+        if not want and start >= 48:
+            self.last_width = start
+        end = min(self.last_width, self.max_width()) if want else 0
+        if not animate or start == end:
+            self.set_width(end)
+            return
+        dist = max(0.35, abs(end - start) / 280.0)
+        if want:       # opening: fluid springy deceleration
+            self.anim.setEasingCurve(QEasingCurve.Type.OutQuart)
+            self.anim.setDuration(max(240, int(360 * dist)))
+        else:          # closing: crisp deceleration
+            self.anim.setEasingCurve(QEasingCurve.Type.OutQuart)
+            self.anim.setDuration(max(200, int(300 * dist)))
         self.anim.setStartValue(float(start))
         self.anim.setEndValue(float(end))
+        self._slide_w = max(start, end, self._min_content)
+        self.sliding = True
+        self._layout_content()
+        GLASS_LOW_DETAIL[0] = True          # cheap glass while the panel glides: no stutter
         self.anim.start()
 
+    def toggle(self):
+        """Animated open/close (shortcut, double-click on the handle). Safe to call mid-animation."""
+        self.set_open(not self._target_open, True)
+
 class SidebarResizeHandle(QWidget):
-    """Glass grab-pill on the panel's right edge: drag with the mouse to resize.
+    """Glass grab-pill on the panel's right edge: drag with the mouse to resize smoothly 1:1.
     It grows on hover, stretches + glows while dragging and springs back on release."""
     def __init__(self, panel: SlidingPanel, parent=None):
         super().__init__(parent)
@@ -1460,6 +3182,9 @@ class SidebarResizeHandle(QWidget):
         self.press_t = 0.0
         self.start_x = 0.0
         self.start_w = 0
+        self._pending = None
+        self._drag_timer = QTimer(self)
+        self._drag_timer.timeout.connect(self._drag_tick)
 
         self.hover_anim = QVariantAnimation(self)
         self.hover_anim.valueChanged.connect(self._set_hover)
@@ -1493,23 +3218,51 @@ class SidebarResizeHandle(QWidget):
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             self.panel.anim.stop()
+            self.panel.sliding = False
             self.dragging = True
             self.start_x = event.globalPosition().x()
             self.start_w = self.panel.width()
+            self._pending = float(self.start_w)
+            GLASS_LOW_DETAIL[0] = True
+            self._drag_timer.start(8)
             self._run(self.press_anim, self.press_t, 1.0, 140, QEasingCurve.Type.OutCubic)
 
     def mouseMoveEvent(self, event):
         if self.dragging:
-            self.panel.set_width(self.start_w + (event.globalPosition().x() - self.start_x))
+            raw = self.start_w + (event.globalPosition().x() - self.start_x)
+            self._pending = max(0.0, min(float(self.panel.max_width()), raw))
+
+    def _drag_tick(self):
+        """Follow the cursor continuously without sudden jumps."""
+        if self._pending is None:
+            self._drag_timer.stop()
+            return
+        cur, goal = float(self.panel.width()), float(self._pending)
+        if abs(goal - cur) < 0.8:
+            if int(round(goal)) != self.panel.width():
+                self.panel.user_set_width(goal)
+            if not self.dragging:                  # released and settled
+                self._drag_timer.stop()
+                self._pending = None
+                GLASS_LOW_DETAIL[0] = False
+                if self.panel.width() >= 48:
+                    self.panel.last_width = self.panel.width()
+                self.panel.window().update()
+            return
+        self.panel.user_set_width(cur + (goal - cur) * 0.62)
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            self.dragging = False
-            if self.panel.width() >= 160:
-                self.panel.last_width = self.panel.width()
+            self.dragging = False                   # only close cleanly if left as a <20px sliver; no other jumps
+            if self._pending is not None and 0.0 < self._pending < 20.0:
+                self._pending = 0.0
             self._run(self.press_anim, self.press_t, 0.0, 520, QEasingCurve.Type.OutBack)
 
     def mouseDoubleClickEvent(self, event):
+        self._drag_timer.stop()
+        self.dragging = False
+        self._pending = None
+        GLASS_LOW_DETAIL[0] = False
         self.panel.toggle()
 
     def paintEvent(self, event):
@@ -1518,41 +3271,26 @@ class SidebarResizeHandle(QWidget):
         w, h = self.width(), self.height()
         cx, cy = w / 2.0, h / 2.0
         hv, pr = self.hover_t, self.press_t
-        glow = max(hv * 0.45, pr)
+        glow = max(hv * 0.55, pr)
 
         def clamp(v):
             return int(max(0, min(255, v)))
 
-        # hairline along the whole edge
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(255, 255, 255, clamp(14 + 34 * glow)))
-        painter.drawRect(QRectF(cx - 0.5, 0, 1.0, h))
-
-        # red glow behind the pill
-        if glow > 0.02:
-            g = QRadialGradient(cx, cy, 90.0)
-            g.setColorAt(0.0, QColor(235, 0, 41, clamp(95 * glow)))
-            g.setColorAt(1.0, QColor(235, 0, 41, 0))
-            painter.setBrush(QBrush(g))
-            painter.drawRect(self.rect())
-
-        pw = max(4.0, 6.0 + 3.0 * hv + 2.5 * pr)
-        ph = max(30.0, 56.0 + 14.0 * hv + 28.0 * pr)
+        pw = max(3.5, 4.0 + 1.8 * hv + 1.5 * pr)
+        ph = max(28.0, 44.0 + 14.0 * hv + 24.0 * pr)
         rect = QRectF(cx - pw / 2.0, cy - ph / 2.0, pw, ph)
 
-        body = QLinearGradient(rect.left(), 0, rect.right(), 0)
-        tint_g = clamp(255 - 175 * pr)
-        tint_b = clamp(255 - 150 * pr)
-        body.setColorAt(0.0, QColor(255, tint_g, tint_b, clamp(95 + 70 * glow)))
-        body.setColorAt(1.0, QColor(255, tint_g, tint_b, clamp(45 + 60 * glow)))
-        painter.setBrush(QBrush(body))
-        painter.setPen(QPen(QColor(255, 255, 255, clamp(110 + 90 * glow)), 1.0))
-        painter.drawRoundedRect(rect, pw / 2.0, pw / 2.0)
+        dark = bool(SETTINGS.get("dark", True))
+        if pr > 0.05:
+            col = accent_light(clamp(160 + 80 * pr))
+        elif dark:
+            col = QColor(255, 255, 255, clamp(42 + 125 * hv))
+        else:
+            col = QColor(0, 0, 0, clamp(34 + 90 * hv))
 
-        # specular dot near the top
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(255, 255, 255, 120))
-        painter.drawRoundedRect(QRectF(rect.left() + pw * 0.28, rect.top() + 4.0, pw * 0.44, ph * 0.2), pw * 0.22, pw * 0.22)
+        painter.setBrush(col)
+        painter.drawRoundedRect(rect, pw / 2.0, pw / 2.0)
 
 class SkipButton(QAbstractButton):
     """Previous / next icon drawn by hand: perfectly centred, glass hover + press animation."""
@@ -1569,16 +3307,16 @@ class SkipButton(QAbstractButton):
         self._t = float(v)
         self.update()
 
-    def _go(self, end, ms):
+    def _go(self, end, ms, easing=QEasingCurve.Type.OutCubic):
         self.anim.stop()
         self.anim.setStartValue(float(self._t))
         self.anim.setEndValue(float(end))
         self.anim.setDuration(ms)
-        self.anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.anim.setEasingCurve(easing)
         self.anim.start()
 
     def enterEvent(self, event):
-        self._go(1.0, 170)
+        self._go(1.0, 220, QEasingCurve.Type.OutBack)
         super().enterEvent(event)
 
     def leaveEvent(self, event):
@@ -1597,7 +3335,7 @@ class SkipButton(QAbstractButton):
             circle = QPainterPath()
             circle.addEllipse(QPointF(cx, cy), r, r)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(235, 0, 41, int(55 * t)))
+            painter.setBrush(accent(int(55 * t)))
             painter.drawPath(circle)
             painter.save()
             painter.setClipPath(circle)
@@ -1611,10 +3349,13 @@ class SkipButton(QAbstractButton):
             painter.drawEllipse(QPointF(cx, cy), r, r)
 
         # icon (mirrored horizontally for "next")
+        dark = bool(SETTINGS.get("dark", True))
         painter.translate(cx, cy)
         painter.scale(-scale if self.forward else scale, scale)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(255, 255, 255) if t > 0.5 else QColor(226, 232, 240))
+        idle_c = QColor(226, 232, 240) if dark else QColor(42, 46, 56)
+        hot_c = QColor(255, 255, 255) if dark else QColor(15, 16, 22)
+        painter.setBrush(hot_c if t > 0.5 else idle_c)
         painter.drawRoundedRect(QRectF(-7.5, -7.5, 2.8, 15.0), 1.2, 1.2)
         tri = QPainterPath()
         tri.moveTo(7.5, -7.5)
@@ -1623,269 +3364,3365 @@ class SkipButton(QAbstractButton):
         tri.closeSubpath()
         painter.drawPath(tri)
 
+class EqRenderWorker(QThread):
+    """Renders the song through a 10-band ffmpeg equalizer into a temporary WAV the player then loads."""
+    done = pyqtSignal(str, int)
 
-class LyricsImportDialog(QDialog):
-    def __init__(self, title: str, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Import lyrics")
-        self.resize(560, 480)
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 18, 20, 16)
-        lay.setSpacing(10)
+    def __init__(self, source: str, gains, token: int):
+        super().__init__()
+        self.source = source
+        self.gains = [float(g) for g in gains]
+        self.token = token
+        self.proc = None
+        self._stopped = False
 
-        head = QLabel(f"Lyrics for: {title}")
-        head.setWordWrap(True)
-        head.setStyleSheet("font-size: 11pt; font-weight: 600;")
-        hint = QLabel("Paste the lyrics below, or open a .lrc / .txt file.\n"
-                      "Lines with [mm:ss.xx] timestamps play exactly in sync. Plain lines are spread "
-                      "across the song (approximate), so .lrc gives the best timing.")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("font-size: 9pt; color: rgba(150, 155, 165, 0.95);")
+    def stop(self):
+        self._stopped = True
+        if self.proc:
+            try:
+                os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
+            except Exception:
+                pass
 
-        self.editor = QPlainTextEdit()
-        self.editor.setPlaceholderText("Paste lyrics here…")
-        self.editor.setStyleSheet("QPlainTextEdit { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.14);"
-                                  " border-radius: 12px; padding: 8px; }")
+    @staticmethod
+    def build_filter(gains, safe: bool = False) -> str:
+        """10 band EQ. Boosts get a light level trim + limiter (keeps loudness, no clipping);
+        `safe` = heavier trim without the limiter, used only if this ffmpeg lacks it."""
+        parts = []
+        for f, g in zip(EQ_BANDS, gains):
+            if abs(g) > 0.05:
+                parts.append(f"equalizer=f={f}:width_type=q:width=1.2:g={g:.1f}")
+        peak = max([g for g in gains] + [0.0])
+        if peak > 0.05:
+            if safe:
+                parts.append(f"volume={-0.85 * peak:.2f}dB")
+            else:
+                parts.append(f"volume={-0.35 * peak:.2f}dB")
+                parts.append("alimiter=limit=0.97:level=disabled")
+        return ",".join(parts) if parts else "anull"
 
-        row = QHBoxLayout()
-        btn_open = QPushButton("Open file…")
-        btn_cancel = QPushButton("Cancel")
-        btn_save = QPushButton("Save lyrics")
-        btn_save.setDefault(True)
-        btn_open.clicked.connect(self.open_file)
-        btn_cancel.clicked.connect(self.reject)
-        btn_save.clicked.connect(self.accept)
-        row.addWidget(btn_open)
-        row.addStretch(1)
-        row.addWidget(btn_cancel)
-        row.addWidget(btn_save)
-
-        lay.addWidget(head)
-        lay.addWidget(hint)
-        lay.addWidget(self.editor, 1)
-        lay.addLayout(row)
-
-    def open_file(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Open lyrics file", "", "Lyrics (*.lrc *.txt);;All files (*)")
-        if not path:
-            return
+    def run(self):
+        out = None
         try:
-            with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
-                self.editor.setPlainText(fh.read())
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Could not read file:\n{e}")
+            EQ_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            out = EQ_CACHE_DIR / f"eq_{self.token}_{int(time.time() * 1000)}.wav"
+            for safe in (False, True):          # second pass only if the first ffmpeg run fails
+                cmd = ['ffmpeg', '-y', '-nostats', '-loglevel', 'error', '-i', self.source, '-vn',
+                       '-af', self.build_filter(self.gains, safe), '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', str(out)]
+                self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                             stdin=subprocess.DEVNULL, start_new_session=True)
+                self.proc.wait()
+                if self._stopped or self.proc.returncode == 0:
+                    break
+            if self._stopped or self.proc.returncode != 0 or not out.exists() or out.stat().st_size < 2000:
+                try:
+                    out.unlink()
+                except Exception:
+                    pass
+                self.done.emit("", self.token)
+                return
+            self.done.emit(str(out), self.token)
+        except Exception:
+            self.done.emit("", self.token)
 
-    def text(self) -> str:
-        return self.editor.toPlainText()
-
-class LyricsSyncControl(QWidget):
-    """Glass pill:  [ − ]  Timing +0.25s  [ + ]   - nudge lyrics earlier/later (hold to repeat)."""
-    adjust = pyqtSignal(int)
-    reset = pyqtSignal()
-    STEP = 250
-
+class GearButton(QAbstractButton):
+    """Small gear that opens the Customize dialog (turns a notch on hover)."""
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedSize(200, 32)
-        self.setMouseTracking(True)
-        self.offset_ms = 0
-        self.auto = False
-        self.hover = None
-        self.hold_dir = 0
-        self.hold_timer = QTimer(self)
-        self.hold_timer.timeout.connect(self._repeat)
-        self.setToolTip("Lyrics timing\n−  shows lyrics earlier   +  shows them later\n"
-                        "Click the middle to reset  (Alt+← / Alt+→ also work)")
+        self.setFixedSize(30, 30)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Customize  (Ctrl+,)")
+        self._t = 0.0
+        self.anim = QVariantAnimation(self)
+        self.anim.valueChanged.connect(self._set_t)
 
-    def set_offset(self, ms: int, auto: bool = False):
-        self.offset_ms = int(ms)
-        self.auto = auto
+    def _set_t(self, v):
+        self._t = float(v)
         self.update()
 
-    def _zone(self, x):
-        return "minus" if x < 36 else "plus" if x > self.width() - 36 else "mid"
+    def _go(self, end, ms):
+        self.anim.stop()
+        self.anim.setStartValue(float(self._t))
+        self.anim.setEndValue(float(end))
+        self.anim.setDuration(ms)
+        self.anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.anim.start()
 
-    def _repeat(self):
-        self.hold_timer.setInterval(110)
-        self.adjust.emit(self.hold_dir * self.STEP)
+    def enterEvent(self, event):
+        self._go(1.0, 320)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._go(0.0, 320)
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.translate(self.width() / 2.0, self.height() / 2.0)
+        painter.rotate(45.0 * self._t)
+        painter.setPen(Qt.PenStyle.NoPen)
+        dark = bool(SETTINGS.get("dark", True))
+        idle = QColor(220, 225, 235) if dark else QColor(72, 76, 88)
+        hot = accent_light() if dark else accent()
+        painter.setBrush(hot if self.underMouse() else idle)
+        for k in range(8):
+            painter.save()
+            painter.rotate(k * 45.0)
+            painter.drawRoundedRect(QRectF(-1.9, -10.0, 3.8, 5.0), 1.0, 1.0)
+            painter.restore()
+        ring = QPainterPath()
+        ring.addEllipse(QPointF(0, 0), 7.2, 7.2)
+        ring.addEllipse(QPointF(0, 0), 3.0, 3.0)
+        ring.setFillRule(Qt.FillRule.OddEvenFill)
+        painter.drawPath(ring)
+
+class CustomizeDialog(QDialog):
+    """Live-applying settings: Appearance, Visualizer, Equalizer, Layout."""
+    VIZ_STYLES = [("Bars", "bars"), ("Wave", "wave"), ("Dots", "dots"), ("Peaks (falling caps)", "peaks")]
+    VIZ_COLORS = [("Music sync (beats & art)", "sync"), ("Theme accent", "accent"), ("Rainbow", "rainbow"), ("White / mono", "mono")]
+    LAYOUT_ITEMS = [
+        ("show_sidebar", "Offline library sidebar"),
+        ("show_search", "Search bar"),
+        ("show_center_cover", "Album cover in the center"),
+        ("show_visualizer", "Visualizer bars"),
+        ("show_progress", "Progress bar and time"),
+        ("show_title", "Track title (bottom left)"),
+        ("show_volume", "Volume control (bottom right)"),
+        ("show_queue", "Play queue panel (Ctrl+J)"),
+    ]
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle("Customize OxygenMusic")
+        self.resize(600, 560)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 14)
+        lay.setSpacing(12)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._tab_appearance(), "Appearance")
+        self.tabs.addTab(self._tab_visualizer(), "Visualizer")
+        self.tabs.addTab(self._tab_equalizer(), "Equalizer")
+        self.tabs.addTab(self._tab_layout(), "Layout")
+        lay.addWidget(self.tabs, 1)
+
+        row = QHBoxLayout()
+        btn_reset = QPushButton("Reset everything")
+        btn_done = QPushButton("Done")
+        btn_done.setDefault(True)
+        btn_reset.clicked.connect(self.reset_all)
+        btn_done.clicked.connect(self.accept)
+        row.addWidget(btn_reset)
+        row.addStretch(1)
+        row.addWidget(btn_done)
+        lay.addLayout(row)
+
+    # ---------- helpers ----------
+    def _page(self):
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(18, 16, 18, 14)
+        v.setSpacing(12)
+        return page, v
+
+    @staticmethod
+    def _heading(text):
+        lbl = QLabel(text)
+        lbl.setStyleSheet("font-weight: 600; font-size: 10pt;")
+        return lbl
+
+    def set_setting(self, key, value, appearance=False, visual=False):
+        SETTINGS[key] = value
+        save_settings()
+        if appearance:
+            self.win.apply_appearance()
+        if visual:
+            self.win.apply_visualizer_settings()
+
+    # ---------- Appearance ----------
+    def _tab_appearance(self):
+        page, v = self._page()
+        self.cb_dark = QCheckBox("Dark mode   (Ctrl+T)")
+        self.cb_dark.setChecked(self.win.is_dark_mode)
+        self.cb_dark.toggled.connect(self.win.set_dark_mode)
+        v.addWidget(self.cb_dark)
+
+        v.addWidget(self._heading("Accent color"))
+        sw = QHBoxLayout()
+        sw.setSpacing(8)
+        for name, hexv in ACCENT_PRESETS:
+            b = QPushButton()
+            b.setFixedSize(30, 30)
+            b.setToolTip(name)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(f"QPushButton {{ background: {hexv}; border: 2px solid rgba(255,255,255,0.35); "
+                            f"border-radius: 15px; padding: 0; }} QPushButton:hover {{ border: 2px solid #ffffff; }}")
+            b.clicked.connect(lambda _=False, h=hexv: self.set_setting("accent", h, appearance=True))
+            sw.addWidget(b)
+        btn_custom = QPushButton("Custom…")
+        btn_custom.clicked.connect(self.pick_custom_accent)
+        sw.addWidget(btn_custom)
+        sw.addStretch(1)
+        v.addLayout(sw)
+
+        v.addWidget(self._heading("Font"))
+        fr = QHBoxLayout()
+        self.font_box = QFontComboBox()
+        if SETTINGS["font"]:
+            self.font_box.setCurrentFont(QFont(SETTINGS["font"]))
+        self.font_box.currentFontChanged.connect(lambda f: self.set_setting("font", f.family(), appearance=True))
+        btn_font_default = QPushButton("Default")
+        btn_font_default.clicked.connect(lambda: self.set_setting("font", "", appearance=True))
+        fr.addWidget(self.font_box, 1)
+        fr.addWidget(btn_font_default)
+        v.addLayout(fr)
+
+        self.cb_dot = QCheckBox("Glowing dot mouse pointer  (follows the accent color)")
+        self.cb_dot.setChecked(SETTINGS["dot_cursor"])
+        self.cb_dot.toggled.connect(lambda c: (self.set_setting("dot_cursor", bool(c)), self.win.update_dot_cursor(force=True)))
+        v.addWidget(self.cb_dot)
+        self.cb_white = QCheckBox("White play button  (Spotify style)")
+        self.cb_white.setChecked(SETTINGS["play_white"])
+        self.cb_white.toggled.connect(lambda c: (
+            self.set_setting("play_white", bool(c)),
+            self.win.btn_play.update(),
+            hasattr(self.win, "np_btn_play") and self.win.np_btn_play.update(),
+        ))
+        v.addWidget(self.cb_white)
+        self.cb_dyn = QCheckBox("Colors from the album art  (backdrop, headers, cover glow)")
+        self.cb_dyn.setChecked(SETTINGS["dynamic_color"])
+        self.cb_dyn.toggled.connect(lambda c: (self.set_setting("dynamic_color", bool(c)), self.win.refresh_dynamic_color()))
+        v.addWidget(self.cb_dyn)
+
+        v.addWidget(self._heading("Glass effects"))
+        self.combo_fx = QComboBox()
+        for label, key in (("Smooth animations  (full)", "full"),
+                           ("Balanced  (30 fps)", "balanced"),
+                           ("Static  (minimal animations)", "off")):
+            self.combo_fx.addItem(label, key)
+        self.combo_fx.setCurrentIndex(max(0, self.combo_fx.findData(SETTINGS["glass_fx"])))
+        self.combo_fx.currentIndexChanged.connect(
+            lambda _: (self.set_setting("glass_fx", self.combo_fx.currentData()), self.win.apply_backdrop_animation()))
+        v.addWidget(self.combo_fx)
+        v.addStretch(1)
+        return page
+
+    def pick_custom_accent(self):
+        c = QColorDialog.getColor(QColor(SETTINGS["accent"]), self, "Pick an accent color")
+        if c.isValid():
+            self.set_setting("accent", c.name(), appearance=True)
+
+    # ---------- Visualizer ----------
+    def _tab_visualizer(self):
+        page, v = self._page()
+        v.addWidget(self._heading("Style"))
+        self.combo_viz = QComboBox()
+        for label, key in self.VIZ_STYLES:
+            self.combo_viz.addItem(label, key)
+        self.combo_viz.setCurrentIndex(max(0, self.combo_viz.findData(SETTINGS["viz_style"])))
+        self.combo_viz.currentIndexChanged.connect(
+            lambda _: self.set_setting("viz_style", self.combo_viz.currentData(), visual=True))
+        v.addWidget(self.combo_viz)
+
+        v.addWidget(self._heading("Colors"))
+        self.combo_vcol = QComboBox()
+        for label, key in self.VIZ_COLORS:
+            self.combo_vcol.addItem(label, key)
+        self.combo_vcol.setCurrentIndex(max(0, self.combo_vcol.findData(SETTINGS["viz_color"])))
+        self.combo_vcol.currentIndexChanged.connect(
+            lambda _: self.set_setting("viz_color", self.combo_vcol.currentData(), visual=True))
+        v.addWidget(self.combo_vcol)
+
+        v.addWidget(self._heading("Sensitivity"))
+        srow = QHBoxLayout()
+        self.sl_gain = QSlider(Qt.Orientation.Horizontal)
+        self.sl_gain.setRange(50, 150)
+        self.sl_gain.setValue(int(round(SETTINGS["viz_gain"] * 100)))
+        self.lbl_gain = QLabel(f"{self.sl_gain.value()}%")
+        self.lbl_gain.setFixedWidth(46)
+        self.sl_gain.valueChanged.connect(self._on_gain)
+        srow.addWidget(self.sl_gain, 1)
+        srow.addWidget(self.lbl_gain)
+        v.addLayout(srow)
+        v.addStretch(1)
+        return page
+
+    def _on_gain(self, val):
+        self.lbl_gain.setText(f"{val}%")
+        self.set_setting("viz_gain", val / 100.0, visual=True)
+
+    # ---------- Equalizer ----------
+    def _tab_equalizer(self):
+        page, v = self._page()
+        top = QHBoxLayout()
+        self.cb_eq = QCheckBox("Equalizer on")
+        self.cb_eq.setChecked(SETTINGS["eq_on"])
+        self.cb_eq.toggled.connect(self.on_eq_toggled)
+        self.combo_preset = QComboBox()
+        for name in EQ_PRESETS:
+            self.combo_preset.addItem(name)
+        self.combo_preset.addItem("Custom")
+        self.combo_preset.setCurrentIndex(max(0, self.combo_preset.findText(SETTINGS["eq_preset"])))
+        self.combo_preset.currentTextChanged.connect(self.on_preset)
+        top.addWidget(self.cb_eq)
+        top.addStretch(1)
+        top.addWidget(QLabel("Preset"))
+        top.addWidget(self.combo_preset)
+        v.addLayout(top)
+
+        bands = QHBoxLayout()
+        bands.setSpacing(6)
+        self.eq_sliders, self.eq_value_labels = [], []
+        for i, name in enumerate(EQ_BAND_LABELS):
+            col = QVBoxLayout()
+            col.setSpacing(4)
+            val = QLabel("0")
+            val.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+            val.setStyleSheet("font-size: 8.5pt;")
+            sl = QSlider(Qt.Orientation.Vertical)
+            sl.setRange(-12, 12)
+            sl.setMinimumHeight(180)
+            sl.valueChanged.connect(lambda value, i=i: self.on_eq_slider(i, value))
+            lab = QLabel(name)
+            lab.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+            lab.setStyleSheet("font-size: 8.5pt;")
+            col.addWidget(val)
+            col.addWidget(sl, 1, Qt.AlignmentFlag.AlignHCenter)
+            col.addWidget(lab)
+            bands.addLayout(col, 1)
+            self.eq_sliders.append(sl)
+            self.eq_value_labels.append(val)
+        v.addLayout(bands, 1)
+        self._sync_sliders()
+
+        foot = QHBoxLayout()
+        self.eq_status_lbl = QLabel(self.win.eq_status)
+        self.eq_status_lbl.setStyleSheet("font-size: 9pt;")
+        btn_flat = QPushButton("Reset to flat")
+        btn_flat.clicked.connect(lambda: self.combo_preset.setCurrentText("Flat"))
+        foot.addWidget(self.eq_status_lbl, 1)
+        foot.addWidget(btn_flat)
+        v.addLayout(foot)
+
+        note = QLabel("The equalizer re-processes the playing song with ffmpeg and swaps it in without losing your place, "
+                      "so a change is heard after a short moment (about a second or two). Requires ffmpeg.")
+        note.setWordWrap(True)
+        note.setStyleSheet("font-size: 8.5pt; color: rgba(150, 155, 165, 0.95);")
+        v.addWidget(note)
+        return page
+
+    def _sync_sliders(self):
+        gains = SETTINGS["eq_gains"]
+        for i, sl in enumerate(self.eq_sliders):
+            sl.blockSignals(True)
+            sl.setValue(int(round(gains[i])))
+            sl.blockSignals(False)
+            self.eq_value_labels[i].setText(f"{int(round(gains[i])):+d}" if int(round(gains[i])) else "0")
+
+    def set_eq_status(self, text: str):
+        self.eq_status_lbl.setText(text)
+
+    def on_eq_toggled(self, checked):
+        SETTINGS["eq_on"] = bool(checked)
+        save_settings()
+        self.win.request_eq_apply(100)
+
+    def on_preset(self, text):
+        if text not in EQ_PRESETS:
+            return
+        SETTINGS["eq_gains"] = list(EQ_PRESETS[text])
+        SETTINGS["eq_preset"] = text
+        save_settings()
+        self._sync_sliders()
+        if not SETTINGS["eq_on"] and text != "Flat":
+            self.cb_eq.setChecked(True)        # triggers the apply
+        else:
+            self.win.request_eq_apply()
+
+    def on_eq_slider(self, i, value):
+        SETTINGS["eq_gains"][i] = int(value)
+        self.eq_value_labels[i].setText(f"{value:+d}" if value else "0")
+        name = next((n for n, g in EQ_PRESETS.items() if g == SETTINGS["eq_gains"]), "Custom")
+        SETTINGS["eq_preset"] = name
+        self.combo_preset.blockSignals(True)
+        self.combo_preset.setCurrentText(name)
+        self.combo_preset.blockSignals(False)
+        save_settings()
+        if not SETTINGS["eq_on"]:
+            self.cb_eq.setChecked(True)
+        else:
+            self.win.request_eq_apply()
+
+    # ---------- Layout ----------
+    def _tab_layout(self):
+        page, v = self._page()
+        v.addWidget(self._heading("Show or hide parts of the window"))
+        self.layout_checks = {}
+        for key, label in self.LAYOUT_ITEMS:
+            cb = QCheckBox(label)
+            checked = self.win.sidebar_container.is_open() if key == "show_sidebar" else bool(SETTINGS[key])
+            cb.setChecked(checked)
+            cb.toggled.connect(lambda c, k=key: self.set_layout(k, c))
+            v.addWidget(cb)
+            self.layout_checks[key] = cb
+        btn = QPushButton("Show everything")
+        btn.clicked.connect(self.show_everything)
+        v.addWidget(btn, 0, Qt.AlignmentFlag.AlignLeft)
+        v.addStretch(1)
+        return page
+
+    def set_layout(self, key, checked):
+        SETTINGS[key] = bool(checked)
+        save_settings()
+        self.win.apply_layout_settings()
+
+    def show_everything(self):
+        for key, _ in self.LAYOUT_ITEMS:
+            self.layout_checks[key].setChecked(True)
+
+    def reset_all(self):
+        ask = QMessageBox.question(self, "Reset", "Reset all customization to the defaults?",
+                                   QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                   QMessageBox.StandardButton.No)
+        if ask != QMessageBox.StandardButton.Yes:
+            return
+        keep_server = SETTINGS.get("server") or {}
+        SETTINGS.clear()
+        SETTINGS.update(json.loads(json.dumps(DEFAULT_SETTINGS)))
+        SETTINGS["server"] = keep_server
+        save_settings()
+        self.win.apply_everything()
+        self.accept()
+
+# -------------------------------------------------------------------------
+# BROWSING UI (Feishin-style): cover loading, album grid, track table, detail + browse pages
+# -------------------------------------------------------------------------
+class ApiWorker(QThread):
+    """Runs one blocking server call off the UI thread."""
+    ok = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def run(self):
+        try:
+            result = self.fn()
+        except ServerError as e:
+            self.failed.emit(str(e))
+            return
+        except Exception as e:
+            self.failed.emit(f"{e.__class__.__name__}: {e}")
+            return
+        self.ok.emit(result)          # outside the try: a bug in a UI callback must never be reported as a server error
+
+class _CoverSignals(QObject):
+    done = pyqtSignal(str, object)
+
+class _CoverTask(QRunnable):
+    def __init__(self, key, url, size, signals):
+        super().__init__()
+        self.key, self.url, self.size, self.signals = key, url, size, signals
+
+    def run(self):
+        img = None
+        try:
+            COVER_DIR.mkdir(parents=True, exist_ok=True)
+            fp = COVER_DIR / (hashlib.sha1(self.key.encode("utf-8")).hexdigest() + ".img")
+            if fp.exists() and fp.stat().st_size > 100:
+                data = fp.read_bytes()
+            else:
+                r = requests.get(self.url, timeout=12)
+                data = r.content if r.status_code == 200 else b""
+                if data:
+                    fp.write_bytes(data)
+            qi = QImage.fromData(data) if data else QImage()
+            if not qi.isNull():
+                big = qi.scaled(self.size, self.size, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                Qt.TransformationMode.SmoothTransformation)
+                img = big.copy(max(0, (big.width() - self.size) // 2), max(0, (big.height() - self.size) // 2),
+                               self.size, self.size)
+        except Exception:
+            img = None
+        self.signals.done.emit(self.key, img)
+
+class CoverLoader(QObject):
+    """Downloads cover art in a small thread pool, caches it on disk and in memory."""
+    def __init__(self):
+        super().__init__()
+        self.pool = QThreadPool()
+        self.pool.setMaxThreadCount(6)
+        self.signals = _CoverSignals()
+        self.signals.done.connect(self._on_done)
+        self.cache, self.waiting = {}, {}
+
+    def request(self, key, url, size, callback):
+        if key in self.cache:
+            callback(self.cache[key])
+            return
+        if key in self.waiting:
+            self.waiting[key].append(callback)
+            return
+        self.waiting[key] = [callback]
+        self.pool.start(_CoverTask(key, url, size, self.signals))
+
+    def _on_done(self, key, img):
+        pm = QPixmap.fromImage(img) if img is not None else None
+        if pm is not None:
+            self.cache[key] = pm
+            while len(self.cache) > 700:
+                self.cache.pop(next(iter(self.cache)))
+        for cb in self.waiting.pop(key, []):
+            try:
+                cb(pm)
+            except RuntimeError:        # the widget / item was already deleted
+                pass
+
+def paint_cover_placeholder(p: QPainter, rect: QRectF):
+    g = QLinearGradient(rect.topLeft(), rect.bottomRight())
+    g.setColorAt(0.0, QColor(48, 52, 64))
+    g.setColorAt(1.0, QColor(20, 22, 30))
+    p.fillRect(rect, QBrush(g))
+    f = QFont(FONT_FAMILY)
+    f.setPointSizeF(max(10.0, rect.width() * 0.18))
+    p.setFont(f)
+    p.setPen(QColor(255, 255, 255, 170))
+    p.drawText(rect, Qt.AlignmentFlag.AlignCenter.value, "♫")
+
+def trim_cover_bars(pm: QPixmap) -> QPixmap:
+    """Strip solid-color YouTube pillarbox/letterbox padding around square album covers."""
+    if pm is None or pm.isNull() or pm.width() < 120 or pm.height() < 120:
+        return pm
+    try:
+        img = pm.toImage().convertToFormat(QImage.Format.Format_RGB888)
+        w, h = img.width(), img.height()
+        bpl = img.bytesPerLine()
+        buf = img.bits()
+        buf.setsize(h * bpl)
+        arr = np.frombuffer(buf, dtype=np.uint8).reshape((h, bpl))[:, :w * 3].reshape((h, w, 3)).astype(np.int16)
+
+        def scan_strip(axis_is_col: bool, from_start: bool) -> int:
+            n = w if axis_is_col else h
+            limit = int(n * 0.34)
+            edge_line = arr[:, 0, :] if (axis_is_col and from_start) else (
+                arr[:, w - 1, :] if axis_is_col else (arr[0, :, :] if from_start else arr[h - 1, :, :])
+            )
+            ref = np.median(edge_line, axis=0)
+            # Confirm entire outermost edge strip is actually uniform per RGB channel
+            mid_lo, mid_hi = int(len(edge_line) * 0.15), int(len(edge_line) * 0.85)
+            if float(np.max(np.std(edge_line[mid_lo:mid_hi], axis=0))) > 12.0:
+                return 0
+            cut = 0
+            step = 1 if from_start else -1
+            idx = 0 if from_start else n - 1
+            for _ in range(limit):
+                line = arr[mid_lo:mid_hi, idx, :] if axis_is_col else arr[idx, mid_lo:mid_hi, :]
+                max_d = float(np.max(np.abs(line - ref)))
+                mean_d = float(np.mean(np.abs(line - ref)))
+                if max_d <= 26.0 and mean_d <= 10.0:
+                    cut += 1
+                    idx += step
+                else:
+                    break
+            return cut
+
+        l_cut = scan_strip(True, True)
+        r_cut = scan_strip(True, False)
+        t_cut = scan_strip(False, True)
+        b_cut = scan_strip(False, False)
+
+        # Avoid trimming micro 1-3px edges unless meaningful (>3% width/height)
+        if l_cut + r_cut < int(w * 0.06):
+            l_cut = r_cut = 0
+        if t_cut + b_cut < int(h * 0.06):
+            t_cut = b_cut = 0
+        nw, nh = w - l_cut - r_cut, h - t_cut - b_cut
+        if (l_cut or r_cut or t_cut or b_cut) and nw >= int(w * 0.36) and nh >= int(h * 0.36) and nw >= 96 and nh >= 96:
+            return pm.copy(l_cut, t_cut, nw, nh)
+    except Exception:
+        pass
+    return pm
+
+
+def rounded_pixmap(pm, size: int, radius: float, circle: bool = False) -> QPixmap:
+    out = QPixmap(size, size)
+    out.fill(Qt.GlobalColor.transparent)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    path = QPainterPath()
+    if circle:
+        path.addEllipse(QRectF(0, 0, size, size))
+    else:
+        path.addRoundedRect(QRectF(0, 0, size, size), radius, radius)
+    p.setClipPath(path)
+    if pm is not None and not pm.isNull():
+        scaled = pm.scaled(size, size, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+        sx = max(0, (scaled.width() - size) // 2)
+        sy = max(0, (scaled.height() - size) // 2)
+        p.drawPixmap(QRect(0, 0, size, size), scaled, QRect(sx, sy, size, size))
+    else:
+        paint_cover_placeholder(p, QRectF(0, 0, size, size))
+    p.end()
+    return out
+
+
+def rounded_pixmap_fit(pm, max_w: int, max_h: int, radius: float = 20.0) -> QPixmap:
+    """Render artwork at its true natural aspect ratio without compression or cropping."""
+    max_w = max(80, int(max_w))
+    max_h = max(80, int(max_h))
+    if pm is None or pm.isNull():
+        side = min(max_w, max_h)
+        return rounded_pixmap(None, side, radius)
+    scaled = pm.scaled(max_w, max_h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    w, h = max(1, scaled.width()), max(1, scaled.height())
+    out = QPixmap(w, h)
+    out.fill(Qt.GlobalColor.transparent)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    r = QRectF(0, 0, w, h)
+    path = QPainterPath()
+    path.addRoundedRect(r, radius, radius)
+    p.setClipPath(path)
+    p.drawPixmap(QRect(0, 0, w, h), scaled)
+    p.setClipping(False)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(QColor(255, 255, 255, 52), 1.0))
+    p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+    p.end()
+    return out
+
+def card_cover_rect(r: QRectF) -> QRectF:
+    inner = r.adjusted(8, 8, -8, -8)
+    return QRectF(inner.left(), inner.top(), inner.width(), inner.width())
+
+def play_circle_rect(cover: QRectF) -> QRectF:
+    return QRectF(cover.right() - 54, cover.bottom() - 54, 44, 44)
+
+def card_subtitle(entry: dict, kind: str) -> str:
+    if kind == "album":
+        bits = [entry.get("artist") or ""]
+        if entry.get("year"):
+            bits.append(str(entry["year"]))
+        return "  •  ".join(b for b in bits if b)
+    if kind == "artist":
+        n = entry.get("albums") or 0
+        return f"{n} album{'s' if n != 1 else ''}" if n else "Artist"
+    if kind == "playlist":
+        n = entry.get("songs") or 0
+        return f"{n} song{'s' if n != 1 else ''}" if n else "Playlist"
+    if kind == "liked":
+        return "Your favourite songs"
+    return ""
+
+def fmt_duration(sec: int) -> str:
+    sec = int(sec or 0)
+    return f"{sec // 60}:{sec % 60:02d}"
+
+class SmoothWheelMixin:
+    """Mouse-wheel scrolling that glides (eased) instead of jumping a notch at a time."""
+    def wheelEvent(self, event):
+        bar = self.verticalScrollBar()
+        step = event.angleDelta().y()
+        if (SETTINGS.get("glass_fx", "full") == "off" or bar.maximum() <= 0 or step == 0
+                or not event.pixelDelta().isNull()):           # touchpads already scroll smoothly
+            super().wheelEvent(event)
+            return
+        anim = getattr(self, "_sw_anim", None)
+        if anim is None:
+            anim = QPropertyAnimation(bar, b"value", self)
+            anim.setEasingCurve(QEasingCurve.Type.OutQuart)
+            anim.setDuration(330)
+            self._sw_anim = anim
+        running = anim.state() == QPropertyAnimation.State.Running
+        base = anim.endValue() if running else bar.value()
+        target = int(max(bar.minimum(), min(bar.maximum(), base - step * 1.05)))
+        if target == bar.value() and not running:
+            super().wheelEvent(event)                           # already at the edge: let the parent page scroll
+            return
+        anim.stop()
+        anim.setStartValue(bar.value())
+        anim.setEndValue(target)
+        anim.start()
+        event.accept()
+
+class HoverFadeMixin:
+    """Tracks which row the mouse is over and eases a 0..1 'hover amount' per row, so highlights and play
+    buttons fade / grow in and out instead of snapping."""
+    def _hf_init(self):
+        self._hf = {}
+        self._hf_target = -1
+        self._hf_timer = QTimer(self)
+        self._hf_timer.timeout.connect(self._hf_step)
+
+    def hover_amount(self, row: int) -> float:
+        return self._hf.get(row, 0.0)
+
+    def set_hover_row(self, row: int):
+        if row == self._hf_target:
+            return
+        self._hf_target = row
+        if not self._hf_timer.isActive():
+            self._hf_timer.start(16)
+
+    def _hf_step(self):
+        changed = False
+        for r in set(self._hf) | ({self._hf_target} if self._hf_target >= 0 else set()):
+            cur = self._hf.get(r, 0.0)
+            goal = 1.0 if r == self._hf_target else 0.0
+            nxt = cur + (goal - cur) * 0.30
+            if abs(goal - nxt) < 0.02:
+                nxt = goal
+            changed = changed or nxt != cur
+            if nxt <= 0.0:
+                self._hf.pop(r, None)
+            else:
+                self._hf[r] = nxt
+        self.viewport().update()
+        if not changed:
+            self._hf_timer.stop()
+
+    def clear(self):
+        self._hf.clear()
+        self._hf_target = -1
+        super().clear()
 
     def mouseMoveEvent(self, event):
-        z = self._zone(event.position().x())
-        if z != self.hover:
-            self.hover = z
+        item = self.itemAt(event.position().toPoint())
+        self.set_hover_row(self.row(item) if item is not None else -1)
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self.set_hover_row(-1)
+        super().leaveEvent(event)
+
+def delegate_hover(delegate, option, index) -> float:
+    """0..1 hover amount for a row (falls back to the plain hover state)."""
+    fn = getattr(delegate.parent(), "hover_amount", None)
+    if callable(fn):
+        return float(fn(index.row()))
+    return 1.0 if (option.state & QStyle.StateFlag.State_MouseOver) else 0.0
+
+class SmoothList(SmoothWheelMixin, QListWidget):
+    pass
+
+class CardDelegate(QStyledItemDelegate):
+    def paint(self, painter, option, index):
+        entry = index.data(Qt.ItemDataRole.UserRole) or {}
+        kind = index.data(Qt.ItemDataRole.UserRole + 1) or "album"
+        pm = index.data(Qt.ItemDataRole.UserRole + 2)
+        dark = bool(SETTINGS.get("dark", True))
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        cover = card_cover_rect(QRectF(option.rect))
+        t = delegate_hover(self, option, index)
+
+        clip = QPainterPath()
+        if kind == "artist":
+            clip.addEllipse(cover)
+        else:
+            clip.addRoundedRect(cover, 18.0, 18.0)
+        painter.setClipPath(clip)
+        if isinstance(pm, QPixmap) and not pm.isNull():
+            painter.drawPixmap(cover.toRect(), pm)
+        else:
+            paint_cover_placeholder(painter, cover)
+        if t > 0.01:
+            painter.fillRect(cover, QColor(0, 0, 0, int(95 * t)))
+        painter.setClipping(False)
+
+        if t > 0.01:                                   # the play button rises and grows into place
+            circle = play_circle_rect(cover)
+            k = 0.55 + 0.45 * t
+            cx, cy = circle.center().x(), circle.center().y() + (1.0 - t) * 9.0
+            painter.setOpacity(min(1.0, t * 1.2))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(accent(245))
+            painter.drawEllipse(QPointF(cx, cy), 22.0 * k, 22.0 * k)
+            tri = QPainterPath()
+            tri.moveTo(cx - 5.0 * k, cy - 8.0 * k)
+            tri.lineTo(cx + 9.0 * k, cy)
+            tri.lineTo(cx - 5.0 * k, cy + 8.0 * k)
+            tri.closeSubpath()
+            painter.setBrush(QColor(255, 255, 255))
+            painter.drawPath(tri)
+            painter.setOpacity(1.0)
+
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(255, 255, 255, 30 if dark else 60), 1.0))
+        painter.drawPath(clip)
+
+        fg = QColor(240, 243, 248) if dark else QColor(29, 29, 31)
+        sub = QColor(150, 156, 168) if dark else QColor(110, 110, 118)
+        f1 = QFont(FONT_FAMILY)
+        f1.setPointSizeF(10.0)
+        f1.setWeight(QFont.Weight.DemiBold)
+        f2 = QFont(FONT_FAMILY)
+        f2.setPointSizeF(8.5)
+        left = Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignVCenter.value
+        title = entry.get("name") or entry.get("title") or ""
+        painter.setFont(f1)
+        painter.setPen(fg)
+        painter.drawText(QRectF(cover.left(), cover.bottom() + 8, cover.width(), 20), left,
+                         QFontMetrics(f1).elidedText(title, Qt.TextElideMode.ElideRight, int(cover.width())))
+        painter.setFont(f2)
+        painter.setPen(sub)
+        painter.drawText(QRectF(cover.left(), cover.bottom() + 28, cover.width(), 16), left,
+                         QFontMetrics(f2).elidedText(card_subtitle(entry, kind), Qt.TextElideMode.ElideRight, int(cover.width())))
+        painter.restore()
+
+class MediaGrid(SmoothWheelMixin, HoverFadeMixin, QListWidget):
+    """Cover cards (albums / artists / playlists). Grid, or a single scrolling strip for the Home rows."""
+    open_requested = pyqtSignal(dict, str)
+    play_requested = pyqtSignal(dict, str)
+    context_requested = pyqtSignal(dict, str, object)
+    near_end = pyqtSignal()
+
+    def __init__(self, request_cover, strip=False, card=172, parent=None):
+        super().__init__(parent)
+        self.request_cover = request_cover
+        self._hf_init()
+        self.strip = strip
+        self.cell = QSize(card + 16, card + 16 + 46)
+        self.setViewMode(QListView.ViewMode.IconMode)
+        self.setResizeMode(QListView.ResizeMode.Adjust)
+        self.setMovement(QListView.Movement.Static)
+        self.setUniformItemSizes(True)
+        self.setSpacing(0)
+        self.setGridSize(self.cell)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setMouseTracking(True)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setItemDelegate(CardDelegate(self))
+        self.setStyleSheet("QListWidget { background: transparent; border: none; outline: none; }"
+                           "QListWidget::item { background: transparent; }")
+        if strip:
+            self.setWrapping(False)
+            self.setFlow(QListView.Flow.LeftToRight)
+            self.setFixedHeight(self.cell.height() + 22)
+            self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        else:
+            self.verticalScrollBar().valueChanged.connect(self._maybe_end)
+
+    def _maybe_end(self, _=None):
+        sb = self.verticalScrollBar()
+        if sb.maximum() > 0 and sb.value() >= sb.maximum() - 320:
+            self.near_end.emit()
+
+    def fills_viewport(self) -> bool:
+        return self.verticalScrollBar().maximum() > 0
+
+    def add_entries(self, entries, kind):
+        for e in entries:
+            item = QListWidgetItem()
+            item.setSizeHint(self.cell)
+            item.setData(Qt.ItemDataRole.UserRole, e)
+            item.setData(Qt.ItemDataRole.UserRole + 1, kind)
+            self.addItem(item)
+            if e.get("cover"):
+                self.request_cover(e["cover"], 300, lambda pm, it=item: self._set_pm(it, pm))
+
+    def _set_pm(self, item, pm):
+        if pm is None:
+            return
+        try:
+            item.setData(Qt.ItemDataRole.UserRole + 2, pm)
+            self.viewport().update()
+        except RuntimeError:
+            pass
+
+    def _hit(self, pos):
+        item = self.itemAt(pos)
+        if not item:
+            return None, None, False
+        entry = item.data(Qt.ItemDataRole.UserRole) or {}
+        kind = item.data(Qt.ItemDataRole.UserRole + 1) or "album"
+        cover = card_cover_rect(QRectF(self.visualItemRect(item)))
+        return entry, kind, play_circle_rect(cover).contains(QPointF(pos))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            entry, kind, on_play = self._hit(event.position().toPoint())
+            if entry:
+                (self.play_requested if on_play else self.open_requested).emit(entry, kind)
+        event.accept()
+
+    def contextMenuEvent(self, event):
+        entry, kind, _ = self._hit(event.pos())
+        if entry:
+            self.context_requested.emit(entry, kind, event.globalPos())
+
+class TrackTable(SmoothWheelMixin, QTableWidget):
+    play_row = pyqtSignal(int)
+    context_requested = pyqtSignal(list, object)
+
+    def __init__(self, parent=None, autosize=False):
+        super().__init__(0, 5, parent)
+        self.autosize = autosize
+        self.songs = []
+        self.playing_id = None
+        self.setHorizontalHeaderLabels(["#", "Title", "Artist", "Album", "Time"])
+        self.verticalHeader().setVisible(False)
+        self.verticalHeader().setDefaultSectionSize(46)
+        self.setShowGrid(False)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        hh = self.horizontalHeader()
+        hh.setHighlightSections(False)
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        for c in (1, 2, 3):
+            hh.setSectionResizeMode(c, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
+        self.setColumnWidth(0, 48)
+        self.setColumnWidth(4, 72)
+        if autosize:
+            self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.cellDoubleClicked.connect(lambda r, c: self.play_row.emit(r))
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._ctx)
+        self.restyle()
+
+    def restyle(self):
+        dark = bool(SETTINGS.get("dark", True))
+        line = "rgba(255, 255, 255, 0.08)" if dark else "rgba(0, 0, 0, 0.08)"
+        hover = "rgba(255, 255, 255, 0.06)" if dark else "rgba(0, 0, 0, 0.045)"
+        hdr_c = "rgba(170, 178, 194, 0.85)" if dark else "rgba(90, 96, 110, 0.90)"
+        self.setStyleSheet(f"""
+            QTableWidget {{ background: transparent; border: none; outline: none; }}
+            QTableWidget::item {{ padding: 4px 10px; border: none; }}
+            QTableWidget::item:hover {{ background: {hover}; }}
+            QTableWidget::item:selected {{ background: {accent_rgba(0.28)}; color: {'#ffffff' if dark else '#1d1d1f'}; }}
+            QHeaderView {{ background: transparent; border: none; }}
+            QHeaderView::section {{ background: transparent; border: none; border-bottom: 1px solid {line};
+                                    padding: 8px 10px; color: {hdr_c}; font-size: 8.4pt; font-weight: 600; text-align: left; }}
+            QTableCornerButton::section {{ background: transparent; border: none; }}
+        """)
+
+    def set_songs(self, songs):
+        self.songs = list(songs)
+        self.setRowCount(len(self.songs))
+        for r, s in enumerate(self.songs):
+            vals = [str(s.get("track") or r + 1), s["title"], s.get("artist", ""), s.get("album", ""), fmt_duration(s.get("duration"))]
+            for c, v in enumerate(vals):
+                it = QTableWidgetItem(v)
+                if c in (0, 4):
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignRight.value | Qt.AlignmentFlag.AlignVCenter.value)
+                self.setItem(r, c, it)
+        if self.autosize:
+            self.setFixedHeight(max(36, self.horizontalHeader().height()) + 46 * len(self.songs) + 8)
+        self.mark_playing(self.playing_id)
+
+    def selected_songs(self):
+        rows = sorted({i.row() for i in self.selectedIndexes()})
+        return [self.songs[r] for r in rows if r < len(self.songs)]
+
+    def mark_playing(self, song_id):
+        self.playing_id = song_id
+        for r, s in enumerate(self.songs):
+            it = self.item(r, 1)
+            if it is None:
+                continue
+            on = song_id is not None and s["id"] == song_id
+            f = it.font()
+            f.setBold(on)
+            it.setFont(f)
+            it.setForeground(accent_light()) if on else it.setData(Qt.ItemDataRole.ForegroundRole, None)
+
+    def _ctx(self, pos):
+        row = self.rowAt(pos.y())
+        if row < 0:
+            return
+        if not self.item(row, 0).isSelected():
+            self.clearSelection()
+            self.selectRow(row)
+        self.context_requested.emit(self.selected_songs(), self.viewport().mapToGlobal(pos))
+
+class ClickableLabel(QLabel):
+    clicked = pyqtSignal()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+
+class QueueButton(QAbstractButton):
+    """List-with-play icon; lit while the queue drawer is open."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(30, 30)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Play queue  (Ctrl+J)")
+        self.lit = False
+
+    def set_lit(self, lit: bool):
+        self.lit = lit
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        dark = bool(SETTINGS.get("dark", True))
+        idle = QColor(210, 216, 228) if dark else QColor(65, 70, 82)
+        col = (accent_light() if dark else accent()) if (self.lit or self.underMouse()) else idle
+        painter.setPen(QPen(col, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        for k, y in enumerate((9.5, 15.0, 20.5)):
+            painter.drawLine(QPointF(7.0, y), QPointF(17.0 if k < 2 else 13.0, y))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(col)
+        tri = QPainterPath()
+        tri.moveTo(18.5, 17.0)
+        tri.lineTo(24.0, 20.5)
+        tri.lineTo(18.5, 24.0)
+        tri.closeSubpath()
+        painter.drawPath(tri)
+
+class FadeStack(QStackedWidget):
+    """Page stack with silky iOS-style slide + fade glass transitions."""
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._anim_grp = None
+        self._anim_w = None
+
+    def _finish_anim(self):
+        if self._anim_w is not None:
+            try:
+                self._anim_w.setGraphicsEffect(None)
+                self._anim_w.move(0, 0)
+            except RuntimeError:
+                pass
+            self._anim_w = None
+        if self._anim_grp is not None:
+            try:
+                self._anim_grp.stop()
+            except Exception:
+                pass
+            self._anim_grp = None
+
+    def _slide_fade_in(self, direction: int = 1):
+        self._finish_anim()
+        w = self.currentWidget()
+        if w is None or w is self.widget(0) or SETTINGS.get("glass_fx", "full") == "off":
+            return
+        eff = QGraphicsOpacityEffect(w)
+        eff.setOpacity(0.0)
+        w.setGraphicsEffect(eff)
+
+        from PyQt6.QtCore import QParallelAnimationGroup
+        grp = QParallelAnimationGroup(self)
+        fade = QPropertyAnimation(eff, b"opacity", grp)
+        fade.setDuration(300)
+        fade.setStartValue(0.0)
+        fade.setEndValue(1.0)
+        fade.setEasingCurve(QEasingCurve.Type.OutQuart)
+        grp.addAnimation(fade)
+
+        slide = QPropertyAnimation(w, b"pos", grp)
+        slide.setDuration(320)
+        dx = 26 * (1 if direction >= 0 else -1)
+        slide.setStartValue(QPoint(dx, 0))
+        slide.setEndValue(QPoint(0, 0))
+        slide.setEasingCurve(QEasingCurve.Type.OutQuart)
+        grp.addAnimation(slide)
+
+        def done(w=w):
+            try:
+                w.setGraphicsEffect(None)
+                w.move(0, 0)
+            except RuntimeError:
+                pass
+            if self._anim_w is w:
+                self._anim_w = None
+                self._anim_grp = None
+
+        grp.finished.connect(done)
+        self._anim_grp, self._anim_w = grp, w
+        grp.start()
+
+    def setCurrentIndex(self, i):
+        old_i = self.currentIndex()
+        changed = i != old_i
+        super().setCurrentIndex(i)
+        if changed:
+            self._slide_fade_in(1 if i > old_i else -1)
+
+    def setCurrentWidget(self, w):
+        old_i = self.currentIndex()
+        changed = w is not self.currentWidget()
+        super().setCurrentWidget(w)
+        if changed:
+            self._slide_fade_in(1 if self.currentIndex() > old_i else -1)
+
+def page_title_label(text: str) -> QLabel:
+    lbl = QLabel(text)
+    lbl.setStyleSheet("font-size: 21pt; font-weight: 800; letter-spacing: -0.5px; background: transparent;")
+    return lbl
+
+def section_label(text: str) -> QLabel:
+    lbl = QLabel(text)
+    lbl.setStyleSheet("font-size: 13.5pt; font-weight: 700; letter-spacing: -0.25px; margin-top: 10px; background: transparent;")
+    return lbl
+
+SCROLL_QSS = ("QScrollArea { background: transparent; border: none; }"
+              "QScrollArea > QWidget > QWidget { background: transparent; }")
+
+class BrowsePage(QWidget):
+    """Title row (+ optional sort / filter) and a card grid."""
+    def __init__(self, win, title, sort_options=None, filterable=False):
+        super().__init__()
+        v = QVBoxLayout(self)
+        v.setContentsMargins(28, 6, 28, 0)
+        v.setSpacing(8)
+        row = QHBoxLayout()
+        row.addWidget(page_title_label(title))
+        row.addStretch(1)
+        self.sort_combo = None
+        self.filter_edit = None
+        if sort_options:
+            self.sort_combo = QComboBox()
+            for label, key in sort_options:
+                self.sort_combo.addItem(label, key)
+            row.addWidget(self.sort_combo)
+        if filterable:
+            self.filter_edit = QLineEdit()
+            self.filter_edit.setPlaceholderText("Filter…")
+            self.filter_edit.setFixedWidth(220)
+            row.addWidget(self.filter_edit)
+        v.addLayout(row)
+        self.status = QLabel("")
+        self.status.setStyleSheet("color: rgba(150, 156, 168, 0.95);")
+        v.addWidget(self.status)
+        self.grid = MediaGrid(win.request_cover)
+        v.addWidget(self.grid, 1)
+
+class HomeHeroCard(QFrame):
+    """Spatial welcome banner for Home with dynamic accent bloom and frosted border."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.radius = 22.0
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(r, self.radius, self.radius)
+        dark = bool(SETTINGS.get("dark", True))
+        painter.save()
+        painter.setClipPath(path)
+        g = QLinearGradient(r.topLeft(), r.bottomRight())
+        if dark:
+            g.setColorAt(0.0, accent(118))
+            g.setColorAt(0.55, QColor(42, 24, 34, 155))
+            g.setColorAt(1.0, QColor(20, 22, 30, 180))
+        else:
+            g.setColorAt(0.0, accent_light(80))
+            g.setColorAt(0.6, QColor(255, 255, 255, 215))
+            g.setColorAt(1.0, QColor(238, 242, 250, 210))
+        painter.fillRect(r, QBrush(g))
+        rg = QRadialGradient(QPointF(r.left() + r.width() * 0.18, r.top() + r.height() * 0.25), r.width() * 0.55)
+        rg.setColorAt(0.0, accent_light(68 if dark else 45))
+        rg.setColorAt(1.0, accent(0))
+        painter.fillRect(r, QBrush(rg))
+        painter.restore()
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(255, 255, 255, 58) if dark else QColor(0, 0, 0, 22), 1.1))
+        painter.drawRoundedRect(r, self.radius, self.radius)
+
+
+class MixCard(QAbstractButton):
+    """ColorOS 17 Frosted Liquid Glass Mix / Playlist card with live cached album artwork."""
+    triggered = pyqtSignal(str, str, str, bool)  # query, source, label, auto_play
+
+    def __init__(self, title: str, subtitle: str, query: str, badge: str, c1: str, c2: str,
+                 accent_badge: str = "#38bdf8", source: str = "youtube", tag: str = "",
+                 request_cover=None, art_url: str = ""):
+        super().__init__()
+        self.title = title
+        self.subtitle = subtitle
+        self.query = query
+        self.badge = badge
+        self.tag = tag or (badge[-2:].strip() if badge else "♪")
+        self.source = source
+        self.accent_badge = QColor(accent_badge)
+        self.pm = None
+        self._hv = 0.0
+        self._hv_goal = 0.0
+        self._hv_timer = QTimer(self)
+        self._hv_timer.timeout.connect(self._hv_step)
+        self.setFixedSize(156, 198)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        if request_cover and art_url:
+            request_cover(art_url, 320, self._got)
+
+    def _got(self, pm):
+        if pm is None or pm.isNull():
+            return
+        try:
+            self.pm = pm
+            self.update()
+        except RuntimeError:
+            pass
+
+    def _hv_step(self):
+        nxt = self._hv + (self._hv_goal - self._hv) * 0.28
+        self._hv = self._hv_goal if abs(self._hv_goal - nxt) < 0.02 else nxt
+        self.update()
+        if self._hv == self._hv_goal:
+            self._hv_timer.stop()
+
+    def enterEvent(self, event):
+        self._hv_goal = 1.0
+        self._hv_timer.start(16)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hv_goal = 0.0
+        self._hv_timer.start(16)
+        super().leaveEvent(event)
+
+    def _play_rect(self) -> QRectF:
+        return QRectF(self.width() - 56, 98, 40, 40)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            on_play = self._play_rect().contains(event.position())
+            self.triggered.emit(self.query, self.source, self.title, bool(on_play))
+
+    def paintEvent(self, event):
+        dark = bool(SETTINGS.get("dark", True))
+        hv = self._hv
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+
+        card_r = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        card_path = QPainterPath()
+        card_path.addRoundedRect(card_r, 18.0, 18.0)
+        card_bg = QColor(255, 255, 255, int(14 + 18 * hv)) if dark else QColor(255, 255, 255, int(185 + 35 * hv))
+        card_bd = QColor(255, 255, 255, int(34 + 38 * hv)) if dark else QColor(0, 0, 0, int(18 + 18 * hv))
+        p.setBrush(card_bg)
+        p.setPen(QPen(card_bd, 1.0))
+        p.drawPath(card_path)
+
+        p.save()
+        p.setClipPath(card_path)
+        p.setOpacity(0.55)
+        p.drawTiledPixmap(card_r, _glass_noise_pixmap())
+        p.restore()
+
+        art_r = QRectF(10, 10, self.width() - 20, self.width() - 20)
+        art_path = QPainterPath()
+        art_path.addRoundedRect(art_r, 13.0, 13.0)
+        p.save()
+        p.setClipPath(art_path)
+
+        if self.pm is not None and not self.pm.isNull():
+            aw, ah = int(art_r.width()), int(art_r.height())
+            scaled = self.pm.scaled(aw, ah, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+            sx = max(0, (scaled.width() - aw) // 2)
+            sy = max(0, (scaled.height() - ah) // 2)
+            p.drawPixmap(art_r.toRect(), scaled, QRect(sx, sy, aw, ah))
+        else:
+            # Neutral smoked Liquid Glass surface while image loads (never loud empty colors)
+            g = QLinearGradient(art_r.topLeft(), art_r.bottomRight())
+            if dark:
+                g.setColorAt(0.0, QColor(42, 46, 58, 225))
+                g.setColorAt(1.0, QColor(18, 20, 28, 235))
+            else:
+                g.setColorAt(0.0, QColor(235, 238, 246))
+                g.setColorAt(1.0, QColor(214, 220, 234))
+            p.fillRect(art_r, QBrush(g))
+            p.drawTiledPixmap(art_r, _glass_noise_pixmap())
+            draw_sf_icon(p, "note", QPointF(art_r.center().x(), art_r.center().y() - 8), 28.0,
+                         QColor(255, 255, 255, 85) if dark else QColor(40, 45, 58, 95))
+
+        # Bottom glass scrim for crisp badge legibility over album photography
+        bar_r = QRectF(art_r.left(), art_r.bottom() - 36, art_r.width(), 36)
+        fade = QLinearGradient(bar_r.topLeft(), bar_r.bottomLeft())
+        fade.setColorAt(0.0, QColor(8, 10, 16, 0))
+        fade.setColorAt(1.0, QColor(8, 10, 16, 215))
+        p.fillRect(bar_r, QBrush(fade))
+
+        bf = QFont(FONT_FAMILY)
+        bf.setPointSizeF(9.2)
+        bf.setWeight(QFont.Weight.Bold)
+        p.setFont(bf)
+        p.setPen(QColor(255, 255, 255, 245))
+        p.drawText(QRectF(art_r.left() + 9, art_r.bottom() - 27, art_r.width() - 44, 20),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.badge or self.title)
+        if self.tag:
+            nf = QFont(FONT_FAMILY)
+            nf.setPointSizeF(8.6)
+            nf.setWeight(QFont.Weight.Bold)
+            p.setFont(nf)
+            tag_r = QRectF(art_r.right() - 31, art_r.bottom() - 26, 24, 18)
+            p.setPen(QPen(QColor(255, 255, 255, 95), 0.9))
+            p.setBrush(QColor(255, 255, 255, 38))
+            p.drawRoundedRect(tag_r, 6.0, 6.0)
+            p.setPen(QColor(255, 255, 255, 245))
+            p.drawText(tag_r, Qt.AlignmentFlag.AlignCenter, self.tag)
+        p.restore()
+
+        p.setPen(QPen(QColor(255, 255, 255, 56 if hv else 36), 1.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(art_r, 13.0, 13.0)
+
+        if hv > 0.01:
+            pr = self._play_rect()
+            k = 0.72 + 0.28 * hv
+            c = QPointF(pr.center().x(), pr.center().y() + (1.0 - hv) * 8.0)
+            p.setOpacity(min(1.0, hv * 1.15))
+            p.setPen(QPen(QColor(255, 255, 255, 130), 1.1))
+            p.setBrush(QColor(255, 255, 255, 235) if dark else QColor(20, 24, 34, 235))
+            p.drawEllipse(c, 19.0 * k, 19.0 * k)
+            tri = QPainterPath()
+            tri.moveTo(c.x() - 4.2 * k, c.y() - 6.8 * k)
+            tri.lineTo(c.x() + 7.8 * k, c.y())
+            tri.lineTo(c.x() - 4.2 * k, c.y() + 6.8 * k)
+            tri.closeSubpath()
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(14, 16, 24) if dark else QColor(255, 255, 255))
+            p.drawPath(tri)
+            p.setOpacity(1.0)
+
+        tf = QFont(FONT_FAMILY)
+        tf.setPointSizeF(9.6)
+        tf.setWeight(QFont.Weight.DemiBold)
+        p.setFont(tf)
+        p.setPen(QColor(246, 248, 255) if dark else QColor(20, 22, 30))
+        p.drawText(QRectF(12, self.width() - 3, self.width() - 24, 20),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   QFontMetrics(tf).elidedText(self.title, Qt.TextElideMode.ElideRight, self.width() - 24))
+
+        sf = QFont(FONT_FAMILY)
+        sf.setPointSizeF(8.3)
+        p.setFont(sf)
+        p.setPen(QColor(186, 194, 212, 205) if dark else QColor(85, 92, 108, 220))
+        p.drawText(QRectF(12, self.width() + 17, self.width() - 24, 18),
+                   Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   QFontMetrics(sf).elidedText(self.subtitle, Qt.TextElideMode.ElideRight, self.width() - 24))
+
+
+class ArtistSpotCard(QAbstractButton):
+    """Circular ColorOS 17 Liquid Glass artist/singer portrait card on Home."""
+    triggered = pyqtSignal(str, str, bool)  # artist_name, source, auto_play
+
+    def __init__(self, name: str, c1: str, c2: str, source: str = "youtube", role: str = "Artist",
+                 request_cover=None, art_url: str = ""):
+        super().__init__()
+        self.name = name
+        self.role = role
+        self.source = source
+        self.pm = None
+        self._hv = 0.0
+        self._hv_goal = 0.0
+        self._hv_timer = QTimer(self)
+        self._hv_timer.timeout.connect(self._hv_step)
+        self.setFixedSize(148, 182)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        if request_cover and art_url:
+            request_cover(art_url, 240, self._got)
+
+    def _got(self, pm):
+        if pm is None or pm.isNull():
+            return
+        try:
+            self.pm = pm
+            self.update()
+        except RuntimeError:
+            pass
+
+    def _hv_step(self):
+        nxt = self._hv + (self._hv_goal - self._hv) * 0.28
+        self._hv = self._hv_goal if abs(self._hv_goal - nxt) < 0.02 else nxt
+        self.update()
+        if self._hv == self._hv_goal:
+            self._hv_timer.stop()
+
+    def enterEvent(self, event):
+        self._hv_goal = 1.0
+        self._hv_timer.start(16)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hv_goal = 0.0
+        self._hv_timer.start(16)
+        super().leaveEvent(event)
+
+    def _play_rect(self) -> QRectF:
+        return QRectF(self.width() - 50, 92, 36, 36)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            on_play = self._play_rect().contains(event.position())
+            self.triggered.emit(self.name, self.source, bool(on_play))
+
+    def paintEvent(self, event):
+        dark = bool(SETTINGS.get("dark", True))
+        hv = self._hv
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+
+        card_r = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        card_path = QPainterPath()
+        card_path.addRoundedRect(card_r, 18.0, 18.0)
+        p.setBrush(QColor(255, 255, 255, int(12 + 18 * hv)) if dark else QColor(255, 255, 255, int(180 + 40 * hv)))
+        p.setPen(QPen(QColor(255, 255, 255, int(30 + 36 * hv)) if dark else QColor(0, 0, 0, int(18 + 18 * hv)), 1.0))
+        p.drawPath(card_path)
+        p.save()
+        p.setClipPath(card_path)
+        p.setOpacity(0.52)
+        p.drawTiledPixmap(card_r, _glass_noise_pixmap())
+        p.restore()
+
+        av_r = QRectF((self.width() - 108) / 2.0, 12.0, 108.0, 108.0)
+        av_path = QPainterPath()
+        av_path.addEllipse(av_r)
+        p.save()
+        p.setClipPath(av_path)
+        if self.pm is not None and not self.pm.isNull():
+            sz = int(av_r.width())
+            scaled = self.pm.scaled(sz, sz, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+            sx = max(0, (scaled.width() - sz) // 2)
+            sy = max(0, (scaled.height() - sz) // 2)
+            p.drawPixmap(av_r.toRect(), scaled, QRect(sx, sy, sz, sz))
+        else:
+            # Neutral smoked Liquid Glass circular silhouette while portrait loads
+            g = QLinearGradient(av_r.topLeft(), av_r.bottomRight())
+            if dark:
+                g.setColorAt(0.0, QColor(44, 48, 60, 230))
+                g.setColorAt(1.0, QColor(20, 22, 30, 240))
+            else:
+                g.setColorAt(0.0, QColor(232, 236, 245))
+                g.setColorAt(1.0, QColor(210, 216, 230))
+            p.fillRect(av_r, QBrush(g))
+            p.drawTiledPixmap(av_r, _glass_noise_pixmap())
+            draw_sf_icon(p, "artists", av_r.center(), 30.0, QColor(255, 255, 255, 95) if dark else QColor(45, 50, 62, 105))
+        p.restore()
+
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, int(68 + 65 * hv)), 1.3))
+        p.drawEllipse(av_r)
+
+        if hv > 0.01:
+            pr = self._play_rect()
+            k = 0.72 + 0.28 * hv
+            c = QPointF(pr.center().x(), pr.center().y() + (1.0 - hv) * 6.0)
+            p.setOpacity(min(1.0, hv * 1.15))
+            p.setPen(QPen(QColor(255, 255, 255, 135), 1.0))
+            p.setBrush(QColor(255, 255, 255, 235) if dark else QColor(20, 24, 34, 235))
+            p.drawEllipse(c, 17.5 * k, 17.5 * k)
+            tri = QPainterPath()
+            tri.moveTo(c.x() - 3.8 * k, c.y() - 6.2 * k)
+            tri.lineTo(c.x() + 7.2 * k, c.y())
+            tri.lineTo(c.x() - 3.8 * k, c.y() + 6.2 * k)
+            tri.closeSubpath()
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(14, 16, 24) if dark else QColor(255, 255, 255))
+            p.drawPath(tri)
+            p.setOpacity(1.0)
+
+        tf = QFont(FONT_FAMILY)
+        tf.setPointSizeF(9.6)
+        tf.setWeight(QFont.Weight.DemiBold)
+        p.setFont(tf)
+        p.setPen(QColor(246, 248, 255) if dark else QColor(20, 22, 30))
+        p.drawText(QRectF(10, 128, self.width() - 20, 20), Qt.AlignmentFlag.AlignCenter,
+                   QFontMetrics(tf).elidedText(self.name, Qt.TextElideMode.ElideRight, self.width() - 20))
+
+        sf = QFont(FONT_FAMILY)
+        sf.setPointSizeF(8.3)
+        p.setFont(sf)
+        p.setPen(QColor(186, 194, 212, 200) if dark else QColor(90, 96, 112, 220))
+        p.drawText(QRectF(10, 148, self.width() - 20, 18), Qt.AlignmentFlag.AlignCenter, self.role)
+
+
+class HomePage(SmoothWheelMixin, QScrollArea):
+    SECTIONS = [("Recently added", "newest"), ("Random picks", "random"),
+                ("Most played", "frequent"), ("Recently played", "recent")]
+    MIXES = [
+        ("Hot Hits Tamil", "Anirudh Ravichander, Sai Abhyankkar, G.V. Prakash", "Hot Hits Tamil songs", "Hot Hits", "#0e7490", "#1e1b4b", "#22d3ee", "youtube", "01"),
+        ("Anirudh Banger Mix", "Vikram, Jailer, Leo, Coolie & Vidaamuyarchi", "Anirudh Ravichander Tamil hits", "Daily Mix", "#4f46e5", "#1e1b4b", "#818cf8", "youtube", "02"),
+        ("Yuvan Drugs Mix", "Yuvan Shankar Raja · Mankatha, 7G, Paiyaa", "Yuvan Shankar Raja Tamil hits", "Daily Mix", "#9333ea", "#311042", "#facc15", "youtube", "03"),
+        ("A.R. Rahman Classics", "Roja, Alaipayuthey, Vinnaithaandi Varuvaayaa", "A R Rahman Tamil hits", "Classics", "#047857", "#0f172a", "#34d399", "youtube", "04"),
+        ("Tamil Kuthu & Mass", "Dhanush, HipHop Tamizha, Santhosh Narayanan", "Rowdy Baby Dhanush Yuvan", "Kuthu", "#c2410c", "#1e1b4b", "#fb923c", "youtube", "05"),
+        ("Tamil Melody & Lofi", "Sid Sriram, Pradeep Kumar, Harris Jayaraj", "Mudhal Nee Mudivum Nee Darbuka Siva", "Melody", "#0284c7", "#0f172a", "#38bdf8", "youtube", "06"),
+        ("Ilaiyaraaja Gold", "90s & 80s Evergreen Tamil Classics", "Ilaiyaraaja Tamil classics", "Retro", "#b45309", "#1c1917", "#fcd34d", "youtube", "90"),
+        ("Phonk & Night Drive", "Instrumental Drift Phonk & Bass Boost", "Phonk Drift Night", "Phonk", "#be123c", "#18181b", "#fb7185", "youtube", "PX"),
+    ]
+    FEATURED_ARTISTS = [
+        ("Anirudh Ravichander", "#4f46e5", "#0f172a"),
+        ("A.R. Rahman", "#059669", "#064e3b"),
+        ("Yuvan Shankar Raja", "#9333ea", "#1e1b4b"),
+        ("Sai Abhyankkar", "#0284c7", "#1e1b4b"),
+        ("Santhosh Narayanan", "#d97706", "#451a03"),
+        ("G.V. Prakash Kumar", "#0d9488", "#0f172a"),
+        ("Harris Jayaraj", "#6366f1", "#1e1b4b"),
+        ("Ilaiyaraaja", "#b45309", "#292524"),
+        ("HipHop Tamizha", "#e11d48", "#3b0764"),
+        ("Sushin Shyam", "#10b981", "#064e3b"),
+    ]
+    FEATURED_SINGERS = [
+        ("Sid Sriram", "#6366f1", "#1e1b4b"),
+        ("Pradeep Kumar", "#0f766e", "#111827"),
+        ("Shreya Ghoshal", "#db2777", "#3b0764"),
+        ("Dhee", "#ea580c", "#1e1b4b"),
+        ("Karthik", "#0284c7", "#0f172a"),
+        ("Chinmayi Sripada", "#9333ea", "#172554"),
+        ("S.P. Balasubrahmanyam", "#b45309", "#1c1917"),
+        ("Vijay Yesudas", "#059669", "#0f172a"),
+        ("Dhanush", "#e11d48", "#18181b"),
+        ("Jonita Gandhi", "#ec4899", "#311042"),
+    ]
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self._token = 0
+        self._pending_autoplay = False
+        self.songs = []
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setStyleSheet(SCROLL_QSS)
+        inner = QWidget()
+        v = QVBoxLayout(inner)
+        v.setContentsMargins(24, 14, 24, 26)
+        v.setSpacing(14)
+
+        # ---- Top iOS 27 Glass Bar: Greeting + Spotify Filter Pills + Server ----
+        top_row = QHBoxLayout()
+        top_row.setSpacing(12)
+        self.greeting = page_title_label("Good evening")
+        self.greeting.setStyleSheet("font-size: 21pt; font-weight: 800; letter-spacing: -0.5px; background: transparent;")
+        top_row.addWidget(self.greeting)
+        top_row.addSpacing(6)
+        self.filter_chips = ChipBar([
+            ("All", "all"),
+            ("Playlists", "playlists"),
+            ("Artists", "artists"),
+            ("Singers", "singers"),
+            ("Songs", "songs"),
+        ])
+        self.filter_chips.setFixedWidth(410)
+        self.filter_chips.changed.connect(self._apply_filter)
+        top_row.addWidget(self.filter_chips)
+        top_row.addStretch(1)
+        self.btn_hero_play = QPushButton("▶  Play Offline Mix")
+        self.btn_hero_play.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_hero_play.clicked.connect(win.play_offline_mix)
+        self.btn_hero_server = QPushButton("☁  OxygenCloud")
+        self.btn_hero_server.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_hero_server.clicked.connect(win.open_server_dialog)
+        top_row.addWidget(self.btn_hero_play)
+        top_row.addWidget(self.btn_hero_server)
+        v.addLayout(top_row)
+
+        # ---- Integrated Free Music Search & Format Bar (Liquid Glass) ----
+        self.toolbar_card = QFrame()
+        self.toolbar_card.setObjectName("discoverToolbar")
+        tb = QHBoxLayout(self.toolbar_card)
+        tb.setContentsMargins(14, 10, 14, 10)
+        tb.setSpacing(10)
+        self.src_chips = ChipBar([
+            ("YouTube Music", "youtube"),
+            ("SoundCloud", "soundcloud"),
+            ("Archive FLAC", "archive"),
+        ])
+        self.src_chips.setFixedWidth(315)
+        self.src_chips.changed.connect(lambda _k: self.search_edit.text().strip() and self.run_search())
+        self.search_edit = QLineEdit()
+        self.search_edit.setFixedHeight(35)
+        self.search_edit.setPlaceholderText("What do you want to play? Search Tamil songs, artists, singers…")
+        self.search_edit.returnPressed.connect(self.run_search)
+        self.fmt_combo = QComboBox()
+        for lbl, key, _ext, _q in DL_FORMATS:
+            self.fmt_combo.addItem(lbl, key)
+        idx = max(0, self.fmt_combo.findData(SETTINGS.get("dl_format", "mp3_320")))
+        self.fmt_combo.setCurrentIndex(idx)
+        self.fmt_combo.setToolTip("Standard MP3 caps at 320 kbps; select FLAC for lossless 700+ kbps files.")
+        self.fmt_combo.currentIndexChanged.connect(self._on_fmt_changed)
+        self.btn_search = QPushButton("Search")
+        self.btn_search.setFixedHeight(35)
+        self.btn_search.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_search.clicked.connect(self.run_search)
+        tb.addWidget(self.src_chips)
+        tb.addWidget(self.search_edit, 1)
+        tb.addWidget(self.fmt_combo)
+        tb.addWidget(self.btn_search)
+        v.addWidget(self.toolbar_card)
+
+        # ---- 2x4 Quick Picks (Liked Songs + Offline & Tamil Mixes) ----
+        self.quick_wrap = QWidget()
+        qw = QVBoxLayout(self.quick_wrap)
+        qw.setContentsMargins(0, 0, 0, 0)
+        qw.setSpacing(6)
+        self.lbl_quick = section_label("Quick Picks & Library")
+        qw.addWidget(self.lbl_quick)
+        self.tiles = QuickTiles(win.request_cover)
+        qw.addWidget(self.tiles)
+        v.addWidget(self.quick_wrap)
+
+        # ---- Tamil Playlists & Made For You ----
+        self.mix_wrap = QWidget()
+        mw = QVBoxLayout(self.mix_wrap)
+        mw.setContentsMargins(0, 2, 0, 4)
+        mw.setSpacing(8)
+        self.lbl_mixes = section_label("Made For You · Tamil Playlists & Mixes")
+        mw.addWidget(self.lbl_mixes)
+        mix_scroll = QScrollArea()
+        mix_scroll.setWidgetResizable(True)
+        mix_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        mix_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        mix_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        mix_scroll.setFixedHeight(208)
+        mix_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        mix_inner = QWidget()
+        mix_inner.setStyleSheet("background: transparent;")
+        mix_row = QHBoxLayout(mix_inner)
+        mix_row.setContentsMargins(0, 2, 0, 4)
+        mix_row.setSpacing(12)
+        cloud_base = win.cloud_base_url() if hasattr(win, "cloud_base_url") else ""
+        for t, sub, q, badge, c1, c2, acc, src, tag in self.MIXES:
+            art_u = f"{cloud_base}/api/art?kind=playlist&name={quote(t)}&q={quote(q)}" if cloud_base else ""
+            mc = MixCard(t, sub, q, badge, c1, c2, acc, source=src, tag=tag, request_cover=win.request_cover, art_url=art_u)
+            mc.triggered.connect(lambda qq, ss, lbl, ap: self._open_mix(qq, ss, lbl, ap))
+            mix_row.addWidget(mc)
+        mix_row.addStretch(1)
+        mix_scroll.setWidget(mix_inner)
+        mw.addWidget(mix_scroll)
+        v.addWidget(self.mix_wrap)
+
+        # ---- Tamil Artists & Music Directors Row ----
+        self.artist_wrap = QWidget()
+        aw = QVBoxLayout(self.artist_wrap)
+        aw.setContentsMargins(0, 2, 0, 4)
+        aw.setSpacing(6)
+        self.lbl_artists = section_label("Tamil Artists & Composers")
+        aw.addWidget(self.lbl_artists)
+        art_scroll = QScrollArea()
+        art_scroll.setWidgetResizable(True)
+        art_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        art_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        art_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        art_scroll.setFixedHeight(192)
+        art_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        art_inner = QWidget()
+        art_inner.setStyleSheet("background: transparent;")
+        self.artist_row = QHBoxLayout(art_inner)
+        self.artist_row.setContentsMargins(0, 2, 0, 4)
+        self.artist_row.setSpacing(10)
+        self._populate_artists([])
+        art_scroll.setWidget(art_inner)
+        aw.addWidget(art_scroll)
+        v.addWidget(self.artist_wrap)
+
+        # ---- Tamil Playback Singers Row ----
+        self.singer_wrap = QWidget()
+        sgw = QVBoxLayout(self.singer_wrap)
+        sgw.setContentsMargins(0, 2, 0, 4)
+        sgw.setSpacing(6)
+        self.lbl_singers = section_label("Tamil Playback Singers")
+        sgw.addWidget(self.lbl_singers)
+        sng_scroll = QScrollArea()
+        sng_scroll.setWidgetResizable(True)
+        sng_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        sng_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sng_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sng_scroll.setFixedHeight(192)
+        sng_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        sng_inner = QWidget()
+        sng_inner.setStyleSheet("background: transparent;")
+        sng_row = QHBoxLayout(sng_inner)
+        sng_row.setContentsMargins(0, 2, 0, 4)
+        sng_row.setSpacing(12)
+        cloud_base = win.cloud_base_url() if hasattr(win, "cloud_base_url") else ""
+        for nm, c1, c2 in self.FEATURED_SINGERS:
+            art_u = f"{cloud_base}/api/art?kind=singer&name={quote(nm)}" if cloud_base else ""
+            sc = ArtistSpotCard(nm, c1, c2, role="Singer", request_cover=win.request_cover, art_url=art_u)
+            sc.triggered.connect(lambda n, s, ap: self._open_artist(f"{n} Tamil songs", s, ap))
+            sng_row.addWidget(sc)
+        sng_row.addStretch(1)
+        sng_scroll.setWidget(sng_inner)
+        sgw.addWidget(sng_scroll)
+        v.addWidget(self.singer_wrap)
+
+        # ---- Connected Server Sections (if connected) ----
+        self.sections = {}
+        for label, key in self.SECTIONS:
+            lbl, grid = section_label(label), MediaGrid(win.request_cover, strip=True)
+            v.addWidget(lbl)
+            v.addWidget(grid)
+            lbl.hide()
+            grid.hide()
+            self.sections[key] = (lbl, grid)
+
+        # ---- Songs Section (Integrated TrackTable) ----
+        self.songs_wrap = QWidget()
+        sw = QVBoxLayout(self.songs_wrap)
+        sw.setContentsMargins(0, 4, 0, 0)
+        sw.setSpacing(8)
+        sh = QHBoxLayout()
+        sh.setSpacing(10)
+        self.lbl_songs = section_label("Songs")
+        sh.addWidget(self.lbl_songs)
+        sh.addStretch(1)
+        self.btn_play_sel = QPushButton("▶  Play")
+        self.btn_play_sel.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_play_sel.clicked.connect(self.play_selected)
+        self.btn_dl_sel = QPushButton("⬇  Download")
+        self.btn_dl_sel.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_dl_sel.clicked.connect(self.download_selected)
+        sh.addWidget(self.btn_play_sel)
+        sh.addWidget(self.btn_dl_sel)
+        sw.addLayout(sh)
+
+        self.status = QLabel("Pick a Tamil playlist, artist, singer, or search above to stream ad-free or save MP3 / FLAC.")
+        self.status.setStyleSheet("color: rgba(165, 172, 188, 0.92); font-size: 8.8pt; background: transparent;")
+        sw.addWidget(self.status)
+
+        self.table = TrackTable()
+        self.table.setMinimumHeight(320)
+        self.table.play_row.connect(self.play_row)
+        self.table.context_requested.connect(self.on_song_menu)
+        sw.addWidget(self.table, 1)
+        v.addWidget(self.songs_wrap)
+        self.songs_wrap.hide()
+
+        v.addStretch(1)
+        self.setWidget(inner)
+        self.restyle()
+
+    def _populate_artists(self, library_artists: list):
+        while self.artist_row.count():
+            it = self.artist_row.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        pal = [
+            ("#4f46e5", "#0f172a"), ("#059669", "#064e3b"), ("#9333ea", "#1e1b4b"),
+            ("#0284c7", "#1e1b4b"), ("#d97706", "#451a03"), ("#0d9488", "#0f172a"),
+        ]
+        seen = set()
+        items = []
+        cloud_base = self.win.cloud_base_url() if hasattr(self.win, "cloud_base_url") else ""
+        for nm in library_artists:
+            low = nm.lower().strip()
+            if low and low not in seen and low not in ("offline", "oxygenmusic", "unknown artist", "o.m", "om", "ost"):
+                seen.add(low)
+                c1, c2 = pal[len(items) % len(pal)]
+                items.append((nm, c1, c2))
+        for nm, c1, c2 in self.FEATURED_ARTISTS:
+            if nm.lower() not in seen:
+                seen.add(nm.lower())
+                items.append((nm, c1, c2))
+        for nm, c1, c2 in items[:12]:
+            art_u = f"{cloud_base}/api/art?kind=artist&name={quote(nm)}" if cloud_base else ""
+            ac = ArtistSpotCard(nm, c1, c2, request_cover=self.win.request_cover, art_url=art_u)
+            ac.triggered.connect(lambda n, s, ap: self._open_artist(f"{n} Tamil songs", s, ap))
+            self.artist_row.addWidget(ac)
+        self.artist_row.addStretch(1)
+
+    def _apply_filter(self, key: str):
+        show_all = (key == "all")
+        self.quick_wrap.setVisible(show_all or key == "playlists")
+        self.mix_wrap.setVisible(show_all or key == "playlists")
+        self.artist_wrap.setVisible(show_all or key == "artists")
+        self.singer_wrap.setVisible(show_all or key == "singers")
+        if key == "songs" and not self.songs and hasattr(self.win, "_offline_home_entries"):
+            _picks, off_songs, _arts = self.win._offline_home_entries(200)
+            if off_songs:
+                self.songs = off_songs
+                self.lbl_songs.setText(f"Offline & Saved Songs · {len(off_songs)} Tracks")
+                self.table.set_songs(self.songs)
+                self.status.setText("Click any track to play, or search above for 35+ online tracks.")
+        self.songs_wrap.setVisible(key == "songs")
+        for lbl, grid in self.sections.values():
+            has_data = grid.count() > 0 if hasattr(grid, "count") else bool(grid.layout() and grid.layout().count() > 0)
+            vis = has_data and (show_all or key == "playlists")
+            lbl.setVisible(vis)
+            grid.setVisible(vis)
+
+    def _open_mix(self, query: str, source: str, label: str, auto_play: bool):
+        cb = self.win.cloud_base_url() if hasattr(self.win, "cloud_base_url") else ""
+        cov = f"{cb}/api/art?kind=playlist&name={quote(label)}&q={quote(query)}" if cb else ""
+        self.win.navigate("collection", {
+            "kind": "playlist",
+            "name": label,
+            "subtitle": "Tamil Mix · Free HD Stream & MP3 / FLAC",
+            "query": query,
+            "source": source or "youtube",
+            "cover": cov,
+            "auto_play": bool(auto_play),
+        })
+
+    def _open_artist(self, name: str, source: str, auto_play: bool):
+        clean_lbl = name.replace(" Tamil songs", "")
+        is_singer = any(s_nm.lower() == clean_lbl.lower() for s_nm, _, _ in self.FEATURED_SINGERS)
+        cb = self.win.cloud_base_url() if hasattr(self.win, "cloud_base_url") else ""
+        cov = f"{cb}/api/art?kind={'singer' if is_singer else 'artist'}&name={quote(clean_lbl)}" if cb else ""
+        self.win.navigate("collection", {
+            "kind": "singer" if is_singer else "artist_songs",
+            "name": clean_lbl,
+            "subtitle": "Tamil Playback Singer" if is_singer else "Tamil Music Director & Artist",
+            "query": name,
+            "source": source or "youtube",
+            "cover": cov,
+            "auto_play": bool(auto_play),
+        })
+
+    def _on_fmt_changed(self, _idx):
+        key = self.fmt_combo.currentData() or "mp3_320"
+        SETTINGS["dl_format"] = key
+        save_settings()
+
+    def current_format(self) -> str:
+        return self.fmt_combo.currentData() or SETTINGS.get("dl_format", "mp3_320")
+
+    def quick_search(self, topic: str):
+        self.search_edit.setText(topic)
+        self.run_search()
+
+    def run_search(self):
+        q = self.search_edit.text().strip()
+        if not q:
+            return
+        src = self.src_chips.current
+        cb = self.win.cloud_base_url() if hasattr(self.win, "cloud_base_url") else ""
+        cov = f"{cb}/api/art?kind=playlist&name={quote(q)}&q={quote(q)}" if cb else ""
+        self.win.navigate("collection", {
+            "kind": "search",
+            "name": q,
+            "subtitle": f"Search results from {src.title()}",
+            "query": q,
+            "source": src,
+            "cover": cov,
+            "auto_play": False,
+        })
+
+    def _on_results(self, tok: int, ok: bool, res: list, err: str):
+        if tok != self._token:
+            return
+        autoplay = self._pending_autoplay
+        self._pending_autoplay = False
+        if not ok:
+            self.songs = []
+            self.table.set_songs([])
+            self.status.setText(err or "Search failed.")
+            return
+        self.songs = list(res or [])
+        self.table.set_songs(self.songs)
+        self.table.setMinimumHeight(max(320, min(560, len(self.songs) * 50 + 44)))
+        self.status.setText(f"{len(self.songs)} tracks ready · Double-click to play or right-click to download." if self.songs else "No tracks found.")
+        if autoplay and self.songs:
+            self.play_row(0)
+
+    def _selected_row(self) -> int:
+        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+        if rows:
+            return rows[0]
+        return 0 if self.songs else -1
+
+    def play_selected(self):
+        r = self._selected_row()
+        if r >= 0:
+            self.play_row(r)
+
+    def download_selected(self):
+        r = self._selected_row()
+        if 0 <= r < len(self.songs):
+            self.download_track(self.songs[r])
+
+    def play_row(self, row: int):
+        if not (0 <= row < len(self.songs)):
+            return
+        tr = self.songs[row]
+        lp = tr.get("local_path")
+        if lp:
+            self.win.play_local_file(lp, raw_title=tr.get("title") or "")
+            self.table.mark_playing(tr.get("id"))
+        else:
+            self.win.play_discover_row(self.songs, row)
+
+    def download_track(self, tr: dict):
+        if not tr or not tr.get("url"):
+            return
+        self.win.download_track_from_url(
+            tr["url"],
+            dl_format=self.current_format(),
+            custom_title=f"{tr.get('artist', '')} - {tr.get('title', 'Track')}".strip(" -"),
+            cover_url=tr.get("cover", ""),
+            direct_url=tr.get("direct_url", ""),
+        )
+
+    def on_song_menu(self, songs, global_pos):
+        if not songs:
+            return
+        s = songs[0]
+        row = next((i for i, x in enumerate(self.songs) if x.get("id") == s.get("id")), -1)
+        menu = QMenu(self)
+        if row >= 0:
+            menu.addAction("▶  Play Now", lambda: self.play_row(row))
+        if s.get("url"):
+            fmt_lbl = self.fmt_combo.currentText()
+            menu.addAction(f"⬇  Download ({fmt_lbl})", lambda: self.download_track(s))
+        menu.exec(global_pos)
+
+    def restyle(self):
+        self.filter_chips.restyle()
+        self.src_chips.restyle()
+        self.table.restyle()
+        dark = bool(SETTINGS.get("dark", True))
+        card_bg = "rgba(255, 255, 255, 0.065)" if dark else "rgba(255, 255, 255, 0.78)"
+        card_bd = "rgba(255, 255, 255, 0.14)" if dark else "rgba(0, 0, 0, 0.09)"
+        self.toolbar_card.setStyleSheet(
+            f"QFrame#discoverToolbar {{ background: {card_bg}; border: 1px solid {card_bd}; border-radius: 18px; }}"
+        )
+        pearl_qss = (
+            f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 rgba(255,255,255,0.96), stop:1 rgba(232,236,248,0.90)); "
+            f"color: #11131a; border: 1px solid rgba(255,255,255,0.45); border-radius: 16px; "
+            f"padding: 7px 16px; font-weight: 700; }} "
+            f"QPushButton:hover {{ background: #ffffff; }}"
+            if dark else
+            f"QPushButton {{ background: #1d1f28; color: #ffffff; border: none; border-radius: 16px; padding: 7px 16px; font-weight: 700; }}"
+        )
+        glass_cta = (
+            f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 {accent_rgba(0.68)}, stop:1 rgba(255,255,255,0.16)); "
+            f"color: #ffffff; border: 1px solid rgba(255,255,255,0.22); border-radius: 16px; "
+            f"padding: 7px 16px; font-weight: 700; }} "
+            f"QPushButton:hover {{ background: {accent_rgba(0.84)}; border-color: rgba(255,255,255,0.38); }}"
+        )
+        sec_bg = "rgba(255, 255, 255, 0.11)" if dark else "rgba(0, 0, 0, 0.07)"
+        sec_fg = "#ffffff" if dark else "#1d1d1f"
+        sec_qss = (
+            f"QPushButton {{ background: {sec_bg}; color: {sec_fg}; border: 1px solid {card_bd}; "
+            f"border-radius: 16px; padding: 7px 15px; font-weight: 600; }} "
+            f"QPushButton:hover {{ background: rgba(255,255,255,0.18); color: #ffffff; }}"
+        )
+        self.btn_hero_play.setStyleSheet(pearl_qss)
+        self.btn_search.setStyleSheet(glass_cta)
+        self.btn_play_sel.setStyleSheet(pearl_qss)
+        self.btn_hero_server.setStyleSheet(sec_qss)
+        self.btn_dl_sel.setStyleSheet(sec_qss)
+
+
+
+class SearchPage(SmoothWheelMixin, QScrollArea):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setStyleSheet(SCROLL_QSS)
+        inner = QWidget()
+        v = QVBoxLayout(inner)
+        v.setContentsMargins(26, 14, 26, 24)
+        v.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.setSpacing(12)
+        self.title = page_title_label("Search")
+        head.addWidget(self.title)
+        head.addStretch(1)
+        v.addLayout(head)
+
+        sbar = QHBoxLayout()
+        sbar.setSpacing(10)
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Search your offline songs, artists, or free online tracks…")
+        self.search_input.setFixedHeight(40)
+        self.search_input.returnPressed.connect(lambda: win.open_search({"q": self.search_input.text().strip()}))
+        self.btn_search = QPushButton("Search")
+        self.btn_search.setFixedHeight(40)
+        self.btn_search.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_search.clicked.connect(lambda: win.open_search({"q": self.search_input.text().strip()}))
+        sbar.addWidget(self.search_input, 1)
+        sbar.addWidget(self.btn_search)
+        v.addLayout(sbar)
+
+        self.status = QLabel("")
+        self.status.setStyleSheet("color: rgba(150, 156, 168, 0.95); font-size: 9.2pt;")
+        v.addWidget(self.status)
+
+        self.lbl_offline = section_label("Offline Library")
+        self.offline_table = TrackTable(autosize=True)
+        self.lbl_artists, self.grid_artists = section_label("Artists"), MediaGrid(win.request_cover, strip=True)
+        self.lbl_albums, self.grid_albums = section_label("Albums"), MediaGrid(win.request_cover, strip=True)
+        self.lbl_songs, self.table = section_label("Online & Server Tracks"), TrackTable(autosize=True)
+        for w in (self.lbl_offline, self.offline_table, self.lbl_artists, self.grid_artists, self.lbl_albums, self.grid_albums, self.lbl_songs, self.table):
+            v.addWidget(w)
+        v.addStretch(1)
+        self.setWidget(inner)
+        self.restyle()
+        self.reset("")
+
+    def restyle(self):
+        self.offline_table.restyle()
+        self.table.restyle()
+        self.btn_search.setStyleSheet(
+            f"QPushButton {{ background: {accent_hex()}; color: #ffffff; border: none; border-radius: 18px; padding: 8px 20px; font-weight: 700; }} "
+            f"QPushButton:hover {{ background: {accent_light().name()}; }}"
+        )
+
+    def reset(self, q):
+        self.title.setText(f"Results for “{q}”" if q else "Search")
+        if q and self.search_input.text() != q:
+            self.search_input.setText(q)
+        self.grid_artists.clear()
+        self.grid_albums.clear()
+        self.offline_table.set_songs([])
+        self.table.set_songs([])
+        for w in (self.lbl_offline, self.offline_table, self.lbl_artists, self.grid_artists, self.lbl_albums, self.grid_albums, self.lbl_songs, self.table):
+            w.hide()
+
+class DetailPage(QWidget):
+    """Album / playlist (track table) or artist (album grid) with a big header."""
+    play_clicked = pyqtSignal()
+    shuffle_clicked = pyqtSignal()
+    queue_clicked = pyqtSignal()
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.songs = []
+        self.circle = False
+        self.tint = None
+        v = QVBoxLayout(self)
+        v.setContentsMargins(28, 6, 28, 0)
+        v.setSpacing(14)
+        head = QHBoxLayout()
+        head.setSpacing(22)
+        self.cover = QLabel()
+        self.cover.setFixedSize(168, 168)
+        head.addWidget(self.cover, 0, Qt.AlignmentFlag.AlignTop)
+        info = QVBoxLayout()
+        info.setSpacing(4)
+        self.kind_lbl = QLabel("")
+        self.title_lbl = QLabel("")
+        self.title_lbl.setWordWrap(True)
+        self.title_lbl.setStyleSheet("font-size: 30pt; font-weight: 800; letter-spacing: -0.6px;")
+        self.sub_lbl = QLabel("")
+        self.sub_lbl.setStyleSheet("color: rgba(150, 156, 168, 0.98); font-size: 10pt;")
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        self.btn_play = QPushButton("▶")
+        self.btn_shuffle = QPushButton("⤮")
+        self.btn_queue = QPushButton("＋")
+        self.btn_play.setFixedSize(56, 56)
+        self.btn_shuffle.setFixedSize(42, 42)
+        self.btn_queue.setFixedSize(42, 42)
+        self.btn_play.setToolTip("Play")
+        self.btn_shuffle.setToolTip("Shuffle play")
+        self.btn_queue.setToolTip("Add to queue")
+        for b in (self.btn_play, self.btn_shuffle, self.btn_queue):
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            btns.addWidget(b, 0, Qt.AlignmentFlag.AlignVCenter)
+        btns.addStretch(1)
+        self.btn_play.clicked.connect(self.play_clicked.emit)
+        self.btn_shuffle.clicked.connect(self.shuffle_clicked.emit)
+        self.btn_queue.clicked.connect(self.queue_clicked.emit)
+        info.addStretch(1)
+        info.addWidget(self.kind_lbl)
+        info.addWidget(self.title_lbl)
+        info.addWidget(self.sub_lbl)
+        info.addSpacing(10)
+        info.addLayout(btns)
+        info.addStretch(1)
+        head.addLayout(info, 1)
+        v.addLayout(head)
+        self.status = QLabel("")
+        self.status.setStyleSheet("color: rgba(150, 156, 168, 0.95);")
+        v.addWidget(self.status)
+        self.table = TrackTable()
+        self.grid = MediaGrid(win.request_cover)
+        v.addWidget(self.table, 1)
+        v.addWidget(self.grid, 1)
+        self.restyle()
+
+    def restyle(self):
+        self.kind_lbl.setStyleSheet(f"color: {accent_light().name()}; font-size: 8.5pt; font-weight: 700; letter-spacing: 1.2px;")
+        self.btn_play.setStyleSheet(f"QPushButton {{ background: {accent_hex()}; color: #ffffff; border: none; border-radius: 28px;"
+                                    f" padding: 0 0 0 3px; font-size: 17pt; }} QPushButton:hover {{ background: {accent_light().name()}; }}")
+        ring = "rgba(255, 255, 255, 0.30)" if SETTINGS.get("dark", True) else "rgba(0, 0, 0, 0.25)"
+        small = (f"QPushButton {{ background: transparent; border: 1.5px solid {ring}; border-radius: 21px; padding: 0 0 2px 0;"
+                 f" font-size: 14pt; }} QPushButton:hover {{ border-color: {accent_light().name()}; color: {accent_light().name()}; }}")
+        self.btn_shuffle.setStyleSheet(small)
+        self.btn_queue.setStyleSheet(small)
+
+    def set_tint(self, color):
+        self.tint = color
+        self.update()
+
+    def paintEvent(self, event):
+        if self.tint is not None and SETTINGS.get("dynamic_color", True):
+            p = QPainter(self)
+            g = QLinearGradient(0, 0, 0, 400)
+            c = QColor(self.tint)
+            c.setAlpha(125 if SETTINGS.get("dark", True) else 95)
+            g.setColorAt(0.0, c)
+            c2 = QColor(self.tint)
+            c2.setAlpha(0)
+            g.setColorAt(1.0, c2)
+            p.fillRect(QRectF(0, 0, self.width(), 400), QBrush(g))
+            p.end()
+
+    def set_cover(self, pm):
+        self.cover.setPixmap(rounded_pixmap(pm, 168, 14.0, circle=self.circle))
+
+    def begin(self, kind: str, entry: dict):
+        """Show the header from what we already know while the tracks load."""
+        self.songs = []
+        is_server_artist = (kind == "artist")
+        self.circle = kind in ("artist", "artist_songs", "singer")
+        self.tint = None
+        self.update()
+        kind_lbl_map = {"liked": "PLAYLIST", "artist_songs": "ARTIST", "singer": "SINGER", "search": "SEARCH", "songs": "LIBRARY"}
+        self.kind_lbl.setText(kind_lbl_map.get(kind, kind.upper()))
+        self.title_lbl.setText(entry.get("name") or "")
+        self.sub_lbl.setText(entry.get("subtitle") or card_subtitle(entry, kind))
+        self.set_cover(None)
+        self.table.set_songs([])
+        self.grid.clear()
+        self.table.setVisible(not is_server_artist)
+        self.grid.setVisible(is_server_artist)
+        self.btn_queue.setVisible(True)
+        self.status.setText("Loading…")
+
+    def show_songs(self, kind: str, entry: dict, songs):
+        self.songs = list(songs)
+        mins = sum(s.get("duration", 0) for s in self.songs) // 60
+        bits = [entry.get("artist") or "", str(entry["year"]) if entry.get("year") else "",
+                f"{len(self.songs)} songs", f"{mins} min" if mins else ""]
+        self.title_lbl.setText(entry.get("name") or self.title_lbl.text())
+        self.sub_lbl.setText("  •  ".join(b for b in bits if b))
+        self.table.set_songs(self.songs)
+        self.status.setText("" if self.songs else "This list is empty.")
+
+    def show_artist(self, entry: dict, albums):
+        self.title_lbl.setText(entry.get("name") or self.title_lbl.text())
+        self.sub_lbl.setText(f"{len(albums)} album{'s' if len(albums) != 1 else ''}")
+        self.grid.clear()
+        self.grid.add_entries(albums, "album")
+        self.status.setText("" if albums else "No albums found.")
+
+
+class ConnectPrompt(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        v = QVBoxLayout(self)
+        v.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        v.setSpacing(12)
+        title = QLabel("Connect your music server")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title.setStyleSheet("font-size: 20pt; font-weight: 700;")
+        text = QLabel("Browse your albums, artists and playlists from Navidrome, Jellyfin\nor any OpenSubsonic server, and play them here.")
+        text.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        text.setStyleSheet("color: rgba(150, 156, 168, 0.98); font-size: 10.5pt;")
+        self.button = QPushButton("Connect to a server…")
+        self.button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.button.clicked.connect(win.open_server_dialog)
+        v.addStretch(1)
+        v.addWidget(title)
+        v.addWidget(text)
+        v.addSpacing(6)
+        v.addWidget(self.button, 0, Qt.AlignmentFlag.AlignCenter)
+        v.addStretch(2)
+
+    def restyle(self):
+        self.button.setStyleSheet(f"QPushButton {{ background: {accent_hex()}; color: #ffffff; border: none; border-radius: 12px;"
+                                  f" padding: 10px 24px; font-weight: 600; font-size: 10.5pt; }}"
+                                  f" QPushButton:hover {{ background: {accent_light().name()}; }}")
+
+class ServerDialog(QDialog):
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle("OxygenCloud & Media Servers")
+        self.resize(520, 500)
+        cfg = SETTINGS.get("server") or {}
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.setSpacing(10)
+
+        # ---- Built-in Personal OxygenCloud Server Card ----
+        cloud_box = QFrame()
+        cloud_box.setStyleSheet(
+            "QFrame { background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 16px; }"
+        )
+        cb = QVBoxLayout(cloud_box)
+        cb.setContentsMargins(16, 14, 16, 14)
+        cb.setSpacing(8)
+        ch = QLabel("☁  OxygenCloud Personal Server")
+        ch.setStyleSheet("font-size: 13pt; font-weight: 800; background: transparent; border: none;")
+        cb.addWidget(ch)
+
+        srv = getattr(win, "cloud_server", None)
+        urls = srv.urls() if srv else ([win.cloud_base_url()] if win.cloud_base_url() else [])
+        lan_txt = "  ·  ".join(urls) if urls else "Not running"
+        self.cloud_info = QLabel(f"● Online  ({lan_txt})" if srv else "Cloud server inactive")
+        self.cloud_info.setWordWrap(True)
+        self.cloud_info.setStyleSheet("font-size: 9pt; color: rgba(210, 222, 240, 0.85); background: transparent; border: none;")
+        cb.addWidget(self.cloud_info)
+
+        cbtns = QHBoxLayout()
+        cbtns.setSpacing(8)
+        btn_cloud_use = QPushButton("Connect App to Cloud")
+        btn_cloud_use.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_cloud_use.clicked.connect(self.connect_local_cloud)
+        btn_cloud_up = QPushButton("＋ Upload Song")
+        btn_cloud_up.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_cloud_up.clicked.connect(self.upload_to_cloud)
+        btn_cloud_web = QPushButton("Open Web Player")
+        btn_cloud_web.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_cloud_web.clicked.connect(self.open_cloud_web)
+        cbtns.addWidget(btn_cloud_use)
+        cbtns.addWidget(btn_cloud_up)
+        cbtns.addWidget(btn_cloud_web)
+        cb.addLayout(cbtns)
+        lay.addWidget(cloud_box)
+
+        lay.addSpacing(4)
+        head = QLabel("External Server (Navidrome / Subsonic / Jellyfin)")
+        head.setStyleSheet("font-size: 11.5pt; font-weight: 700;")
+        lay.addWidget(head)
+
+        lay.addWidget(QLabel("Server type"))
+        self.combo_type = QComboBox()
+        self.combo_type.addItem("Navidrome / Subsonic / OpenSubsonic", "subsonic")
+        self.combo_type.addItem("Jellyfin", "jellyfin")
+        self.combo_type.setCurrentIndex(max(0, self.combo_type.findData(cfg.get("type", "subsonic"))))
+        lay.addWidget(self.combo_type)
+
+        lay.addWidget(QLabel("Server address"))
+        self.edit_url = QLineEdit(cfg.get("url", ""))
+        self.edit_url.setPlaceholderText("https://music.example.com   or   192.168.1.20:4533")
+        lay.addWidget(self.edit_url)
+        lay.addWidget(QLabel("Username"))
+        self.edit_user = QLineEdit(cfg.get("user", ""))
+        lay.addWidget(self.edit_user)
+        lay.addWidget(QLabel("Password"))
+        self.edit_pass = QLineEdit()
+        self.edit_pass.setEchoMode(QLineEdit.EchoMode.Password)
+        self.edit_pass.setPlaceholderText("only used to sign in - not saved")
+        self.edit_pass.returnPressed.connect(self.connect_clicked)
+        lay.addWidget(self.edit_pass)
+
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        self.status.setStyleSheet("font-size: 9pt;")
+        lay.addWidget(self.status)
+        lay.addStretch(1)
+
+        row = QHBoxLayout()
+        self.btn_disconnect = QPushButton("Disconnect")
+        self.btn_disconnect.setVisible(bool(cfg.get("url")))
+        btn_cancel = QPushButton("Cancel")
+        self.btn_connect = QPushButton("Connect")
+        self.btn_connect.setDefault(True)
+        self.btn_disconnect.clicked.connect(self.disconnect_clicked)
+        btn_cancel.clicked.connect(self.reject)
+        self.btn_connect.clicked.connect(self.connect_clicked)
+        row.addWidget(self.btn_disconnect)
+        row.addStretch(1)
+        row.addWidget(btn_cancel)
+        row.addWidget(self.btn_connect)
+        lay.addLayout(row)
+
+    def connect_local_cloud(self):
+        base = self.win.cloud_base_url()
+        if not base:
+            self.status.setText("OxygenCloud server is unavailable.")
+            return
+        self.status.setText("Connecting to OxygenCloud…")
+        self.win.run_api(lambda: SubsonicClient.login(base, "oxygen", "cloud"), self._ok, self._err)
+
+    def upload_to_cloud(self):
+        if not HAS_CLOUD or oxygencloud_server is None:
+            return
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Upload Audio to OxygenCloud", str(Path.home()),
+            "Audio Files (*.mp3 *.flac *.m4a *.wav *.ogg *.opus);;All Files (*)",
+        )
+        if not files:
+            return
+        added = 0
+        for fp in files:
+            try:
+                oxygencloud_server.upload_local_file_to_cloud(fp)
+                added += 1
+            except Exception:
+                pass
+        self.win.load_library_from_db()
+        self.status.setText(f"Uploaded {added} track(s) to OxygenCloud.")
+        self.win.toast(f"Uploaded {added} track(s) to OxygenCloud", 2400)
+
+    def open_cloud_web(self):
+        base = self.win.cloud_base_url()
+        if base:
+            from PyQt6.QtGui import QDesktopServices
+            QDesktopServices.openUrl(QUrl(base))
+
+    def connect_clicked(self):
+        url, user, pw = self.edit_url.text().strip(), self.edit_user.text().strip(), self.edit_pass.text()
+        if not url or not user or not pw:
+            self.status.setText("Enter the server address, username and password.")
+            return
+        cls = SubsonicClient if self.combo_type.currentData() == "subsonic" else JellyfinClient
+        self.btn_connect.setEnabled(False)
+        self.status.setText("Connecting…")
+        self.win.run_api(lambda: cls.login(url, user, pw), self._ok, self._err)
+
+    def _ok(self, client):
+        if not self.isVisible():
+            return
+        self.win.set_server(client)
+        self.accept()
+
+    def _err(self, msg):
+        self.status.setText(msg)
+        self.btn_connect.setEnabled(True)
+
+    def disconnect_clicked(self):
+        self.win.set_server(None)
+        self.accept()
+
+def dominant_color_from_image(img):
+    """Vibrant average colour of a QImage - syncs edges, backdrop and headers to music art/video."""
+    if img is None or img.isNull():
+        return None
+    if img.width() > 96 or img.height() > 96:
+        img = img.scaled(64, 36, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.FastTransformation)
+    small = img.scaled(20, 20, Qt.AspectRatioMode.IgnoreAspectRatio,
+                       Qt.TransformationMode.SmoothTransformation).convertToFormat(QImage.Format.Format_RGB32)
+    tr = tg = tb = tw = 0.0
+    for y in range(20):
+        for x in range(20):
+            c = QColor(small.pixel(x, y))
+            s, v = c.hsvSaturationF(), c.valueF()
+            if v < 0.07:
+                continue
+            wgt = 0.08 + (s * 1.45) * (v ** 1.25)
+            tr += c.red() * wgt
+            tg += c.green() * wgt
+            tb += c.blue() * wgt
+            tw += wgt
+    if tw <= 0.0:
+        return None
+    col = QColor(int(tr / tw), int(tg / tw), int(tb / tw))
+    h, s, v, _ = col.getHsvF()
+    h = max(h, 0.0)
+    if s > 0.08:
+        s = max(s, 0.44)
+    return QColor.fromHsvF(h, min(s, 1.0), min(max(v, 0.50), 0.96))
+
+def dominant_color(pm):
+    """Vibrant average colour of a QPixmap - tints the backdrop and headers like Spotify / Apple Music."""
+    if pm is None or pm.isNull():
+        return None
+    return dominant_color_from_image(pm.toImage())
+
+class ToggleIconButton(QAbstractButton):
+    """Shuffle / repeat / fullscreen icon with active accent state and indicator dot."""
+    def __init__(self, kind: str, parent=None):
+        super().__init__(parent)
+        self.kind = kind
+        self.mode = "off"                   # shuffle/fullscreen: off/on   repeat: off/all/one
+        self.setFixedSize(32, 32)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(self._tip_for(self.mode))
+
+    def _tip_for(self, mode: str) -> str:
+        if self.kind == "shuffle":
+            return "Shuffle"
+        if self.kind == "fullscreen":
+            return "Exit full screen  (F11 / Esc)" if mode == "on" else "Full screen  (F11)"
+        if self.kind == "search":
+            return "Quick online search  (Ctrl+K)"
+        return "Repeat"
+
+    def set_mode(self, mode: str):
+        self.mode = mode
+        self.setToolTip(self._tip_for(mode))
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        on = self.mode != "off"
+        dark = bool(SETTINGS.get("dark", True))
+        idle = QColor(170, 176, 190) if dark else QColor(88, 94, 108)
+        hover = QColor(255, 255, 255) if dark else QColor(20, 22, 28)
+        col = (accent_light() if dark else accent()) if on else (hover if self.underMouse() else idle)
+        pen = QPen(col, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        def arrow(x, y, right=True):
+            d = 3.2 if right else -3.2
+            tri = QPainterPath()
+            tri.moveTo(x - d, y - 3.2)
+            tri.lineTo(x + d, y)
+            tri.lineTo(x - d, y + 3.2)
+            tri.closeSubpath()
+            painter.save()
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(col)
+            painter.drawPath(tri)
+            painter.restore()
+
+        if self.kind == "shuffle":
+            a = QPainterPath()
+            a.moveTo(7, 11); a.lineTo(11, 11); a.cubicTo(15, 11, 15, 21, 19, 21); a.lineTo(22, 21)
+            b = QPainterPath()
+            b.moveTo(7, 21); b.lineTo(11, 21); b.cubicTo(15, 21, 15, 11, 19, 11); b.lineTo(22, 11)
+            painter.drawPath(a)
+            painter.drawPath(b)
+            arrow(24.5, 11)
+            arrow(24.5, 21)
+        elif self.kind == "fullscreen":
+            if on:  # inward corners (exit fullscreen)
+                for cx, cy, dx, dy in ((12.5, 12.5, -1, -1), (19.5, 12.5, 1, -1), (12.5, 19.5, -1, 1), (19.5, 19.5, 1, 1)):
+                    painter.drawLine(QPointF(cx, cy), QPointF(cx + 3.5 * dx, cy))
+                    painter.drawLine(QPointF(cx, cy), QPointF(cx, cy + 3.5 * dy))
+            else:   # outward corners (enter fullscreen)
+                for cx, cy, dx, dy in ((9.5, 9.5, 1, 1), (22.5, 9.5, -1, 1), (9.5, 22.5, 1, -1), (22.5, 22.5, -1, -1)):
+                    painter.drawLine(QPointF(cx, cy), QPointF(cx + 4.0 * dx, cy))
+                    painter.drawLine(QPointF(cx, cy), QPointF(cx, cy + 4.0 * dy))
+        elif self.kind == "search":
+            draw_sf_icon(painter, "search", QPointF(16.0, 16.0), 14.5, col)
+        else:
+            top = QPainterPath()
+            top.moveTo(8, 17); top.lineTo(8, 14); top.quadTo(8, 11, 11, 11); top.lineTo(21, 11)
+            bot = QPainterPath()
+            bot.moveTo(24, 15); bot.lineTo(24, 18); bot.quadTo(24, 21, 21, 21); bot.lineTo(11, 21)
+            painter.drawPath(top)
+            painter.drawPath(bot)
+            arrow(24, 11)
+            arrow(8, 21, right=False)
+            if self.mode == "one":
+                f = QFont(FONT_FAMILY)
+                f.setPointSizeF(6.5)
+                f.setBold(True)
+                painter.setFont(f)
+                painter.setPen(col)
+                painter.drawText(QRectF(11, 12.5, 10, 8), Qt.AlignmentFlag.AlignCenter.value, "1")
+        if on:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(col)
+            painter.drawEllipse(QPointF(16, 27.5), 1.5, 1.5)
+
+class HeartButton(QAbstractButton):
+    """Like button (works for local library tracks, online streams, and server songs). Pops when toggled."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(30, 30)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.liked = False
+        self._t = 1.0
+        self.setEnabled(True)
+        self.setToolTip("Save to Liked Songs")
+        self.anim = QVariantAnimation(self)
+        self.anim.setDuration(320)
+        self.anim.setStartValue(0.0)
+        self.anim.setEndValue(1.0)
+        self.anim.valueChanged.connect(self._tick)
+
+    def _tick(self, v):
+        self._t = float(v)
+        self.update()
+
+    def set_liked(self, liked: bool, animate: bool = False):
+        self.liked = bool(liked)
+        self.setToolTip("Remove from Liked Songs" if self.liked else "Save to Liked Songs")
+        if animate:
+            self.anim.stop()
+            self.anim.setEasingCurve(QEasingCurve.Type.OutBack)
+            self.anim.start()
+        else:
+            self._t = 1.0
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cx, cy = self.width() / 2.0, self.height() / 2.0 + 1.0
+        scale = 1.0 + 0.3 * math.sin(math.pi * self._t)
+        painter.translate(cx, cy)
+        painter.scale(scale, scale)
+        heart = QPainterPath()
+        heart.moveTo(0, 7.5)
+        heart.cubicTo(-14, -2, -6.5, -11, 0, -4)
+        heart.cubicTo(6.5, -11, 14, -2, 0, 7.5)
+        if not self.isEnabled():
+            painter.setPen(QPen(QColor(150, 156, 168, 90), 1.6))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+        elif self.liked:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(accent_light())
+        else:
+            dark = bool(SETTINGS.get("dark", True))
+            idle = QColor(170, 176, 190) if dark else QColor(88, 94, 108)
+            hover = QColor(255, 255, 255, 240) if dark else QColor(20, 22, 28)
+            painter.setPen(QPen(hover if self.underMouse() else idle, 1.7))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(heart)
+
+class ChipBar(QWidget):
+    """iOS 27 segmented capsule bar with a smoothly gliding frosted-glass pill."""
+    changed = pyqtSignal(str)
+
+    def __init__(self, items, parent=None):
+        super().__init__(parent)
+        self.items = list(items)
+        self.current = self.items[0][1]
+        self._hover_idx = -1
+        self._pill_pos = 0.0
+        self.setFixedHeight(32)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(280)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim)
+
+    def _on_anim(self, v):
+        self._pill_pos = float(v)
+        self.update()
+
+    def _index_of(self, key) -> int:
+        return next((i for i, (_, k) in enumerate(self.items) if k == key), 0)
+
+    def select(self, key, emit=True):
+        if key not in [k for _, k in self.items]:
+            return
+        changed = (key != self.current)
+        self.current = key
+        target = float(self._index_of(key))
+        if self.isVisible() and abs(target - self._pill_pos) > 0.01:
+            self._anim.stop()
+            self._anim.setStartValue(self._pill_pos)
+            self._anim.setEndValue(target)
+            self._anim.start()
+        else:
+            self._pill_pos = target
+            self.update()
+        if emit and changed:
+            self.changed.emit(key)
+
+    def _idx_at(self, x: float) -> int:
+        n = max(1, len(self.items))
+        pad = 3.0
+        seg_w = max(1.0, (self.width() - 2.0 * pad) / n)
+        return max(0, min(n - 1, int((x - pad) / seg_w)))
+
+    def mouseMoveEvent(self, event):
+        idx = self._idx_at(event.position().x())
+        if idx != self._hover_idx:
+            self._hover_idx = idx
+            self.setToolTip(self.items[idx][0])
             self.update()
 
     def leaveEvent(self, event):
-        self.hover = None
-        self.hold_timer.stop()
-        self.update()
-        super().leaveEvent(event)
+        if self._hover_idx != -1:
+            self._hover_idx = -1
+            self.setToolTip("")
+            self.update()
 
     def mousePressEvent(self, event):
-        if event.button() != Qt.MouseButton.LeftButton:
-            return
-        z = self._zone(event.position().x())
-        if z == "mid":
-            self.reset.emit()
-            return
-        self.hold_dir = -1 if z == "minus" else 1
-        self.adjust.emit(self.hold_dir * self.STEP)
-        self.hold_timer.start(380)
+        if event.button() == Qt.MouseButton.LeftButton:
+            idx = self._idx_at(event.position().x())
+            self.select(self.items[idx][1], emit=True)
 
-    def mouseReleaseEvent(self, event):
-        self.hold_timer.stop()
+    def sizeHint(self):
+        f = QFont(FONT_FAMILY)
+        f.setWeight(QFont.Weight.DemiBold)
+        f.setPointSizeF(8.2)
+        max_lbl = max((QFontMetrics(f).horizontalAdvance(lbl) for lbl, _ in self.items), default=48)
+        return QSize(max(160, len(self.items) * (max_lbl + 16) + 8), 32)
+
+    def minimumSizeHint(self):
+        return QSize(max(96, len(self.items) * 32), 32)
+
+    def restyle(self):
+        self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = self.width(), self.height()
-        rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
-        path = QPainterPath()
-        path.addRoundedRect(rect, h / 2.0, h / 2.0)
-        painter.setPen(QPen(QColor(255, 255, 255, 60), 1.0))
-        painter.setBrush(QColor(255, 255, 255, 20))
-        painter.drawPath(path)
+        n = max(1, len(self.items))
+        dark = bool(SETTINGS.get("dark", True))
 
-        for zone, cx in (("minus", 17.0), ("plus", w - 17.0)):
-            if self.hover == zone:
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(235, 0, 41, 110))
-                painter.drawEllipse(QPointF(cx, h / 2.0), 13.0, 13.0)
-            painter.setPen(QPen(QColor(235, 240, 250), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            painter.drawLine(QPointF(cx - 4.5, h / 2.0), QPointF(cx + 4.5, h / 2.0))
-            if zone == "plus":
-                painter.drawLine(QPointF(cx, h / 2.0 - 4.5), QPointF(cx, h / 2.0 + 4.5))
+        # Outer recessed glass capsule well
+        outer = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+        painter.setPen(QPen(QColor(255, 255, 255, 18) if dark else QColor(0, 0, 0, 14), 1.0))
+        painter.setBrush(QColor(255, 255, 255, 14) if dark else QColor(0, 0, 0, 14))
+        painter.drawRoundedRect(outer, h / 2.0, h / 2.0)
 
-        font = QFont("-apple-system")
-        font.setPointSizeF(8.5)
-        painter.setFont(font)
-        painter.setPen(QColor(255, 255, 255, 235 if self.hover == "mid" else 175))
-        painter.drawText(QRectF(36, 0, w - 72, h), Qt.AlignmentFlag.AlignCenter.value,
-                         f"{'Auto' if self.auto else 'Timing'}  {self.offset_ms / 1000.0:+.2f}s")
+        pad = 3.0
+        seg_w = (w - 2.0 * pad) / n
+        pill_h = h - 2.0 * pad
 
-class TapSyncDialog(QDialog):
-    """Play the song and press SPACE as each line starts: gives exact timestamps for imported text."""
-    def __init__(self, win, title: str, lines, parent=None):
-        super().__init__(parent or win)
-        self.win = win
-        self.lines = list(lines)
-        self.stamps = []
-        self.setWindowTitle("Tap-sync lyrics")
-        self.resize(540, 580)
+        # Hover tint on inactive segment
+        if 0 <= self._hover_idx < n and self._hover_idx != self._index_of(self.current):
+            hr = QRectF(pad + self._hover_idx * seg_w, pad, seg_w, pill_h)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 14) if dark else QColor(0, 0, 0, 10))
+            painter.drawRoundedRect(hr, pill_h / 2.0, pill_h / 2.0)
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 18, 20, 16)
-        lay.setSpacing(10)
-        head = QLabel(f"Tap-sync: {title}")
-        head.setWordWrap(True)
-        head.setStyleSheet("font-size: 11pt; font-weight: 600;")
-        hint = QLabel("The song is playing. Press SPACE (or Tap) at the exact moment each highlighted line "
-                      "starts. BACKSPACE undoes the last tap.")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("font-size: 9pt; color: rgba(150, 155, 165, 0.95);")
-
-        self.list = QListWidget()
-        self.list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        for line in self.lines:
-            self.list.addItem(QListWidgetItem(line))
-
-        row = QHBoxLayout()
-        self.btn_tap = QPushButton("Tap  (Space)")
-        self.btn_undo = QPushButton("Undo")
-        self.btn_restart = QPushButton("Restart song")
-        self.btn_cancel = QPushButton("Cancel")
-        self.btn_save = QPushButton("Save timing")
-        for b in (self.btn_tap, self.btn_undo, self.btn_restart, self.btn_cancel, self.btn_save):
-            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            b.setAutoDefault(False)
-        self.btn_tap.clicked.connect(self.tap)
-        self.btn_undo.clicked.connect(self.undo)
-        self.btn_restart.clicked.connect(self.restart)
-        self.btn_cancel.clicked.connect(self.reject)
-        self.btn_save.clicked.connect(self.accept)
-        row.addWidget(self.btn_tap)
-        row.addWidget(self.btn_undo)
-        row.addWidget(self.btn_restart)
-        row.addStretch(1)
-        row.addWidget(self.btn_cancel)
-        row.addWidget(self.btn_save)
-
-        lay.addWidget(head)
-        lay.addWidget(hint)
-        lay.addWidget(self.list, 1)
-        lay.addLayout(row)
-        self.refresh()
-
-    @staticmethod
-    def fmt(ms: int) -> str:
-        m, s = divmod(int(ms) // 1000, 60)
-        return f"{m}:{s:02d}.{(int(ms) % 1000) // 10:02d}"
-
-    def refresh(self):
-        for i, line in enumerate(self.lines):
-            stamp = f"[{self.fmt(self.stamps[i])}]" if i < len(self.stamps) else "  ·  "
-            self.list.item(i).setText(f"{stamp}   {line}")
-        self.list.setCurrentRow(min(len(self.stamps), len(self.lines) - 1))
-        self.btn_save.setEnabled(len(self.stamps) == len(self.lines))
-
-    def tap(self):
-        if len(self.stamps) >= len(self.lines):
-            return
-        ts = max(0, int(self.win.player.position()) - 250)      # ~reaction time
-        if self.stamps and ts < self.stamps[-1] + 100:
-            ts = self.stamps[-1] + 100
-        self.stamps.append(ts)
-        self.refresh()
-
-    def undo(self):
-        if self.stamps:
-            self.stamps.pop()
-            self.refresh()
-
-    def restart(self):
-        self.stamps.clear()
-        self.win.player.setPosition(0)
-        self.win.player.play()
-        self.refresh()
-
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Space:
-            self.tap()
-        elif event.key() == Qt.Key.Key_Backspace:
-            self.undo()
+        # Floating frosted-glass selection capsule
+        px = pad + self._pill_pos * seg_w
+        pr = QRectF(px, pad, seg_w, pill_h)
+        if dark:
+            g = QLinearGradient(pr.topLeft(), pr.bottomLeft())
+            g.setColorAt(0.0, QColor(255, 255, 255, 56))
+            g.setColorAt(1.0, QColor(255, 255, 255, 32))
+            painter.setBrush(QBrush(g))
+            painter.setPen(QPen(QColor(255, 255, 255, 80), 1.0))
         else:
-            super().keyPressEvent(event)
+            painter.setBrush(QColor(0, 0, 0, 16))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(pr.translated(0, 1), pill_h / 2.0, pill_h / 2.0)
+            painter.setBrush(QColor(255, 255, 255, 240))
+            painter.setPen(QPen(QColor(255, 255, 255), 1.0))
+        painter.drawRoundedRect(pr, pill_h / 2.0, pill_h / 2.0)
 
-    def result_lines(self):
-        return [(ts, line) for ts, line in zip(self.stamps, self.lines)]
+        # Segment labels (smoothly switch to crisp icons below 42px per pill so nothing overlaps or truncates awkwardly)
+        if seg_w < 42.0:
+            for i, (_label, key) in enumerate(self.items):
+                active = (key == self.current)
+                if dark:
+                    col = QColor(255, 255, 255, 245 if active else 170)
+                else:
+                    col = QColor(20, 22, 28, 240 if active else 155)
+                sr = QRectF(pad + i * seg_w, pad, seg_w, pill_h)
+                draw_sf_icon(painter, key, sr.center(), min(14.5, seg_w * 0.52), col)
+        else:
+            base_pt = 8.2
+            f = QFont(FONT_FAMILY)
+            f.setWeight(QFont.Weight.DemiBold)
+            f.setPointSizeF(base_pt)
+            max_lbl = max((QFontMetrics(f).horizontalAdvance(lbl) for lbl, _ in self.items), default=40)
+            avail = max(12.0, seg_w - 8.0)
+            if max_lbl > avail and avail > 12.0:
+                pt = max(7.0, base_pt * (avail / max_lbl))
+                f.setPointSizeF(pt)
+            for i, (label, key) in enumerate(self.items):
+                active = (key == self.current)
+                f.setWeight(QFont.Weight.DemiBold if active else QFont.Weight.Medium)
+                painter.setFont(f)
+                if dark:
+                    col = QColor(255, 255, 255, 245 if active else 160)
+                else:
+                    col = QColor(20, 22, 28, 240 if active else 155)
+                painter.setPen(col)
+                sr = QRectF(pad + i * seg_w, pad, seg_w, pill_h)
+                text_r = sr.adjusted(4.0, 0.0, -4.0, 0.0)
+                elided = QFontMetrics(f).elidedText(label, Qt.TextElideMode.ElideRight, max(4, int(text_r.width())))
+                painter.save()
+                painter.setClipRect(sr)
+                painter.drawText(text_r, Qt.AlignmentFlag.AlignCenter.value, elided)
+                painter.restore()
 
-class AmbientBackdrop(QWidget):
-    """Window backdrop with slowly drifting colour blobs so the glass has something to refract."""
-    def __init__(self, parent=None):
+
+class BrandLogoLabel(QWidget):
+    """Minimal geometric emblem + tracked typography wordmark that scales smoothly."""
+    def __init__(self, text="OxygenMusic", parent=None):
         super().__init__(parent)
-        self.is_dark = True
+        self._text = text
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(34)
+
+    def minimumSizeHint(self):
+        return QSize(24, 34)
+
+    def sizeHint(self):
+        f = QFont(FONT_FAMILY)
+        f.setPointSizeF(16.0)
+        f.setWeight(QFont.Weight.Bold)
+        return QSize(QFontMetrics(f).horizontalAdvance(self._text) + 36, 34)
 
     def paintEvent(self, event):
-        painter = QPainter(self)
         w, h = self.width(), self.height()
-        painter.fillRect(self.rect(), QColor("#060709") if self.is_dark else QColor("#e9edf2"))
-        ph = GLASS_PHASE
-        radius = max(w, h) * 0.38
-        blobs = (
-            (0.10, 0.30, 0.0, QColor(235, 0, 41)),
-            (0.45, 0.95, 2.1, QColor(255, 80, 120)),
-            (0.02, 0.85, 4.2, QColor(110, 60, 230)),
-            (0.90, 0.90, 1.2, QColor(235, 0, 41)),
+        if w <= 16:
+            return
+        dark = bool(SETTINGS.get("dark", True))
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+
+        # Miniature rounded-squircle Liquid Glass emblem badge
+        badge = QRectF(1.0, (h - 24.0) * 0.5, 24.0, 24.0)
+        bg = QLinearGradient(badge.topLeft(), badge.bottomRight())
+        bg.setColorAt(0.0, QColor(30, 34, 48) if dark else QColor(24, 28, 38))
+        bg.setColorAt(1.0, QColor(12, 14, 20))
+        p.setBrush(QBrush(bg))
+        p.setPen(QPen(QColor(255, 255, 255, 70), 1.0))
+        p.drawRoundedRect(badge, 7.0, 7.0)
+        draw_oxygen_emblem(p, badge.adjusted(2.5, 2.5, -2.5, -2.5))
+
+        tx = 32.0
+        avail = max(10.0, w - tx - 2.0)
+        pt = 15.8
+        f_bold = QFont(FONT_FAMILY)
+        f_bold.setWeight(QFont.Weight.ExtraBold)
+        f_bold.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, -0.5)
+        f_light = QFont(FONT_FAMILY)
+        f_light.setWeight(QFont.Weight.Medium)
+        f_light.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, -0.3)
+
+        p1, p2 = "Oxygen", "Music"
+        f_bold.setPointSizeF(pt)
+        f_light.setPointSizeF(pt)
+        need = QFontMetrics(f_bold).horizontalAdvance(p1) + QFontMetrics(f_light).horizontalAdvance(p2)
+        if need > avail:
+            pt = max(10.5, pt * (avail / float(max(1, need))))
+            f_bold.setPointSizeF(pt)
+            f_light.setPointSizeF(pt)
+
+        w1 = QFontMetrics(f_bold).horizontalAdvance(p1)
+        p.setFont(f_bold)
+        p.setPen(QColor(248, 250, 255) if dark else QColor(18, 20, 28))
+        p.drawText(QRectF(tx, 0, w1 + 4, h), Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignVCenter.value, p1)
+
+        rem_w = max(0.0, avail - w1)
+        if rem_w > 6:
+            p.setFont(f_light)
+            p.setPen(accent_light(235) if dark else accent(230))
+            txt2 = QFontMetrics(f_light).elidedText(p2, Qt.TextElideMode.ElideRight, int(rem_w))
+            p.drawText(QRectF(tx + w1, 0, rem_w, h), Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignVCenter.value, txt2)
+
+
+class ElidedPushButton(QPushButton):
+    """PushButton that elides overflow gracefully on the right rather than cropping both sides."""
+    def minimumSizeHint(self):
+        s = super().minimumSizeHint()
+        return QSize(32, s.height())
+
+    def paintEvent(self, event):
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        cr = self.style().subElementRect(QStyle.SubElement.SE_PushButtonContents, opt, self)
+        avail = cr.width() - 6 if cr.width() > 16 else max(8, self.width() - 24)
+        opt.text = QFontMetrics(self.font()).elidedText(opt.text, Qt.TextElideMode.ElideRight, max(8, avail))
+        painter = QStylePainter(self)
+        painter.drawControl(QStyle.ControlElement.CE_PushButton, opt)
+
+
+class NavDelegate(QStyledItemDelegate):
+    """Paints crisp SF-Symbol-style vector icons and text; selection pill is painted smoothly by NavList."""
+    def paint(self, painter, option, index):
+        key = index.data(Qt.ItemDataRole.UserRole) or "home"
+        label = index.data(Qt.ItemDataRole.UserRole + 1) or ""
+        dark = bool(SETTINGS.get("dark", True))
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        t = delegate_hover(self, option, index)
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(option.rect).adjusted(2, 2, -2, -2)
+
+        if t > 0.01 and not selected:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, int(18 * t)) if dark else QColor(0, 0, 0, int(12 * t)))
+            painter.drawRoundedRect(r, 13.0, 13.0)
+
+        compact = getattr(self.parent(), "compact", False)
+        if dark:
+            fg = QColor(255, 255, 255) if selected else QColor(224, 228, 236, int(190 + 60 * t))
+            icon_c = QColor(255, 255, 255) if selected else QColor(210, 216, 228, int(185 + 65 * t))
+        else:
+            fg = accent() if selected else QColor(29, 29, 31, int(190 + 60 * t))
+            icon_c = accent() if selected else QColor(60, 64, 74, int(185 + 65 * t))
+
+        if compact:
+            draw_sf_icon(painter, key, r.center(), 18.0, icon_c, filled=(selected and key == "home"))
+        else:
+            icon_c_pt = QPointF(r.left() + 20.0, r.center().y())
+            draw_sf_icon(painter, key, icon_c_pt, 16.5, icon_c, filled=(selected and key == "home"))
+            f = QFont(FONT_FAMILY)
+            f.setPointSizeF(10.2)
+            f.setWeight(QFont.Weight.Bold if selected else QFont.Weight.DemiBold)
+            painter.setFont(f)
+            painter.setPen(fg)
+            tr = QRectF(r.left() + 40.0, r.top(), max(10.0, r.width() - 46.0), r.height())
+            elided_lbl = QFontMetrics(f).elidedText(label, Qt.TextElideMode.ElideRight, max(6, int(tr.width())))
+            painter.drawText(tr, Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignVCenter.value, elided_lbl)
+        painter.restore()
+
+
+class NavList(HoverFadeMixin, QListWidget):
+    """iOS 27 vertical tab list with an animated gliding frosted-glass pill."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._hf_init()
+        self.compact = False
+        self._pill_y = 0.0
+        self._pill_ready = False
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setMouseTracking(True)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setItemDelegate(NavDelegate(self))
+        self.setStyleSheet("QListWidget { background: transparent; border: none; outline: none; }"
+                           "QListWidget::item { background: transparent; }")
+        self._pill_anim = QVariantAnimation(self)
+        self._pill_anim.setDuration(300)
+        self._pill_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._pill_anim.valueChanged.connect(self._on_pill_move)
+        self.currentRowChanged.connect(self._animate_pill_to)
+
+    def _on_pill_move(self, v):
+        self._pill_y = float(v)
+        self.viewport().update()
+
+    def _animate_pill_to(self, row: int):
+        if row < 0 or row >= self.count():
+            return
+        rect = self.visualItemRect(self.item(row))
+        target_y = float(rect.top())
+        if not self._pill_ready or not self.isVisible():
+            self._pill_y = target_y
+            self._pill_ready = True
+            self.viewport().update()
+            return
+        self._pill_anim.stop()
+        self._pill_anim.setStartValue(self._pill_y)
+        self._pill_anim.setEndValue(target_y)
+        self._pill_anim.start()
+
+    def set_compact(self, compact: bool):
+        if self.compact != compact:
+            self.compact = compact
+            self.viewport().update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        row = self.currentRow()
+        if row >= 0 and self._pill_anim.state() != QVariantAnimation.State.Running:
+            self._pill_y = float(self.visualItemRect(self.item(row)).top())
+
+    def paintEvent(self, event):
+        row = self.currentRow()
+        if 0 <= row < self.count():
+            item_r = self.visualItemRect(self.item(row))
+            pill = QRectF(2.0, self._pill_y + 2.0, max(10.0, self.viewport().width() - 4.0), max(10.0, item_r.height() - 4.0))
+            painter = QPainter(self.viewport())
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            dark = bool(SETTINGS.get("dark", True))
+            rad = 13.0
+            if dark:
+                g = QLinearGradient(pill.topLeft(), pill.bottomLeft())
+                g.setColorAt(0.0, QColor(255, 255, 255, 48))
+                g.setColorAt(1.0, QColor(255, 255, 255, 26))
+                painter.setBrush(QBrush(g))
+                rim = QLinearGradient(pill.topLeft(), pill.bottomLeft())
+                rim.setColorAt(0.0, QColor(255, 255, 255, 95))
+                rim.setColorAt(1.0, QColor(255, 255, 255, 24))
+                painter.setPen(QPen(QBrush(rim), 1.0))
+            else:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(0, 0, 0, 14))
+                painter.drawRoundedRect(pill.translated(0, 1.5), rad, rad)
+                painter.setBrush(QColor(255, 255, 255, 242))
+                painter.setPen(QPen(QColor(255, 255, 255), 1.0))
+            painter.drawRoundedRect(pill, rad, rad)
+            painter.end()
+        super().paintEvent(event)
+
+
+class OfflineTrackDelegate(QStyledItemDelegate):
+    """Smooth borderless offline track row with hover pill fade and vector heart/note badge."""
+    def paint(self, painter, option, index):
+        title = index.data(Qt.ItemDataRole.ToolTipRole) or index.data(Qt.ItemDataRole.DisplayRole) or ""
+        liked = bool(index.data(Qt.ItemDataRole.UserRole + 1))
+        dark = bool(SETTINGS.get("dark", True))
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        t = delegate_hover(self, option, index)
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(option.rect).adjusted(2, 2, -2, -2)
+        rad = 12.0
+
+        if selected:
+            g = QLinearGradient(r.topLeft(), r.bottomRight())
+            g.setColorAt(0.0, accent(165 if dark else 200))
+            g.setColorAt(1.0, accent_dark(145 if dark else 190))
+            painter.setBrush(QBrush(g))
+            painter.setPen(QPen(QColor(255, 255, 255, 70 if dark else 40), 1.0))
+            painter.drawRoundedRect(r, rad, rad)
+        elif t > 0.01:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, int(20 * t)) if dark else QColor(0, 0, 0, int(14 * t)))
+            painter.drawRoundedRect(r, rad, rad)
+
+        icon_col = QColor(255, 255, 255) if selected else (accent_light() if liked else (QColor(185, 192, 205) if dark else QColor(110, 115, 125)))
+        compact = getattr(self.parent(), "compact", False) or (r.width() < 92)
+        if compact:
+            draw_sf_icon(painter, "heart" if liked else "note", r.center(), 15.5, icon_col, filled=liked)
+            painter.restore()
+            return
+        draw_sf_icon(painter, "heart" if liked else "note", QPointF(r.left() + 18.0, r.center().y()), 13.5, icon_col, filled=liked)
+
+        artist_raw, clean_t = split_track_title(title)
+        display_title = clean_t or title
+        display_sub = _humanize_name(artist_raw) or "Offline Track"
+        fg = QColor(255, 255, 255) if (selected or dark) else QColor(29, 29, 31)
+        if not selected and dark:
+            fg.setAlpha(int(228 + 27 * t))
+        sub_fg = QColor(255, 255, 255, 195) if selected else (QColor(168, 174, 190, 195) if dark else QColor(100, 105, 118, 200))
+        tx = r.left() + 34.0
+        tw = max(10.0, r.right() - tx - 10.0)
+
+        f = QFont(FONT_FAMILY)
+        f.setPointSizeF(9.4)
+        f.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(f)
+        painter.setPen(fg)
+        elided = QFontMetrics(f).elidedText(display_title, Qt.TextElideMode.ElideRight, int(tw))
+        painter.drawText(QRectF(tx, r.top() + 5.0, tw, r.height() * 0.50),
+                         Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignBottom.value, elided)
+
+        f2 = QFont(FONT_FAMILY)
+        f2.setPointSizeF(7.9)
+        f2.setWeight(QFont.Weight.Normal)
+        painter.setFont(f2)
+        painter.setPen(sub_fg)
+        elided2 = QFontMetrics(f2).elidedText(display_sub, Qt.TextElideMode.ElideRight, int(tw))
+        painter.drawText(QRectF(tx, r.top() + r.height() * 0.52, tw, r.height() * 0.44),
+                         Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignTop.value, elided2)
+        painter.restore()
+
+
+class OfflineTrackList(SmoothWheelMixin, HoverFadeMixin, QListWidget):
+    """Borderless, transparent offline library list with smooth hover fades."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.compact = False
+        self._hf_init()
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setMouseTracking(True)
+        self.setUniformItemSizes(True)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setItemDelegate(OfflineTrackDelegate(self))
+        self.setStyleSheet(
+            "QListWidget { background: transparent; border: none; outline: none; }"
+            "QListWidget::item { background: transparent; }"
+            "QScrollBar:vertical { background: transparent; width: 5px; margin: 2px; }"
+            "QScrollBar::handle:vertical { background: rgba(150, 150, 150, 0.30); border-radius: 2px; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
         )
-        for bx, by, k, col in blobs:
-            cx = w * (bx + 0.12 * math.sin(ph * 0.6 + k))
-            cy = h * (by - 0.30 * 0.5 + 0.15 * math.cos(ph * 0.45 + k * 2.0))
-            g = QRadialGradient(cx, cy, radius)
-            col.setAlpha(80 if self.is_dark else 45)
-            g.setColorAt(0.0, col)
-            col.setAlpha(0)
-            g.setColorAt(1.0, col)
-            painter.fillRect(self.rect(), QBrush(g))
+
+def library_subtitle(entry: dict, kind: str) -> str:
+    if kind == "album":
+        return "Album  •  " + (entry.get("artist") or "")
+    if kind == "artist":
+        return "Artist"
+    if kind == "liked":
+        return "Playlist  •  Your favourite songs"
+    n = entry.get("songs") or 0
+    return "Playlist" + (f"  •  {n} songs" if n else "")
+
+def library_cover_rect(item_rect, compact=None) -> QRectF:
+    r = QRectF(item_rect).adjusted(2, 2, -2, -2)
+    is_compact = (r.width() < 96) if compact is None else bool(compact)
+    left = r.left() + (r.width() - 48) / 2.0 if is_compact else r.left() + 6     # centred in the narrow rail
+    return QRectF(left, r.top() + (r.height() - 48) / 2.0, 48, 48)
+
+class LibraryDelegate(QStyledItemDelegate):
+    def paint(self, painter, option, index):
+        entry = index.data(Qt.ItemDataRole.UserRole) or {}
+        kind = index.data(Qt.ItemDataRole.UserRole + 1) or "album"
+        pm = index.data(Qt.ItemDataRole.UserRole + 2)
+        dark = bool(SETTINGS.get("dark", True))
+        compact = getattr(self.parent(), "compact", False)
+        t = delegate_hover(self, option, index)
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        r = QRectF(option.rect).adjusted(2, 2, -2, -2)
+        if t > 0.01:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, int(20 * t)) if dark else QColor(0, 0, 0, int(14 * t)))
+            painter.drawRoundedRect(r, 10, 10)
+        cover = library_cover_rect(option.rect, compact=compact)
+        clip = QPainterPath()
+        if kind == "artist":
+            clip.addEllipse(cover)
+        else:
+            clip.addRoundedRect(cover, 12.0, 12.0)
+        painter.setClipPath(clip)
+        if kind == "liked":
+            g = QLinearGradient(cover.topLeft(), cover.bottomRight())
+            g.setColorAt(0.0, QColor(96, 70, 235))
+            g.setColorAt(1.0, accent_light())
+            painter.fillRect(cover, QBrush(g))
+            heart = QPainterPath()
+            cx, cy = cover.center().x(), cover.center().y() + 1.0
+            heart.moveTo(cx, cy + 9)
+            heart.cubicTo(cx - 17, cy - 3, cx - 8, cy - 14, cx, cy - 5)
+            heart.cubicTo(cx + 8, cy - 14, cx + 17, cy - 3, cx, cy + 9)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255))
+            painter.drawPath(heart)
+        elif isinstance(pm, QPixmap) and not pm.isNull():
+            painter.drawPixmap(cover.toRect(), pm)
+        else:
+            paint_cover_placeholder(painter, cover)
+        if t > 0.01:
+            painter.fillRect(cover, QColor(0, 0, 0, int(120 * t)))
+        painter.setClipping(False)
+        if t > 0.01:
+            k = 0.6 + 0.4 * t
+            cx, cy = cover.center().x(), cover.center().y()
+            tri = QPainterPath()
+            tri.moveTo(cx - 6 * k, cy - 9 * k)
+            tri.lineTo(cx + 10 * k, cy)
+            tri.lineTo(cx - 6 * k, cy + 9 * k)
+            tri.closeSubpath()
+            painter.setOpacity(min(1.0, t * 1.2))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255))
+            painter.drawPath(tri)
+            painter.setOpacity(1.0)
+
+        if compact or r.width() < 96:            # collapsed rail: covers only
+            painter.restore()
+            return
+        fg = QColor(240, 243, 248) if dark else QColor(29, 29, 31)
+        sub = QColor(150, 156, 168) if dark else QColor(110, 110, 118)
+        f1, f2 = QFont(FONT_FAMILY), QFont(FONT_FAMILY)
+        f1.setPointSizeF(10.0)
+        f1.setWeight(QFont.Weight.DemiBold)
+        f2.setPointSizeF(8.5)
+        tx = cover.right() + 12
+        tw = max(10.0, r.right() - tx - 6)
+        left = Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignVCenter.value
+        painter.setFont(f1)
+        painter.setPen(fg)
+        painter.drawText(QRectF(tx, r.top() + 9, tw, 20), left,
+                         QFontMetrics(f1).elidedText(entry.get("name") or "", Qt.TextElideMode.ElideRight, int(tw)))
+        painter.setFont(f2)
+        painter.setPen(sub)
+        painter.drawText(QRectF(tx, r.top() + 30, tw, 18), left,
+                         QFontMetrics(f2).elidedText(library_subtitle(entry, kind), Qt.TextElideMode.ElideRight, int(tw)))
+        painter.restore()
+
+class LibraryList(SmoothWheelMixin, HoverFadeMixin, QListWidget):
+    """The 'Your Library' rows: small cover + title + subtitle (click opens, click the cover plays)."""
+    open_requested = pyqtSignal(dict, str)
+    play_requested = pyqtSignal(dict, str)
+    context_requested = pyqtSignal(dict, str, object)
+
+    def __init__(self, request_cover, parent=None):
+        super().__init__(parent)
+        self.request_cover = request_cover
+        self.compact = False
+        self._hf_init()
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setMouseTracking(True)
+        self.setUniformItemSizes(True)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setItemDelegate(LibraryDelegate(self))
+        self.setStyleSheet("QListWidget { background: transparent; border: none; outline: none; }"
+                           "QListWidget::item { background: transparent; }"
+                           "QScrollBar:vertical { background: transparent; width: 6px; margin: 2px; }"
+                           "QScrollBar::handle:vertical { background: rgba(150, 150, 150, 0.35); border-radius: 3px; }"
+                           "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }")
+
+    def add_entries(self, entries, kind):
+        for e in entries:
+            item = QListWidgetItem()
+            item.setSizeHint(QSize(0, 62))
+            item.setData(Qt.ItemDataRole.UserRole, e)
+            item.setData(Qt.ItemDataRole.UserRole + 1, kind)
+            self.addItem(item)
+            if e.get("cover"):
+                self.request_cover(e["cover"], 120, lambda pm, it=item: self._set_pm(it, pm))
+
+    def _set_pm(self, item, pm):
+        if pm is None:
+            return
+        try:
+            item.setData(Qt.ItemDataRole.UserRole + 2, pm)
+            self.viewport().update()
+        except RuntimeError:
+            pass
+
+    def filter(self, text):
+        t = (text or "").strip().lower()
+        for i in range(self.count()):
+            it = self.item(i)
+            e = it.data(Qt.ItemDataRole.UserRole) or {}
+            hay = f"{e.get('name', '')} {e.get('artist', '')}".lower()
+            it.setHidden(bool(t) and t not in hay)
+
+    def _hit(self, pos):
+        item = self.itemAt(pos)
+        if not item:
+            return None, None, False
+        entry = item.data(Qt.ItemDataRole.UserRole) or {}
+        kind = item.data(Qt.ItemDataRole.UserRole + 1) or "album"
+        return entry, kind, library_cover_rect(self.visualItemRect(item), compact=self.compact).contains(QPointF(pos))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            entry, kind, on_cover = self._hit(event.position().toPoint())
+            if entry:
+                (self.play_requested if on_cover else self.open_requested).emit(entry, kind)
+        event.accept()
+
+    def contextMenuEvent(self, event):
+        entry, kind, _ = self._hit(event.pos())
+        if entry:
+            self.context_requested.emit(entry, kind, event.globalPos())
+
+class QuickTile(QAbstractButton):
+    """Home 'quick pick' tile: square cover + title; hover shows a play button."""
+    open_requested = pyqtSignal(dict, str)
+    play_requested = pyqtSignal(dict, str)
+
+    def __init__(self, entry, request_cover, parent=None):
+        super().__init__(parent)
+        self.entry, self.pm = entry, None
+        self.setFixedHeight(60)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
+        self._hv, self._hv_goal = 0.0, 0.0
+        self._hv_timer = QTimer(self)
+        self._hv_timer.timeout.connect(self._hv_step)
+        if entry.get("local_cover") and os.path.exists(entry["local_cover"]):
+            pm = QPixmap(entry["local_cover"])
+            if not pm.isNull():
+                self.pm = pm
+        elif entry.get("cover"):
+            request_cover(entry["cover"], 160, self._got)
+
+    def _hv_step(self):
+        nxt = self._hv + (self._hv_goal - self._hv) * 0.30
+        self._hv = self._hv_goal if abs(self._hv_goal - nxt) < 0.02 else nxt
+        self.update()
+        if self._hv == self._hv_goal:
+            self._hv_timer.stop()
+
+    def enterEvent(self, event):
+        self._hv_goal = 1.0
+        self._hv_timer.start(16)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hv_goal = 0.0
+        self._hv_timer.start(16)
+        super().leaveEvent(event)
+
+    def _got(self, pm):
+        if pm is None:
+            return
+        try:
+            self.pm = pm
+            self.update()
+        except RuntimeError:
+            pass
+
+    def _play_rect(self):
+        return QRectF(self.width() - 50, (self.height() - 36) / 2.0, 36, 36)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            on_play = self._play_rect().contains(event.position())
+            (self.play_requested if on_play else self.open_requested).emit(self.entry, "album")
+
+    def paintEvent(self, event):
+        dark = bool(SETTINGS.get("dark", True))
+        hv = self._hv
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 13.0, 13.0)
+        painter.setPen(QPen(QColor(255, 255, 255, int(20 + 20 * hv)) if dark else QColor(0, 0, 0, 16), 1.0))
+        painter.setBrush(QColor(255, 255, 255, int(20 + 18 * hv)) if dark else QColor(0, 0, 0, int(12 + 10 * hv)))
+        painter.drawPath(path)
+        painter.save()
+        painter.setClipPath(path)
+        cover = QRectF(0, 0, self.height(), self.height())
+        if self.pm is not None and not self.pm.isNull():
+            ch = int(cover.height())
+            scaled = self.pm.scaled(ch, ch, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+            sx = max(0, (scaled.width() - ch) // 2)
+            sy = max(0, (scaled.height() - ch) // 2)
+            painter.drawPixmap(cover.toRect(), scaled, QRect(sx, sy, ch, ch))
+        elif self.entry.get("kind") == "liked" or self.entry.get("id") == "liked":
+            lg = QLinearGradient(cover.topLeft(), cover.bottomRight())
+            lg.setColorAt(0.0, QColor("#4518dc"))
+            lg.setColorAt(0.55, QColor("#7b5cff"))
+            lg.setColorAt(1.0, QColor("#9ed8ff"))
+            painter.fillRect(cover, QBrush(lg))
+            cx, cy = cover.center().x(), cover.center().y() + 1.0
+            hp = QPainterPath()
+            hp.moveTo(cx, cy + 7.5)
+            hp.cubicTo(cx - 12.0, cy - 0.5, cx - 10.5, cy - 10.5, cx - 3.8, cy - 10.5)
+            hp.cubicTo(cx - 1.2, cy - 10.5, cx, cy - 8.2, cx, cy - 6.6)
+            hp.cubicTo(cx, cy - 8.2, cx + 1.2, cy - 10.5, cx + 3.8, cy - 10.5)
+            hp.cubicTo(cx + 10.5, cy - 10.5, cx + 12.0, cy - 0.5, cx, cy + 7.5)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 245))
+            painter.drawPath(hp)
+        else:
+            paint_cover_placeholder(painter, cover)
+        painter.restore()
+        f = QFont(FONT_FAMILY)
+        f.setPointSizeF(10.0)
+        f.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(f)
+        painter.setPen(QColor(240, 243, 248) if dark else QColor(29, 29, 31))
+        tw = self.width() - self.height() - 14 - (12 + 46 * hv)
+        painter.drawText(QRectF(self.height() + 14, 0, max(10, tw), self.height()),
+                         Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignVCenter.value,
+                         QFontMetrics(f).elidedText(self.entry.get("name") or "", Qt.TextElideMode.ElideRight, int(max(10, tw))))
+        if hv > 0.01:
+            pr = self._play_rect()
+            k = 0.55 + 0.45 * hv
+            c = QPointF(pr.center().x() + (1.0 - hv) * 10.0, pr.center().y())      # slides in from the right
+            painter.setOpacity(min(1.0, hv * 1.2))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(accent(245))
+            painter.drawEllipse(c, 18.0 * k, 18.0 * k)
+            tri = QPainterPath()
+            tri.moveTo(c.x() - 4.5 * k, c.y() - 7 * k)
+            tri.lineTo(c.x() + 8 * k, c.y())
+            tri.lineTo(c.x() - 4.5 * k, c.y() + 7 * k)
+            tri.closeSubpath()
+            painter.setBrush(QColor(255, 255, 255))
+            painter.drawPath(tri)
+            painter.setOpacity(1.0)
+
+class QuickTiles(QWidget):
+    open_requested = pyqtSignal(dict, str)
+    play_requested = pyqtSignal(dict, str)
+
+    def __init__(self, request_cover, parent=None):
+        super().__init__(parent)
+        self.request_cover = request_cover
+        self.grid = QGridLayout(self)
+        self.grid.setContentsMargins(0, 4, 0, 8)
+        self.grid.setSpacing(10)
+        self.tiles, self.cols = [], 2
+        self.hide()
+
+    def set_entries(self, entries):
+        for t in self.tiles:
+            self.grid.removeWidget(t)
+            t.deleteLater()
+        self.tiles = []
+        for e in entries:
+            t = QuickTile(e, self.request_cover)
+            t.open_requested.connect(self.open_requested.emit)
+            t.play_requested.connect(self.play_requested.emit)
+            self.tiles.append(t)
+        self._relayout()
+        self.setVisible(bool(self.tiles))
+
+    def _relayout(self):
+        for t in self.tiles:
+            self.grid.removeWidget(t)
+        for i, t in enumerate(self.tiles):
+            self.grid.addWidget(t, i // self.cols, i % self.cols)
+        for c in range(4):
+            self.grid.setColumnStretch(c, 1 if c < self.cols else 0)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        cols = 4 if self.width() >= 900 else (3 if self.width() >= 660 else 2)
+        if cols != self.cols:
+            self.cols = cols
+            self._relayout()
+
+class AmbientBackdrop(QWidget):
+    """Cached window backdrop (zero per-frame gradient recompute and zero mouse-tracking glow)."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.is_dark = True
+        self.tint_now = None            # current (animated) tint, None = accent colour
+        self._tint_from = QColor()
+        self._tint_to = QColor()
+        self._revert = False
+        self._cache_pm = None
+        self._cache_key = None
+        self._tint_anim = QVariantAnimation(self)
+        self._tint_anim.setDuration(700)
+        self._tint_anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._tint_anim.setStartValue(0.0)
+        self._tint_anim.setEndValue(1.0)
+        self._tint_anim.valueChanged.connect(self._tint_step)
+
+    def set_tint(self, color):
+        """Fade the backdrop colour towards `color` (None = back to the accent)."""
+        self._tint_from = QColor(self.tint_now) if self.tint_now is not None else accent()
+        self._revert = color is None
+        self._tint_to = accent() if color is None else QColor(color)
+        self._tint_anim.stop()
+        self._tint_anim.start()
+
+    def _tint_step(self, t):
+        t = float(t)
+        a, b = self._tint_from, self._tint_to
+        self.tint_now = QColor(int(a.red() + (b.red() - a.red()) * t), int(a.green() + (b.green() - a.green()) * t),
+                               int(a.blue() + (b.blue() - a.blue()) * t))
+        if t >= 1.0 and self._revert:
+            self.tint_now = None
+        self._cache_key = None
+        self.update()
+
+    def _blob_colors(self):
+        t = self.tint_now
+        if t is None:
+            return [accent(), accent_light(), accent_shift(-24), accent()]
+        h, s, v, _ = t.getHsvF()
+        return [QColor(t), t.lighter(130), QColor.fromHsvF((max(h, 0.0) + 0.12) % 1.0, s, v), QColor(t)]
+
+    def paintEvent(self, event):
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+        t_key = self.tint_now.rgb() if self.tint_now is not None else None
+        key = (w, h, self.is_dark, ACCENT.rgb(), t_key)
+        if self._cache_pm is None or self._cache_key != key:
+            pm = QPixmap(w, h)
+            p = QPainter(pm)
+            p.fillRect(0, 0, w, h, QColor("#07080d") if self.is_dark else QColor("#f2f4f8"))
+            radius = max(w, h) * 0.44
+            cols = self._blob_colors()
+            for bx, by, col in ((0.12, 0.28, cols[0]), (0.48, 0.92, cols[1]), (0.06, 0.82, cols[2]), (0.88, 0.86, cols[3])):
+                g = QRadialGradient(w * bx, h * by, radius)
+                col.setAlpha(60 if self.is_dark else 34)
+                g.setColorAt(0.0, col)
+                col.setAlpha(0)
+                g.setColorAt(1.0, col)
+                p.fillRect(0, 0, w, h, QBrush(g))
+            p.end()
+            self._cache_pm = pm
+            self._cache_key = key
+        QPainter(self).drawPixmap(0, 0, self._cache_pm)
 
 class FrostedGlassFrame(QFrame):
     def __init__(self, radius=0.0, is_dark=True, parent=None):
@@ -1893,31 +6730,56 @@ class FrostedGlassFrame(QFrame):
         self.radius = radius
         self.is_dark = is_dark
     def paintEvent(self, event):
-        draw_apple_liquid_glass(QPainter(self), QRectF(self.rect()), radius=self.radius, is_dark=self.is_dark)
+        draw_apple_liquid_glass(QPainter(self), QRectF(self.rect()), radius=self.radius, is_dark=self.is_dark,
+                                fx=glass_fx_for(self))
 
 # -------------------------------------------------------------------------
 # FLOATING LIQUID GLASS OVERLAY SEARCH WIDGET
 # -------------------------------------------------------------------------
+class SearchGlassIcon(QWidget):
+    """Crisp SF-Symbol magnifying glass for search pills."""
+    def __init__(self, size: int = 18, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(size + 6, size + 6)
+        self.icon_size = float(size)
+        self.is_dark = True
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        col = QColor(235, 240, 248, 175) if self.is_dark else QColor(60, 64, 75, 175)
+        draw_sf_icon(painter, "search", QPointF(self.width() / 2.0, self.height() / 2.0), self.icon_size, col)
+
+
 class AttachedSearchWidget(QWidget):
     def __init__(self, is_dark=True, parent=None):
         super().__init__(parent)
         self.is_dark = is_dark
-        self.setFixedWidth(720)
+        self.setFixedWidth(560)
         
-        self.outer_frame = FrostedGlassFrame(radius=26.0, is_dark=self.is_dark)
+        self.outer_frame = FrostedGlassFrame(radius=24.0, is_dark=self.is_dark)
         outer_layout = QVBoxLayout(self.outer_frame)
         outer_layout.setContentsMargins(0, 0, 0, 0)
         outer_layout.setSpacing(0)
 
+        input_row = QWidget()
+        input_row.setFixedHeight(48)
+        ir_layout = QHBoxLayout(input_row)
+        ir_layout.setContentsMargins(18, 0, 18, 0)
+        ir_layout.setSpacing(10)
+
+        self.search_icon = SearchGlassIcon(16)
+        self.search_icon.is_dark = self.is_dark
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText('⌘ Type to search online music...')
-        self.search_input.setFixedHeight(58)
+        self.search_input.setPlaceholderText('Search online music...')
+        self.search_input.setFixedHeight(48)
+        ir_layout.addWidget(self.search_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        ir_layout.addWidget(self.search_input, 1)
         
-        self.results_list = QListWidget()
+        self.results_list = SmoothList()
         self.results_list.setFixedHeight(0)
         self.results_list.hide()
         
-        outer_layout.addWidget(self.search_input)
+        outer_layout.addWidget(input_row)
         outer_layout.addWidget(self.results_list)
 
         main_layout = QVBoxLayout(self)
@@ -1926,68 +6788,875 @@ class AttachedSearchWidget(QWidget):
         self.update_style()
 
     def animate_dropdown(self, show: bool, target_height: int = 240):
+        if hasattr(self, "anim") and self.anim is not None:
+            self.anim.stop()
         if show:
+            self.raise_()
             self.results_list.show()
-            self.anim = QPropertyAnimation(self.results_list, b"maximumHeight")
+            self.anim = QPropertyAnimation(self.results_list, b"maximumHeight", self)
             self.anim.setDuration(240)
-            self.anim.setStartValue(0)
+            self.anim.setStartValue(self.results_list.height())
             self.anim.setEndValue(target_height)
-            self.anim.setEasingCurve(QEasingCurve.Type.OutBack)
+            self.anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self.anim.valueChanged.connect(lambda _v: self.adjustSize())
+            self.anim.finished.connect(self.adjustSize)
             self.anim.start()
         else:
-            self.anim = QPropertyAnimation(self.results_list, b"maximumHeight")
-            self.anim.setDuration(180)
+            self.anim = QPropertyAnimation(self.results_list, b"maximumHeight", self)
+            self.anim.setDuration(190)
             self.anim.setStartValue(self.results_list.height())
             self.anim.setEndValue(0)
-            self.anim.setEasingCurve(QEasingCurve.Type.InCubic)
-            self.anim.finished.connect(self.results_list.hide)
+            self.anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self.anim.valueChanged.connect(lambda _v: self.adjustSize())
+            self.anim.finished.connect(lambda: (self.results_list.hide(), self.adjustSize()))
             self.anim.start()
 
     def update_style(self):
-        fg = "#e2e8f0" if self.is_dark else "#1d1d1f"
-        border_col = "rgba(255, 255, 255, 0.12)" if self.is_dark else "rgba(0, 0, 0, 0.1)"
+        fg = "#f1f5f9" if self.is_dark else "#1d1d1f"
+        self.search_icon.is_dark = self.is_dark
+        self.search_icon.update()
         self.search_input.setStyleSheet(f"""
             QLineEdit {{
                 background: transparent;
                 border: none;
-                border-bottom: 1px solid {border_col};
-                border-top-left-radius: 26px;
-                border-top-right-radius: 26px;
-                padding: 6px 28px 0 28px;
+                padding: 0;
                 color: {fg};
-                font-size: 11.5pt;
-                font-family: '-apple-system', 'SF Pro Text', sans-serif;
+                font-size: 11pt;
+                font-weight: 500;
+                font-family: '{FONT_FAMILY}', 'SF Pro Text', sans-serif;
             }}
         """)
         self.results_list.setStyleSheet(f"""
             QListWidget {{
                 background: transparent;
                 border: none;
-                border-bottom-left-radius: 26px;
-                border-bottom-right-radius: 26px;
+                border-top: 1px solid {'rgba(255, 255, 255, 0.10)' if self.is_dark else 'rgba(0, 0, 0, 0.08)'};
+                border-bottom-left-radius: 24px;
+                border-bottom-right-radius: 24px;
                 outline: none;
-                padding: 10px;
+                padding: 8px 10px;
             }}
             QListWidget::item {{
-                padding: 12px 16px;
-                border-radius: 10px;
+                padding: 10px 14px;
+                border-radius: 12px;
                 color: {fg};
             }}
             QListWidget::item:selected {{
-                background: rgba(235, 0, 41, 0.45);
+                background: {accent_rgba(0.42)};
                 color: #ffffff;
             }}
             QScrollBar:vertical {{
                 background: transparent;
-                width: 6px;
+                width: 5px;
                 margin: 4px;
-                border-radius: 3px;
+                border-radius: 2px;
             }}
             QScrollBar::handle:vertical {{
-                background: rgba(150, 150, 150, 0.3);
-                border-radius: 3px;
+                background: rgba(150, 150, 150, 0.30);
+                border-radius: 2px;
             }}
         """)
+
+
+def blur_pixmap(pm: QPixmap, target_w: int = 960, target_h: int = 600) -> QPixmap:
+    """Fast pure-Qt smooth multi-pass blur for dreamy frosted album-art glass backdrops."""
+    if pm is None or pm.isNull():
+        return QPixmap()
+    img = pm.toImage()
+    # Two-stage smooth downsample then smooth upscale creates rich Gaussian-like diffusion
+    s1 = img.scaled(48, 32, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    s2 = s1.scaled(16, 12, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    s3 = s2.scaled(96, 64, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    out = s3.scaled(max(64, target_w), max(64, target_h), Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    return QPixmap.fromImage(out)
+
+
+def parse_lrc_lyrics(text: str) -> list:
+    """Parse LRC synced timestamps `[mm:ss.xx]` into sorted `[(ms, line), ...]`."""
+    if not text:
+        return []
+    offset_ms = 0
+    off_m = re.search(r'(?im)^\s*\[offset\s*:\s*([+-]?\d+)\s*\]', text)
+    if off_m:
+        try:
+            offset_ms = int(off_m.group(1))
+        except Exception:
+            offset_ms = 0
+    tag_re = re.compile(r'\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]')
+    entries = []
+    for raw_line in text.splitlines():
+        tags = list(tag_re.finditer(raw_line))
+        if not tags:
+            continue
+        lyric = tag_re.sub('', raw_line).strip()
+        for m in tags:
+            mins = int(m.group(1))
+            secs = int(m.group(2))
+            frac = m.group(3) or "0"
+            if len(frac) == 1:
+                ms_part = int(frac) * 100
+            elif len(frac) == 2:
+                ms_part = int(frac) * 10
+            else:
+                ms_part = int(frac[:3])
+            ts = max(0, (mins * 60 + secs) * 1000 + ms_part - offset_ms)
+            entries.append((ts, lyric))
+    entries.sort(key=lambda x: x[0])
+    # Filter empty trailing spacers while preserving real instrumental breaks gently
+    return entries
+
+
+def _norm_lyrics_key(s: str) -> str:
+    return re.sub(r'\s+', ' ', re.sub(r'[^a-z0-9\u0080-\uffff]+', ' ', (s or '').lower())).strip()
+
+
+def _parse_vtt_lyrics(vtt_text: str) -> list:
+    """Convert WebVTT timed captions into synced `[(ms, line), ...]`."""
+    out = []
+    ts_re = re.compile(r'(?:(\d+):)?(\d{2}):(\d{2})[.,](\d{3})\s*-->')
+    lines = (vtt_text or '').splitlines()
+    i = 0
+    while i < len(lines):
+        m = ts_re.search(lines[i])
+        if m:
+            hrs = int(m.group(1) or 0)
+            mins, secs, ms = int(m.group(2)), int(m.group(3)), int(m.group(4))
+            t_ms = ((hrs * 60 + mins) * 60 + secs) * 1000 + ms
+            i += 1
+            buf = []
+            while i < len(lines) and lines[i].strip():
+                clean = re.sub(r'<[^>]+>', '', lines[i]).strip()
+                if clean:
+                    buf.append(clean)
+                i += 1
+            txt = ' '.join(buf).strip()
+            if txt and (not out or out[-1][1] != txt):
+                out.append((t_ms, txt))
+        i += 1
+    return out
+
+
+class LyricsWorker(QThread):
+    """Multi-provider online lyrics fetcher (LRCLIB + Lyrics.ovh + YouTube timed captions + local LRC/tags)."""
+    ready = pyqtSignal(int, object, str, str, list)
+
+    def __init__(self, title: str, artist: str = "", source_uri: str = "", duration_ms: int = 0,
+                 token: int = 0, raw_title: str = "", page_url: str = "", force_online: bool = False):
+        super().__init__()
+        self.title = (title or "").strip()
+        self.artist = (artist or "").strip()
+        self.raw_title = (raw_title or title or "").strip()
+        self.source_uri = source_uri or ""
+        self.page_url = page_url or ""
+        self.duration_s = max(0, int(round((duration_ms or 0) / 1000.0)))
+        self.token = int(token)
+        self.force_online = bool(force_online)
+
+    def run(self):
+        synced, plain, via, candidates = [], "", "", []
+        try:
+            is_local = bool(self.source_uri and not self.source_uri.startswith(("http://", "https://")) and os.path.exists(self.source_uri))
+
+            # 1. Local sidecar .lrc & embedded tags + duration detection via ffprobe
+            if is_local:
+                lrc_path = os.path.splitext(self.source_uri)[0] + ".lrc"
+                if not self.force_online and os.path.exists(lrc_path):
+                    try:
+                        raw = Path(lrc_path).read_text(encoding="utf-8", errors="ignore")
+                        synced = parse_lrc_lyrics(raw)
+                        if synced:
+                            via = "Local LRC"
+                            candidates.append({"label": f"{self.title} (Local .lrc) [Synced]", "synced": synced, "plain": "", "raw_lrc": raw, "source": "Local LRC"})
+                        elif raw.strip():
+                            plain, via = raw.strip(), "Local LRC"
+                            candidates.append({"label": f"{self.title} (Local .lrc) [Text]", "synced": [], "plain": plain, "raw_lrc": "", "source": "Local LRC"})
+                    except Exception:
+                        pass
+
+                try:
+                    proc = subprocess.run(
+                        ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", self.source_uri],
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=4
+                    )
+                    if proc.returncode == 0 and proc.stdout:
+                        fmt = (json.loads(proc.stdout.decode("utf-8", errors="ignore")).get("format") or {})
+                        if self.duration_s <= 0 and fmt.get("duration"):
+                            try:
+                                self.duration_s = max(0, int(round(float(fmt["duration"]))))
+                            except Exception:
+                                pass
+                        if not self.force_online and not synced and not plain:
+                            tags = fmt.get("tags") or {}
+                            for k, v in tags.items():
+                                if any(tok in str(k).lower() for tok in ("lyric", "uslt", "sylt")) and str(v).strip():
+                                    txt = str(v).strip()
+                                    cand = parse_lrc_lyrics(txt)
+                                    if cand:
+                                        synced, via = cand, "Embedded"
+                                        candidates.append({"label": f"{self.title} (Embedded) [Synced]", "synced": cand, "plain": "", "raw_lrc": txt, "source": "Embedded"})
+                                    else:
+                                        plain, via = txt, "Embedded"
+                                        candidates.append({"label": f"{self.title} (Embedded) [Text]", "synced": [], "plain": plain, "raw_lrc": "", "source": "Embedded"})
+                                    break
+                except Exception:
+                    pass
+
+            # Funk / Phonk / Instrumental beats have no lyrics (skip automatic online lookup)
+            if not self.force_online and not synced and not plain and is_instrumental_or_funk(self.title, self.artist, self.raw_title):
+                self.ready.emit(self.token, [], "", "__FUNK_NO_LYRICS__", [])
+                return
+
+            # 2. Online free synced/plain lyrics via LRCLIB (smart multi-query + candidate scoring)
+            if (self.force_online or (not synced and not plain)) and self.title and self.title != "No track loaded":
+                a_clean, t_clean = split_track_title(self.raw_title or self.title)
+                q_title = (t_clean or self.title).strip()
+                q_artist_raw = (self.artist or a_clean or "").strip()
+                q_artist = _humanize_name(q_artist_raw)
+                hints = extract_title_hints(self.raw_title)
+                headers = {"User-Agent": "OxygenMusic/1.0 (https://github.com)"}
+
+                pool = {}  # key -> raw lrclib dict
+
+                def _add_item(d: dict):
+                    if not isinstance(d, dict):
+                        return
+                    if not (d.get("syncedLyrics") or d.get("plainLyrics")):
+                        return
+                    key = d.get("id") or (d.get("trackName"), d.get("artistName"), d.get("duration"))
+                    if key not in pool:
+                        pool[key] = d
+
+                # Exact lookup when both clean title & artist exist
+                if q_title and q_artist:
+                    params = {"track_name": q_title, "artist_name": q_artist}
+                    if self.duration_s > 0:
+                        params["duration"] = str(self.duration_s)
+                    try:
+                        r = requests.get("https://lrclib.net/api/get", params=params, headers=headers, timeout=5)
+                        if r.ok:
+                            _add_item(r.json() or {})
+                    except Exception:
+                        pass
+
+                # Build search variants (most specific -> broad title fallback)
+                queries = []
+                if q_artist:
+                    queries.append(f"{q_title} {q_artist}")
+                for h in hints:
+                    if _norm_lyrics_key(h) not in _norm_lyrics_key(q_artist):
+                        queries.append(f"{q_title} {_humanize_name(h)}")
+                        break
+                if q_title:
+                    queries.append(q_title)
+                seen_q = set()
+                for q in queries:
+                    nq = _norm_lyrics_key(q)
+                    if not nq or nq in seen_q:
+                        continue
+                    seen_q.add(nq)
+                    try:
+                        r = requests.get("https://lrclib.net/api/search", params={"q": q}, headers=headers, timeout=5)
+                        if r.ok:
+                            items = r.json() or []
+                            if isinstance(items, list):
+                                for it in items:
+                                    _add_item(it)
+                    except Exception:
+                        pass
+                    if len(pool) >= 6 and q != q_title:
+                        # If targeted query already returned strong matches for this artist/hint, avoid noise
+                        break
+
+                nt = _norm_lyrics_key(q_title)
+                hint_norms = [_norm_lyrics_key(_humanize_name(x)) for x in ([q_artist] + hints) if _norm_lyrics_key(x)]
+
+                def _score_item(d: dict) -> float:
+                    raw_s = str(d.get("syncedLyrics") or "").strip()
+                    parsed_s = parse_lrc_lyrics(raw_s) if raw_s else []
+                    has_real_sync = len({t for t, _ in parsed_s}) >= 3
+                    sc = 55.0 if has_real_sync else 12.0
+                    dt = _norm_lyrics_key(d.get("trackName", ""))
+                    da = _norm_lyrics_key(d.get("artistName", "")) + " " + _norm_lyrics_key(d.get("albumName", ""))
+                    if dt == nt:
+                        sc += 48.0
+                    elif nt and (nt in dt or dt in nt):
+                        sc += 22.0
+                    for hn in hint_norms:
+                        if hn and (hn in da or any(w in da for w in hn.split() if len(w) >= 3)):
+                            sc += 36.0
+                            break
+                    if self.duration_s > 0 and d.get("duration"):
+                        try:
+                            cd = float(d["duration"])
+                            sd = float(self.duration_s)
+                            diff = abs(cd - sd)
+                            if diff <= 3.5:
+                                sc += 48.0
+                            elif diff <= 8.0:
+                                sc += 24.0
+                            else:
+                                sc -= min(32.0, diff * 0.35)
+                            if sd > 120.0 and cd < sd * 0.58:
+                                sc -= 38.0
+                        except Exception:
+                            pass
+                    return sc
+
+                ranked = sorted(pool.values(), key=_score_item, reverse=True)
+                for d in ranked[:12]:
+                    raw_lrc = str(d.get("syncedLyrics") or "").strip()
+                    s_lines = parse_lrc_lyrics(raw_lrc) if raw_lrc else []
+                    if len({t for t, _ in s_lines}) < 3:
+                        s_lines = []
+                    p_txt = str(d.get("plainLyrics") or "").strip()
+                    if not s_lines and not p_txt:
+                        continue
+                    tag = "Synced" if s_lines else "Text"
+                    lbl = f"{d.get('trackName', q_title)} — {d.get('artistName', '')} [{tag}]".strip(" —")
+                    candidates.append({
+                        "label": lbl,
+                        "synced": s_lines,
+                        "plain": p_txt,
+                        "raw_lrc": raw_lrc if s_lines else "",
+                        "duration_s": int(round(float(d.get("duration") or 0))),
+                        "source": "LRCLIB",
+                    })
+                if candidates and (self.force_online or (not synced and not plain)):
+                    top = candidates[0]
+                    synced, plain, via = top["synced"], top["plain"], "LRCLIB"
+
+                # 3. Fallback: Lyrics.ovh public API (plain text lyrics)
+                if not synced and not plain:
+                    artist_tries = [x for x in ([q_artist] + [_humanize_name(h) for h in hints[:2]]) if x]
+                    for art in artist_tries[:2]:
+                        try:
+                            url = f"https://api.lyrics.ovh/v1/{quote(art)}/{quote(q_title)}"
+                            r = requests.get(url, headers=headers, timeout=5)
+                            if r.ok:
+                                lyr = str((r.json() or {}).get("lyrics") or "").strip()
+                                if lyr:
+                                    plain, via = lyr, "Lyrics.ovh"
+                                    candidates.append({"label": f"{q_title} — {art} [Lyrics.ovh]", "synced": [], "plain": lyr, "raw_lrc": "", "source": "Lyrics.ovh"})
+                                    break
+                        except Exception:
+                            pass
+
+                # 4. Fallback: YouTube timed captions (.vtt) when streaming from YouTube
+                if not synced and not plain and self.page_url and ("youtube.com" in self.page_url or "youtu.be" in self.page_url):
+                    try:
+                        import yt_dlp
+                        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True}) as ydl:
+                            info = ydl.extract_info(self.page_url, download=False) or {}
+                        subs = info.get("subtitles") or info.get("automatic_captions") or {}
+                        for lang in ("en", "en-US", "ta", "hi", "ml", "te", "kn", *list(subs.keys())[:4]):
+                            tracks = subs.get(lang) or []
+                            vtt_url = next((t.get("url") for t in tracks if t.get("ext") == "vtt" and t.get("url")), "")
+                            if vtt_url:
+                                r = requests.get(vtt_url, timeout=5)
+                                if r.ok and r.text:
+                                    s_lines = _parse_vtt_lyrics(r.text)
+                                    if s_lines:
+                                        synced, via = s_lines, "Captions"
+                                        candidates.append({"label": f"{q_title} (Timed Captions · {lang})", "synced": s_lines, "plain": "", "raw_lrc": "", "source": "Captions"})
+                                        break
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        self.ready.emit(self.token, synced, plain, via, candidates)
+
+
+class LyricsSearchDialog(QDialog):
+    """Search online lyrics by custom title/artist or pick an alternate synced version."""
+    picked = pyqtSignal(dict)
+
+    def __init__(self, win, title: str = "", artist: str = "", candidates: list = None):
+        super().__init__(win)
+        self.win = win
+        self.candidates = list(candidates or [])
+        self._worker = None
+        self._tok = 0
+        self.setWindowTitle("Search Online Lyrics")
+        self.resize(520, 440)
+        dark = bool(SETTINGS.get("dark", True))
+        self.setStyleSheet(
+            f"QDialog {{ background: {'#161822' if dark else '#f4f6fa'}; border-radius: 18px; }}"
+        )
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(18, 16, 18, 16)
+        v.setSpacing(10)
+
+        head = QLabel("Online Lyrics Search (LRCLIB · Lyrics.ovh)")
+        head.setStyleSheet("font-size: 11.5pt; font-weight: 700;")
+        v.addWidget(head)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.title_in = QLineEdit(title)
+        self.title_in.setPlaceholderText("Song title…")
+        self.artist_in = QLineEdit(artist)
+        self.artist_in.setPlaceholderText("Artist (optional)…")
+        self.btn_go = QPushButton("Search")
+        self.btn_go.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_go.clicked.connect(self.run_search)
+        self.title_in.returnPressed.connect(self.run_search)
+        self.artist_in.returnPressed.connect(self.run_search)
+        row.addWidget(self.title_in, 2)
+        row.addWidget(self.artist_in, 1)
+        row.addWidget(self.btn_go)
+        v.addLayout(row)
+
+        self.status = QLabel("Double-click a version below or click Use Selected.")
+        self.status.setStyleSheet("color: rgba(160, 168, 182, 0.95); font-size: 8.8pt;")
+        v.addWidget(self.status)
+
+        self.list_w = QListWidget()
+        self.list_w.itemDoubleClicked.connect(lambda _it: self.accept_selected())
+        v.addWidget(self.list_w, 1)
+        self._populate(self.candidates)
+
+        bot = QHBoxLayout()
+        bot.addStretch(1)
+        cancel_b = QPushButton("Cancel")
+        cancel_b.clicked.connect(self.reject)
+        ok_b = QPushButton("Use Selected")
+        ok_b.clicked.connect(self.accept_selected)
+        bot.addWidget(cancel_b)
+        bot.addWidget(ok_b)
+        v.addLayout(bot)
+
+    def _populate(self, cands: list):
+        self.candidates = list(cands or [])
+        self.list_w.clear()
+        for c in self.candidates:
+            it = QListWidgetItem(c.get("label", "Lyrics"))
+            it.setData(Qt.ItemDataRole.UserRole, c)
+            self.list_w.addItem(it)
+        if self.candidates:
+            self.list_w.setCurrentRow(0)
+
+    def run_search(self):
+        t = self.title_in.text().strip()
+        a = self.artist_in.text().strip()
+        if not t:
+            return
+        self._tok += 1
+        tok = self._tok
+        self.status.setText(f"Searching online for “{t}”…")
+        self.btn_go.setEnabled(False)
+        w = LyricsWorker(t, a, duration_ms=getattr(self.win, "_current_dur_ms", 0), token=tok, raw_title=t, force_online=True)
+        w.ready.connect(self._on_done)
+        self._worker = w
+        w.start()
+
+    def _on_done(self, tok: int, synced, plain: str, via: str, cands: list):
+        if tok != self._tok:
+            return
+        self.btn_go.setEnabled(True)
+        self._populate(cands)
+        if cands:
+            self.status.setText(f"Found {len(cands)} version(s).")
+        else:
+            self.status.setText("No lyrics found for that query. Try shortening the song name.")
+
+    def accept_selected(self):
+        it = self.list_w.currentItem()
+        if it is None:
+            return
+        data = it.data(Qt.ItemDataRole.UserRole)
+        if data:
+            self.picked.emit(data)
+            self.accept()
+
+
+class LyricsPanel(QWidget):
+    """Apple Music-style centered kinetic synchronized lyrics panel with click-to-seek & offset sync."""
+    seek_requested = pyqtSignal(int)
+    sync_line_requested = pyqtSignal(int)
+    nudge_offset_requested = pyqtSignal(int)
+    reset_offset_requested = pyqtSignal()
+    search_lyrics_requested = pyqtSignal()
+
+    def __init__(self, is_dark=True, parent=None):
+        super().__init__(parent)
+        self.is_dark = is_dark
+        self.synced = []          # [(ms, text), ...]
+        self.plain_lines = []     # [text, ...]
+        self.loading = False
+        self.empty_text = "Play a song to view synchronized lyrics"
+        self.active_idx = -1
+        self.hover_idx = -1
+        self.offset_ms = 0
+        self._is_playing = False
+        self._last_pos_ms = 0
+        self._last_sync_mono = time.monotonic()
+        self.scroll_y = 0.0
+        self.target_scroll_y = 0.0
+        self._manual_until = 0.0
+        self._block_rects = []    # [(QRectF, int_ms_or_-1, text), ...]
+        self._total_h = 0.0
+        self._last_w = 0
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._anim = QTimer(self)
+        self._anim.timeout.connect(self._tick)
+
+    def _wake(self):
+        if not self._anim.isActive():
+            self._anim.start(16)
+
+    def set_playing(self, playing: bool):
+        self._is_playing = bool(playing)
+        self._last_sync_mono = time.monotonic()
+        if self._is_playing and self.synced:
+            self._wake()
+
+    def set_offset(self, offset_ms: int):
+        self.offset_ms = int(offset_ms)
+        self._evaluate_active(self._effective_pos_ms())
+
+    def _effective_pos_ms(self) -> int:
+        pos = int(self._last_pos_ms)
+        if self._is_playing:
+            pos += int(min(900.0, max(0.0, (time.monotonic() - self._last_sync_mono) * 1000.0)))
+        return pos - int(self.offset_ms)
+
+    def set_loading(self, track_title: str = ""):
+        self.loading = bool(track_title and track_title != "No track loaded")
+        self.synced = []
+        self.plain_lines = []
+        self.active_idx = -1
+        self.hover_idx = -1
+        self.scroll_y = 0.0
+        self.target_scroll_y = 0.0
+        self._manual_until = 0.0
+        self.empty_text = "Searching lyrics…" if self.loading else "Play a song to view synchronized lyrics"
+        self._relayout_blocks()
+        self.update()
+
+    def set_lyrics(self, synced: list, plain: str, empty_reason: str = ""):
+        self.loading = False
+        self.synced = [x for x in (synced or []) if (x[1] or "").strip()]
+        self.plain_lines = [ln.strip() for ln in (plain or "").splitlines() if ln.strip()] if not self.synced else []
+        self.active_idx = 0 if self.synced else -1
+        self.hover_idx = -1
+        self.scroll_y = 0.0
+        self.target_scroll_y = 0.0
+        self._manual_until = 0.0
+        if not self.synced and not self.plain_lines:
+            self.empty_text = empty_reason or "No lyrics available for this track"
+        self._relayout_blocks()
+        self._evaluate_active(self._effective_pos_ms(), immediate=True)
+        self.update()
+        if self._is_playing and self.synced:
+            self._wake()
+
+    def _evaluate_active(self, eff_pos_ms: int, immediate: bool = False):
+        if not self.synced:
+            return
+        target = int(eff_pos_ms) + 120
+        lo, hi = 0, len(self.synced) - 1
+        idx = -1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if self.synced[mid][0] <= target:
+                idx = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if idx < 0:
+            idx = 0
+        if idx != self.active_idx or immediate:
+            self.active_idx = idx
+            if immediate or time.monotonic() >= self._manual_until:
+                self._center_active(immediate=immediate)
+            self.update()
+
+    def sync_pos(self, pos_ms: int):
+        self._last_pos_ms = int(pos_ms)
+        self._last_sync_mono = time.monotonic()
+        self._evaluate_active(self._last_pos_ms - int(self.offset_ms))
+
+    def _relayout_blocks(self):
+        w = max(160, self.width() - 36)
+        self._last_w = self.width()
+        lines = self.synced if self.synced else [(-1, t) for t in self.plain_lines]
+        self._block_rects = []
+        if not lines:
+            self._total_h = 0.0
+            return
+        f = QFont(FONT_FAMILY)
+        f.setPointSizeF(16.2)
+        f.setWeight(QFont.Weight.DemiBold)
+        fm = QFontMetrics(f)
+        y = 0.0
+        flags = Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap
+        for ts, txt in lines:
+            br = fm.boundingRect(QRect(0, 0, w, 2000), flags, txt)
+            bh = max(30.0, float(br.height()) + 6.0)
+            self._block_rects.append((QRectF(18.0, y, float(w), bh), ts, txt))
+            y += bh + 22.0
+        self._total_h = max(0.0, y - 22.0)
+
+    def _center_active(self, immediate: bool = False):
+        if not self._block_rects:
+            return
+        idx = max(0, min(len(self._block_rects) - 1, self.active_idx if self.active_idx >= 0 else 0))
+        rect = self._block_rects[idx][0]
+        focus_y = max(80.0, self.height() * 0.44)
+        self.target_scroll_y = rect.center().y() - focus_y
+        if immediate:
+            self.scroll_y = self.target_scroll_y
+        else:
+            self._wake()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if abs(self.width() - self._last_w) > 2:
+            self._relayout_blocks()
+        if time.monotonic() >= self._manual_until:
+            self._center_active(immediate=True)
+
+    def _tick(self):
+        if self._is_playing and self.synced:
+            self._evaluate_active(self._effective_pos_ms())
+        diff = self.target_scroll_y - self.scroll_y
+        if abs(diff) > 0.25:
+            self.scroll_y += diff * 0.135
+            self.update()
+        else:
+            self.scroll_y = self.target_scroll_y
+            if not (self._is_playing and self.synced):
+                self._anim.stop()
+            self.update()
+
+    def wheelEvent(self, event):
+        if not self._block_rects:
+            return
+        dy = -event.angleDelta().y() * 0.55
+        max_sc = max(0.0, self._total_h - self.height() * 0.45)
+        min_sc = -self.height() * 0.35
+        self.target_scroll_y = max(min_sc, min(max_sc, self.target_scroll_y + dy))
+        self._manual_until = time.monotonic() + 3.2
+        self._wake()
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        if not self.synced or not self._block_rects:
+            return
+        pt = event.position() + QPointF(0.0, self.scroll_y)
+        hi = -1
+        for i, (r, ts, _t) in enumerate(self._block_rects):
+            if ts >= 0 and r.adjusted(0, -8, 0, 8).contains(pt):
+                hi = i
+                break
+        if hi != self.hover_idx:
+            self.hover_idx = hi
+            self.setToolTip("Click to seek · Right-click to sync this line to now" if hi >= 0 else "")
+            self.update()
+
+    def leaveEvent(self, event):
+        if self.hover_idx != -1:
+            self.hover_idx = -1
+            self.setToolTip("")
+            self.update()
+
+    def mousePressEvent(self, event):
+        if self.synced and self._block_rects:
+            pt = event.position() + QPointF(0.0, self.scroll_y)
+            hit_ts = None
+            for r, ts, _t in self._block_rects:
+                if ts >= 0 and r.adjusted(0, -8, 0, 8).contains(pt):
+                    hit_ts = ts
+                    break
+            if event.button() == Qt.MouseButton.LeftButton and hit_ts is not None:
+                self._manual_until = 0.0
+                self.seek_requested.emit(max(0, hit_ts + int(self.offset_ms)))
+                event.accept()
+                return
+            if event.button() == Qt.MouseButton.RightButton:
+                menu = QMenu(self)
+                if hit_ts is not None:
+                    menu.addAction("Sync this line to current time", lambda t=hit_ts: self.sync_line_requested.emit(t))
+                    menu.addSeparator()
+                menu.addAction("Earlier (-0.5s)", lambda: self.nudge_offset_requested.emit(-500))
+                menu.addAction("Later (+0.5s)", lambda: self.nudge_offset_requested.emit(500))
+                menu.addAction("Reset offset (0.0s)", self.reset_offset_requested.emit)
+                menu.addSeparator()
+                menu.addAction("Search Online Lyrics / Versions…", self.search_lyrics_requested.emit)
+                menu.exec(self.mapToGlobal(event.position().toPoint()))
+                event.accept()
+                return
+        elif event.button() == Qt.MouseButton.RightButton:
+            menu = QMenu(self)
+            menu.addAction("Search Online Lyrics…", self.search_lyrics_requested.emit)
+            menu.exec(self.mapToGlobal(event.position().toPoint()))
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        w, h = float(self.width()), float(self.height())
+        if w <= 20 or h <= 20:
+            return
+
+        if not self._block_rects:
+            f = QFont(FONT_FAMILY)
+            f.setPointSizeF(11.5)
+            f.setWeight(QFont.Weight.Medium)
+            painter.setFont(f)
+            c = QColor(255, 255, 255, 130) if self.is_dark else QColor(30, 32, 40, 130)
+            painter.setPen(c)
+            painter.drawText(QRectF(24, 0, w - 48, h), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self.empty_text)
+            return
+
+        base_f = QFont(FONT_FAMILY)
+        center_focus = h * 0.44
+        for i, (rect, ts, txt) in enumerate(self._block_rects):
+            sr = rect.translated(0.0, -self.scroll_y)
+            if sr.bottom() < -20.0 or sr.top() > h + 20.0:
+                continue
+
+            is_active = (self.synced and i == self.active_idx)
+            is_hover = (self.synced and i == self.hover_idx)
+            # Soft edge fade near top & bottom borders like Apple Music
+            cy = sr.center().y()
+            if cy < h * 0.18:
+                edge_fade = max(0.08, cy / max(1.0, h * 0.18))
+            elif cy > h * 0.80:
+                edge_fade = max(0.08, (h - cy) / max(1.0, h * 0.20))
+            else:
+                edge_fade = 1.0
+
+            if is_active:
+                base_alpha = 252
+                pt_sz = 18.0
+                wt = QFont.Weight.ExtraBold
+            elif not self.synced:
+                # Unsynced lyrics: crisp readable middle, gently faded edges
+                dist = abs(cy - center_focus) / max(1.0, h * 0.5)
+                base_alpha = int(max(110, 228 - 85 * min(1.0, dist)))
+                pt_sz = 15.0
+                wt = QFont.Weight.DemiBold
+            elif is_hover:
+                base_alpha = 225
+                pt_sz = 15.6
+                wt = QFont.Weight.DemiBold
+            else:
+                dist_idx = abs(i - self.active_idx) if self.active_idx >= 0 else 4
+                base_alpha = max(84, (148 if i > self.active_idx else 112) - min(34, dist_idx * 5))
+                pt_sz = 15.0
+                wt = QFont.Weight.DemiBold
+
+            alpha = int(max(14, min(255, base_alpha * edge_fade)))
+            col = QColor(255, 255, 255, alpha) if self.is_dark else QColor(18, 20, 28, alpha)
+            base_f.setPointSizeF(pt_sz)
+            base_f.setWeight(wt)
+            base_f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, -0.25 if is_active else 0.0)
+            painter.setFont(base_f)
+            if is_active and self.is_dark:
+                # Soft luminous frosted pill glow behind the active lyric line
+                glow_r = sr.adjusted(-16, -5, 16, 5)
+                rg = QRadialGradient(glow_r.center(), max(glow_r.width() * 0.52, 80.0))
+                rg.setColorAt(0.0, QColor(255, 255, 255, int(28 * edge_fade)))
+                rg.setColorAt(1.0, QColor(255, 255, 255, 0))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.fillRect(glow_r, QBrush(rg))
+                shadow = QColor(0, 0, 0, int(92 * edge_fade))
+                painter.setPen(shadow)
+                painter.drawText(sr.translated(0.0, 1.8), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, txt)
+            painter.setPen(col)
+            painter.drawText(sr, Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, txt)
+
+
+class NowPlayingPlayBar(QFrame):
+    """Frosted rounded playbar container directly under cover & title on the Now Playing card."""
+    def __init__(self, is_dark=True, parent=None):
+        super().__init__(parent)
+        self.is_dark = is_dark
+        self.radius = 22.0
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(r, self.radius, self.radius)
+        if self.is_dark:
+            fill = QColor(20, 20, 26, 94)
+            rim = QColor(255, 255, 255, 42)
+        else:
+            fill = QColor(255, 255, 255, 138)
+            rim = QColor(0, 0, 0, 24)
+        painter.setBrush(fill)
+        painter.setPen(QPen(rim, 1.0))
+        painter.drawPath(path)
+
+
+class NowPlayingGlassCard(QFrame):
+    """Full Apple Music-style Now Playing frosted card (cover + playbar left, synced lyrics right)."""
+    def __init__(self, is_dark=True, parent=None):
+        super().__init__(parent)
+        self.is_dark = is_dark
+        self.tint = None
+        self.cover_blurred = QPixmap()
+        self.radius = 24.0
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+    def set_tint(self, col):
+        self.tint = QColor(col) if col is not None else None
+        self.update()
+
+    def set_cover(self, pm):
+        self.cover_blurred = blur_pixmap(pm, 960, 620) if (pm is not None and not pm.isNull()) else QPixmap()
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(r, self.radius, self.radius)
+
+        if not self.cover_blurred.isNull():
+            painter.save()
+            painter.setClipPath(path)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.setOpacity(0.82 if self.is_dark else 0.50)
+            painter.drawPixmap(r.toRect(), self.cover_blurred)
+            painter.setOpacity(1.0)
+            # Soft frosted veil on top of blurred artwork silhouette
+            veil = QColor(42, 44, 52, 118) if self.is_dark else QColor(246, 248, 252, 174)
+            painter.fillRect(r, veil)
+            painter.restore()
+            draw_apple_liquid_glass(painter, r, radius=self.radius, is_dark=self.is_dark, fx=None, veil=0.38)
+        else:
+            draw_apple_liquid_glass(painter, r, radius=self.radius, is_dark=self.is_dark, fx=None, veil=0.72)
+
+        if self.tint is not None and SETTINGS.get("dynamic_color", True):
+            painter.save()
+            painter.setClipPath(path)
+            t = QColor(self.tint)
+            g = QLinearGradient(r.topLeft(), r.bottomRight())
+            if self.is_dark:
+                c1 = QColor(t); c1.setAlpha(44)
+                c2 = QColor(t.darker(150)); c2.setAlpha(30)
+            else:
+                c1 = QColor(t.lighter(130)); c1.setAlpha(38)
+                c2 = QColor(t); c2.setAlpha(16)
+            g.setColorAt(0.0, c1)
+            g.setColorAt(1.0, c2)
+            painter.fillRect(r, QBrush(g))
+            painter.restore()
+
+
+NAV_ITEMS = [("Home", "home"), ("Search", "search"), ("Now Playing", "now")]
 
 # -------------------------------------------------------------------------
 # OXYGENMUSIC MAIN WINDOW
@@ -1995,6 +7664,8 @@ class AttachedSearchWidget(QWidget):
 class OxygenMusic(QMainWindow):
     def __init__(self):
         super().__init__()
+        load_settings()
+        apply_global_style_settings()
         self.setWindowTitle("OxygenMusic — OxygenOS Spatial UI")
         self.resize(1240, 820)
         self.setMinimumSize(960, 640)
@@ -2009,21 +7680,33 @@ class OxygenMusic(QMainWindow):
 
         self.current_filepath = ""
         self.current_title = "No track loaded"
+        self.current_sub = ""
+        self.current_source_name = "OxygenMusic"
+        self._current_dur_ms = 0
+        self._workers = set()
+        self._stream_token = 0
+        self._mpris_art_uri = ""
         self.audio_worker = None
         self.stream_worker = None
+        self.cover_worker = None
         self.lyrics_worker = None
         self.lyrics_token = 0
-        self.lyrics_title = ""
+        self._lyrics_candidates = []
+        self._lyrics_active_label = ""
+        self._lyrics_offset_ms = 0
+        self._now_search_open = False
+        self._page_search_worker = None
+        self.cover_token = 0
+        self._pending_stream_meta = ("", "")
         self.audio_token = 0
         self.current_spectrum = None
-        self.lyrics_kind = None      # "synced" / "plain" once lyrics are loaded
-        self.lyrics_base = None
-        self.auto_done = False
-        self.manual_offset = False
-        self._lyrics_workers = []
-        self.is_dark_mode = True
+        self.is_dark_mode = bool(SETTINGS.get("dark", True))
+        self.init_equalizer()
+        self.init_server_state()
 
         self.init_ui()
+        self.init_bg_video()
+        self.init_dot_cursor()
         self.init_tray()
         self.init_mpris()
         self.connect_signals()
@@ -2033,16 +7716,43 @@ class OxygenMusic(QMainWindow):
         self.theme_shortcut.activated.connect(self.toggle_theme)
         self.sidebar_shortcut = QShortcut(QKeySequence("Ctrl+B"), self)
         self.sidebar_shortcut.activated.connect(self.toggle_sidebar)
-        self._offset_shortcuts = []
-        for keys, delta in (("Alt+Left", -250), ("Alt+Right", 250), ("Alt+0", None)):
-            sc = QShortcut(QKeySequence(keys), self)
-            sc.activated.connect(lambda d=delta: self.adjust_lyrics_offset(d))
-            self._offset_shortcuts.append(sc)
+        self.customize_shortcut = QShortcut(QKeySequence("Ctrl+,"), self)
+        self.customize_shortcut.activated.connect(self.open_customize)
+        self.queue_shortcut = QShortcut(QKeySequence("Ctrl+J"), self)
+        self.queue_shortcut.activated.connect(self.toggle_queue)
+        self.fullscreen_shortcut = QShortcut(QKeySequence("F11"), self)
+        self.fullscreen_shortcut.activated.connect(self.toggle_fullscreen)
+        self.quick_search_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
+        self.quick_search_shortcut.activated.connect(self.toggle_now_search)
+        self.escape_fullscreen_shortcut = QShortcut(QKeySequence("Escape"), self)
+        self.escape_fullscreen_shortcut.activated.connect(
+            lambda: (self._is_video_fullscreen or self.isFullScreen()) and self._set_video_fullscreen(False))
+        self.refresh_shortcut = QShortcut(QKeySequence("F5"), self)
+        self.refresh_shortcut.activated.connect(self.refresh_page)
 
-        # drives the animated light on every glass surface + the drifting backdrop
+        self._is_video_fullscreen = False
+        self._fs_transitioning = False
+        self._pre_fs_nav = None
+
+        self._glass_last = time.monotonic()
+        self._glass_mouse_down = False
+        self._glass_slow = 0
         self.glass_timer = QTimer(self)
         self.glass_timer.timeout.connect(self.tick_glass)
-        self.glass_timer.start(16)
+        self.apply_visualizer_settings()
+        self.apply_layout_settings()
+        self.apply_backdrop_animation()
+        self._sync_playbar_visibility()
+        if self.client:                                   # connected -> open on Home like Spotify
+            QTimer.singleShot(0, lambda: self.navigate("home", push=False))
+
+    def _keep_worker(self, w):
+        """Retain background QThread references until finished to avoid GC destruction crashes."""
+        if w is None:
+            return w
+        self._workers.add(w)
+        w.finished.connect(lambda w=w: self._workers.discard(w))
+        return w
 
     def init_ui(self):
         self.update_main_stylesheet()
@@ -2060,32 +7770,102 @@ class OxygenMusic(QMainWindow):
         content_layout.setContentsMargins(0, 0, 0, 0)
         content_layout.setSpacing(0)
 
-        # Left Sidebar Container Wrapper with fixed initial width
-        self.sidebar = FrostedGlassFrame(radius=0.0, is_dark=self.is_dark_mode)
+        # ---- Left sidebar: two rounded glass panels, iOS 27 style (navigation + "Your Library") ----
+        self.sidebar_wrap = QWidget()
+        wrap_layout = QVBoxLayout(self.sidebar_wrap)
+        wrap_layout.setContentsMargins(8, 8, 0, 8)
+        wrap_layout.setSpacing(8)
+
+        self.nav_panel = FrostedGlassFrame(radius=22.0, is_dark=self.is_dark_mode)
+        np_layout = QVBoxLayout(self.nav_panel)
+        np_layout.setContentsMargins(14, 12, 14, 10)
+        np_layout.setSpacing(6)
+        self._np_layout = np_layout
+
+        self.logo_label = BrandLogoLabel("OxygenMusic")
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.addWidget(self.logo_label, 1)
+        header_row.addStretch(0)
+        self.btn_gear = GearButton()
+        self.btn_gear.clicked.connect(self.open_customize)
+        header_row.addWidget(self.btn_gear)
+        np_layout.addLayout(header_row)
+
+        self.nav = NavList()
+        for label, key in NAV_ITEMS:
+            nav_item = QListWidgetItem(label)
+            nav_item.setData(Qt.ItemDataRole.UserRole, key)
+            nav_item.setData(Qt.ItemDataRole.UserRole + 1, label)
+            nav_item.setSizeHint(QSize(0, 38))
+            self.nav.addItem(nav_item)
+        self.nav.setFixedHeight(38 * len(NAV_ITEMS) + 4)
+        self.nav.setCurrentRow(next((i for i, (_, k) in enumerate(NAV_ITEMS) if k == "now"), 0))  # app starts on Now Playing
+        self.nav.currentItemChanged.connect(self.on_nav_changed)
+        self.style_nav()
+        np_layout.addWidget(self.nav)
+        wrap_layout.addWidget(self.nav_panel)
+
+        self.sidebar = FrostedGlassFrame(radius=22.0, is_dark=self.is_dark_mode)     # "Your Library"
         sb_layout = QVBoxLayout(self.sidebar)
-        sb_layout.setContentsMargins(18, 20, 18, 18)
-        sb_layout.setSpacing(12)
+        sb_layout.setContentsMargins(14, 14, 14, 12)
+        sb_layout.setSpacing(10)
+        self._sb_layout = sb_layout
 
-        self.logo_label = QLabel("OxygenMusic")
-        self.logo_label.setStyleSheet("font-size: 16pt; font-weight: 700; color: #eb0029; letter-spacing: -0.3px;")
-        sb_layout.addWidget(self.logo_label)
+        self.lib_title_btn = QPushButton("Your Library  ›")
+        self.lib_title_btn.setMinimumWidth(0)
+        self.lib_title_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.lib_title_btn.setToolTip("Open the full page")
+        self.lib_title_btn.setStyleSheet("QPushButton { background: transparent; border: none; font-size: 11pt; font-weight: 700;"
+                                         " text-align: left; padding: 0; } QPushButton:hover { background: transparent; border: none; }")
+        self.lib_title_btn.clicked.connect(self.open_library_page)
+        sb_layout.addWidget(self.lib_title_btn)
 
-        lib_title = QLabel("Offline Library")
-        lib_title.setStyleSheet("font-size: 8pt; font-weight: 600; color: rgba(226, 232, 240, 0.6); text-transform: uppercase;")
-        sb_layout.addWidget(lib_title)
+        self.lib_chips = ChipBar([("Playlists", "playlists"), ("Albums", "albums"), ("Artists", "artists"), ("Offline", "offline")])
+        self.lib_chips.changed.connect(lambda k: self.set_library_chip(k))
+        self.lib_chips.restyle()
+        sb_layout.addWidget(self.lib_chips)
 
         self.filter_input = QLineEdit()
-        self.filter_input.setPlaceholderText("Filter stored tracks...")
-        self.filter_input.textChanged.connect(self.filter_library)
+        self.filter_input.setMinimumWidth(0)
+        self.filter_input.setPlaceholderText("Search in Your Library")
+        self.filter_input.textChanged.connect(self.on_library_filter)
         sb_layout.addWidget(self.filter_input)
 
-        self.track_list = QListWidget()
+        self.lib_stack = QStackedWidget()
+        server_page = QWidget()
+        spl = QVBoxLayout(server_page)
+        spl.setContentsMargins(0, 0, 0, 0)
+        spl.setSpacing(4)
+        self.lib_hint = QLabel("")
+        self.lib_hint.setWordWrap(True)
+        self.lib_hint.setStyleSheet("color: rgba(150, 156, 168, 0.98); font-size: 9pt; padding: 4px 2px;")
+        self.library_list = LibraryList(self.request_cover)
+        spl.addWidget(self.lib_hint)
+        spl.addWidget(self.library_list, 1)
+
+        self.track_list = OfflineTrackList()
         self.track_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.track_list.customContextMenuRequested.connect(self.show_library_context_menu)
         self.update_library_list_style()
-        sb_layout.addWidget(self.track_list, 1)
+        self.lib_stack.addWidget(server_page)
+        self.lib_stack.addWidget(self.track_list)
+        sb_layout.addWidget(self.lib_stack, 1)
 
-        self.sidebar_container = SlidingPanel(self.sidebar, 280)
+        self.server_btn = ElidedPushButton("Connect to a server…")
+        self.server_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.server_btn.clicked.connect(self.open_server_dialog)
+        sb_layout.addWidget(self.server_btn)
+        wrap_layout.addWidget(self.sidebar, 1)
+        self.update_server_button()
+        self.set_library_chip("playlists" if self.client else "offline")
+
+        self.sidebar_container = SlidingPanel(
+            self.sidebar_wrap, 280,
+            reserve=lambda: self.queue_panel.width() if hasattr(self, "queue_panel") else 0,
+            min_content=72)
+        self.sidebar_container.opened_changed.connect(self.on_sidebar_opened_changed)
+        self.sidebar_container.width_changed.connect(self.on_sidebar_width)
         content_layout.addWidget(self.sidebar_container)
         self.sidebar_handle = SidebarResizeHandle(self.sidebar_container)
         content_layout.addWidget(self.sidebar_handle)
@@ -2093,66 +7873,368 @@ class OxygenMusic(QMainWindow):
         # Center Area with Visualizer Stage
         center_wrapper = QWidget()
         cw_layout = QVBoxLayout(center_wrapper)
-        cw_layout.setContentsMargins(0, 0, 0, 0)
+        cw_layout.setContentsMargins(0, 8, 8, 8)
         cw_layout.setSpacing(0)
+        self._cw_layout = cw_layout
+        self.main_panel = FrostedGlassFrame(radius=22.0, is_dark=self.is_dark_mode)
+        mp_layout = QVBoxLayout(self.main_panel)
+        mp_layout.setContentsMargins(0, 0, 0, 0)
+        mp_layout.setSpacing(0)
 
         self.center_stack = QStackedWidget(center_wrapper)
         self.stage = PureVisualizerStage(is_dark=self.is_dark_mode)
+        self.stage.video_tint_changed.connect(self._on_video_tint)
+        self.stage.double_clicked.connect(self.toggle_fullscreen)
+        self.stage.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.stage.customContextMenuRequested.connect(
+            lambda pt: self.show_stage_menu(self.stage.mapToGlobal(pt)))
         self.center_stack.addWidget(self.stage)
 
         overlay_container = QWidget()
+        self._overlay_container = overlay_container
         overlay_container.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        overlay_layout = QVBoxLayout(overlay_container)
-        overlay_layout.setContentsMargins(20, 22, 20, 20)
-        overlay_layout.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
 
-        self.attached_search = AttachedSearchWidget(is_dark=self.is_dark_mode)
+        self.attached_search = AttachedSearchWidget(is_dark=self.is_dark_mode, parent=overlay_container)
         self.attached_search.search_input.returnPressed.connect(self.start_online_search)
         self.attached_search.results_list.itemDoubleClicked.connect(self.stream_selected_online_track)
-        
-        overlay_layout.addWidget(self.attached_search)
-        overlay_layout.addStretch(1)
 
+        # Centered Now Playing frosted card (left: cover + title + playbar, right: synced lyrics + bottom pill)
+        self.np_card = NowPlayingGlassCard(is_dark=self.is_dark_mode, parent=overlay_container)
+        npc_main = QHBoxLayout(self.np_card)
+        npc_main.setContentsMargins(28, 22, 28, 20)
+        npc_main.setSpacing(26)
+
+        self.np_left_col = QWidget()
+        npc_l = QVBoxLayout(self.np_left_col)
+        npc_l.setContentsMargins(0, 4, 0, 4)
+        npc_l.setSpacing(12)
+        npc_l.addStretch(1)
+
+        self._np_cover_size = 240
+        self.np_cover_label = QLabel()
+        self.np_cover_label.setFixedSize(self._np_cover_size, self._np_cover_size)
+        self.np_cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        npc_l.addWidget(self.np_cover_label, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.np_title_box = QWidget()
+        tb_l = QVBoxLayout(self.np_title_box)
+        tb_l.setContentsMargins(4, 2, 4, 2)
+        tb_l.setSpacing(3)
+        self.np_title_lbl = QLabel("No track loaded")
+        self.np_title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.np_title_lbl.setStyleSheet("font-size: 16.5pt; font-weight: 800; letter-spacing: -0.4px; background: transparent;")
+        self.np_artist_lbl = QLabel("")
+        self.np_artist_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.np_artist_lbl.setStyleSheet("font-size: 10.5pt; font-weight: 500; color: rgba(232, 238, 248, 0.80); background: transparent;")
+        self.np_artist_lbl.hide()
+        tb_l.addWidget(self.np_title_lbl)
+        tb_l.addWidget(self.np_artist_lbl)
+        npc_l.addWidget(self.np_title_box)
+
+        # Frosted rounded playbar container directly beneath cover & title
+        self.np_playbar = NowPlayingPlayBar(is_dark=self.is_dark_mode)
+        nppb_l = QVBoxLayout(self.np_playbar)
+        nppb_l.setContentsMargins(16, 12, 16, 12)
+        nppb_l.setSpacing(10)
+
+        self.np_prog_widget = QWidget()
+        npg_l = QHBoxLayout(self.np_prog_widget)
+        npg_l.setContentsMargins(2, 0, 2, 0)
+        npg_l.setSpacing(10)
+        self.np_lbl_curr = QLabel("0:00")
+        self.np_lbl_total = QLabel("0:00")
+        self.np_lbl_curr.setStyleSheet("color: rgba(225, 230, 240, 0.85); font-size: 8.5pt; font-weight: 500; background: transparent;")
+        self.np_lbl_total.setStyleSheet("color: rgba(225, 230, 240, 0.85); font-size: 8.5pt; font-weight: 500; background: transparent;")
+        self.np_slider_progress = WavyProgressBar()
+        npg_l.addWidget(self.np_lbl_curr)
+        npg_l.addWidget(self.np_slider_progress, 1)
+        npg_l.addWidget(self.np_lbl_total)
+        nppb_l.addWidget(self.np_prog_widget)
+
+        np_ctrl_row = QHBoxLayout()
+        np_ctrl_row.setContentsMargins(4, 2, 4, 0)
+        np_ctrl_row.setSpacing(0)
+        self.np_btn_shuffle = ToggleIconButton("shuffle")
+        self.np_btn_prev = SkipButton(False)
+        self.np_btn_play = AnimatedPlayPauseButton(glass_pill=True)
+        self.np_btn_next = SkipButton(True)
+        self.np_btn_repeat = ToggleIconButton("repeat")
+        self.np_btn_shuffle.set_mode("on" if SETTINGS["shuffle"] else "off")
+        self.np_btn_repeat.set_mode(SETTINGS["repeat"])
+        self.np_btn_shuffle.clicked.connect(self.toggle_shuffle)
+        self.np_btn_prev.clicked.connect(self.play_previous)
+        self.np_btn_play.clicked.connect(self.toggle_playback)
+        self.np_btn_next.clicked.connect(self.play_next)
+        self.np_btn_repeat.clicked.connect(self.cycle_repeat)
+        np_ctrl_row.addWidget(self.np_btn_shuffle)
+        np_ctrl_row.addStretch(1)
+        np_ctrl_row.addWidget(self.np_btn_prev)
+        np_ctrl_row.addStretch(1)
+        np_ctrl_row.addWidget(self.np_btn_play)
+        np_ctrl_row.addStretch(1)
+        np_ctrl_row.addWidget(self.np_btn_next)
+        np_ctrl_row.addStretch(1)
+        np_ctrl_row.addWidget(self.np_btn_repeat)
+        nppb_l.addLayout(np_ctrl_row)
+
+        npc_l.addWidget(self.np_playbar)
+        npc_l.addStretch(1)
+        npc_main.addWidget(self.np_left_col)
+
+        # Right column: synchronized kinetic lyrics + bottom-right pill bar
+        self.np_right_col = QWidget()
+        npr_l = QVBoxLayout(self.np_right_col)
+        npr_l.setContentsMargins(0, 4, 0, 0)
+        npr_l.setSpacing(10)
+
+        self.lyrics_panel = LyricsPanel(is_dark=self.is_dark_mode)
+        self.lyrics_panel.seek_requested.connect(self.seek_to)
+        self.lyrics_panel.sync_line_requested.connect(self._sync_lyric_line_to_now)
+        self.lyrics_panel.nudge_offset_requested.connect(self._nudge_lyrics_offset)
+        self.lyrics_panel.reset_offset_requested.connect(lambda: self.set_lyrics_offset(0, persist=True))
+        self.lyrics_panel.search_lyrics_requested.connect(self.open_lyrics_search_dialog)
+        npr_l.addWidget(self.lyrics_panel, 1)
+
+        np_bot_row = QHBoxLayout()
+        np_bot_row.setContentsMargins(0, 0, 0, 0)
+        np_bot_row.setSpacing(8)
+        np_bot_row.addStretch(1)
+
+        self.np_sync_pill = QPushButton("⏱ Sync")
+        self.np_sync_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.np_sync_pill.setToolTip("Adjust lyrics timing offset (or right-click any lyric line to snap it to now)")
+        self.np_sync_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.np_sync_pill.setStyleSheet(
+            "QPushButton { background: rgba(255, 255, 255, 0.12); border: 1px solid rgba(255, 255, 255, 0.16); "
+            "border-radius: 15px; padding: 6px 11px; font-size: 8.6pt; font-weight: 600; color: rgba(242, 245, 252, 0.92); } "
+            "QPushButton:hover { background: rgba(255, 255, 255, 0.22); border-color: rgba(255, 255, 255, 0.30); }"
+        )
+        self.np_sync_pill.clicked.connect(self.open_lyrics_sync_menu)
+        np_bot_row.addWidget(self.np_sync_pill)
+
+        self.np_source_pill = QPushButton("♫  OxygenMusic  ▾")
+        self.np_source_pill.setMinimumWidth(0)
+        self.np_source_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.np_source_pill.setToolTip("Switch lyrics version or search online lyrics")
+        self.np_source_pill.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.np_source_pill.setStyleSheet(
+            "QPushButton { background: rgba(255, 255, 255, 0.12); border: 1px solid rgba(255, 255, 255, 0.16); "
+            "border-radius: 15px; padding: 6px 14px; font-size: 8.8pt; font-weight: 600; color: rgba(242, 245, 252, 0.92); } "
+            "QPushButton:hover { background: rgba(255, 255, 255, 0.22); border-color: rgba(255, 255, 255, 0.30); }"
+        )
+        self.np_source_pill.clicked.connect(self.open_lyrics_menu)
+        np_bot_row.addWidget(self.np_source_pill)
+
+        self.np_util_pill = QFrame()
+        self.np_util_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.np_util_pill.setStyleSheet(
+            "QFrame { background: rgba(255, 255, 255, 0.12); border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 15px; }"
+        )
+        np_util_row = QHBoxLayout(self.np_util_pill)
+        np_util_row.setContentsMargins(8, 2, 8, 2)
+        np_util_row.setSpacing(6)
+        self.np_btn_heart = HeartButton()
+        self.np_btn_heart.clicked.connect(self.toggle_like)
+        self.np_vol_icon = AnimatedVolumeIcon()
+        self.np_vol_slider = FluidVolumeSlider(85)
+        self.np_vol_slider.setFixedSize(64, 22)
+        self.np_vol_slider.valueChanged.connect(self._sync_volume_ui)
+        self.np_btn_queue = QueueButton()
+        self.np_btn_queue.clicked.connect(self.toggle_queue)
+        self.np_btn_search = ToggleIconButton("search")
+        self.np_btn_search.clicked.connect(self.toggle_now_search)
+        self.np_btn_fullscreen = ToggleIconButton("fullscreen")
+        self.np_btn_fullscreen.set_mode("on" if self.isFullScreen() else "off")
+        self.np_btn_fullscreen.clicked.connect(self.toggle_fullscreen)
+        np_util_row.addWidget(self.np_btn_heart)
+        np_util_row.addWidget(self.np_vol_icon)
+        np_util_row.addWidget(self.np_vol_slider)
+        np_util_row.addWidget(self.np_btn_search)
+        np_util_row.addWidget(self.np_btn_queue)
+        np_util_row.addWidget(self.np_btn_fullscreen)
+        np_bot_row.addWidget(self.np_util_pill)
+
+        npr_l.addLayout(np_bot_row)
+        npc_main.addWidget(self.np_right_col, 1)
+
+        self.attached_search.raise_()
 
         overlay_container.setParent(self.center_stack)
         overlay_container.setGeometry(self.center_stack.rect())
-        self.sync_ctrl = LyricsSyncControl(overlay_container)
-        self.sync_ctrl.adjust.connect(self.adjust_lyrics_offset)
-        self.sync_ctrl.reset.connect(lambda: self.adjust_lyrics_offset(None))
-        self.sync_ctrl.hide()
+        overlay_container.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        overlay_container.customContextMenuRequested.connect(
+            lambda pt: self.show_stage_menu(overlay_container.mapToGlobal(pt)))
+
+        def on_overlay_dblclick(ev):
+            pos = ev.pos()
+            if (ev.button() == Qt.MouseButton.LeftButton
+                    and not (self.attached_search.isVisible() and self.attached_search.geometry().contains(pos))
+                    and not (self.np_card.isVisible() and self.np_card.geometry().contains(pos))):
+                self.toggle_fullscreen()
+                ev.accept()
+                return
+            QWidget.mouseDoubleClickEvent(overlay_container, ev)
+        overlay_container.mouseDoubleClickEvent = on_overlay_dblclick
 
         def on_stack_resize(ev):
             overlay_container.resize(ev.size())
+            self._layout_overlay()
         self.center_stack.resizeEvent = on_stack_resize
 
-        cw_layout.addWidget(self.center_stack, 1)
+        self.pages = FadeStack()
+        self.pages.addWidget(self.center_stack)                       # now playing (visualizer)
+        self.page_prompt = ConnectPrompt(self)
+        self.page_home = HomePage(self)
+        self.page_albums = BrowsePage(self, "Albums", sort_options=[
+            ("A – Z", "name"), ("Recently added", "newest"), ("Random", "random"),
+            ("Most played", "frequent"), ("Recently played", "recent")])
+        self.page_artists = BrowsePage(self, "Artists", filterable=True)
+        self.page_playlists = BrowsePage(self, "Playlists")
+        self.page_detail = DetailPage(self)
+        self.page_search = SearchPage(self)
+        self.page_discover = self.page_home
+        for page in (self.page_prompt, self.page_home, self.page_albums, self.page_artists,
+                     self.page_playlists, self.page_detail, self.page_search):
+            self.pages.addWidget(page)
+
+        self.topbar = QWidget()
+        tb = QHBoxLayout(self.topbar)
+        tb.setContentsMargins(24, 12, 24, 4)
+        self.btn_back = QPushButton("‹")
+        self.btn_back.setFixedSize(34, 34)
+        self.btn_back.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_back.setStyleSheet("QPushButton { font-size: 16pt; padding: 0 0 3px 0; }")
+        self.btn_back.setToolTip("Back")
+        self.btn_back.clicked.connect(self.go_back)
+        self.server_search = QLineEdit()
+        self.server_search.setPlaceholderText("What do you want to play?")
+        self.server_search.setFixedWidth(360)
+        self.server_search.setStyleSheet("QLineEdit { border-radius: 18px; padding: 8px 18px; }")
+        self.server_search.returnPressed.connect(self.on_server_search)
+        tb.addWidget(self.btn_back)
+        tb.addStretch(1)
+        tb.addWidget(self.server_search)
+        self.topbar.hide()
+        mp_layout.addWidget(self.topbar)
+        mp_layout.addWidget(self.pages, 1)
+        cw_layout.addWidget(self.main_panel, 1)
         content_layout.addWidget(center_wrapper, 1)
+
+        # right-hand play queue drawer (floating iOS 27 Liquid Glass panel matching the left sidebar)
+        self.queue_wrap = QWidget()
+        qw_layout = QVBoxLayout(self.queue_wrap)
+        qw_layout.setContentsMargins(0, 8, 8, 8)
+        qw_layout.setSpacing(0)
+        self.queue_frame = FrostedGlassFrame(radius=22.0, is_dark=self.is_dark_mode)
+        qw_layout.addWidget(self.queue_frame)
+        ql = QVBoxLayout(self.queue_frame)
+        ql.setContentsMargins(16, 18, 16, 14)
+        ql.setSpacing(10)
+        qh = QHBoxLayout()
+        qtitle = QLabel("Play queue")
+        qtitle.setStyleSheet("font-size: 12pt; font-weight: 700;")
+        self.queue_count = QLabel("")
+        self.queue_count.setStyleSheet("font-size: 8.5pt; color: rgba(150, 156, 168, 0.95);")
+        btn_clear_queue = QPushButton("Clear")
+        btn_clear_queue.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_clear_queue.clicked.connect(self.clear_queue)
+        qh.addWidget(qtitle)
+        qh.addWidget(self.queue_count)
+        qh.addStretch(1)
+        qh.addWidget(btn_clear_queue)
+        ql.addLayout(qh)
+        self.queue_list = SmoothList()
+        self.queue_list.setFrameShape(QFrame.Shape.NoFrame)
+        self.queue_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.queue_list.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.queue_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.queue_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.queue_list.customContextMenuRequested.connect(self.queue_context_menu)
+        self.queue_list.itemDoubleClicked.connect(lambda it: self.play_queue_index(self.queue_list.row(it)))
+        self.queue_list.model().rowsMoved.connect(lambda *a: QTimer.singleShot(0, self.sync_queue_from_view))
+        ql.addWidget(self.queue_list, 1)
+        self.style_nav()
+        self.queue_panel = SlidingPanel(self.queue_wrap, 320, reserve=lambda: self.sidebar_container.width(), min_content=220)
+        self.queue_panel.opened_changed.connect(self.on_queue_opened_changed)
+        self.queue_panel.set_open(False, animate=False)
+        content_layout.addWidget(self.queue_panel)
+
+        # wire the browse pages
+        grids = [self.page_albums.grid, self.page_artists.grid, self.page_playlists.grid, self.page_detail.grid,
+                 self.page_search.grid_artists, self.page_search.grid_albums] + [v[1] for v in self.page_home.sections.values()]
+        for g in grids:
+            g.open_requested.connect(self.on_card_open)
+            g.play_requested.connect(self.on_card_play)
+            g.context_requested.connect(self.on_card_context)
+        self.page_albums.grid.near_end.connect(lambda: self.load_albums(False))
+        self.page_albums.sort_combo.currentIndexChanged.connect(lambda _: self.client and self.load_albums(True))
+        self.page_artists.filter_edit.textChanged.connect(self.filter_artists)
+        self.page_detail.table.play_row.connect(self._play_detail_row)
+        self.page_detail.table.context_requested.connect(self.song_menu)
+        self.page_search.table.play_row.connect(self._play_search_song_row)
+        self.page_search.table.context_requested.connect(self._search_song_menu)
+        self.page_search.offline_table.play_row.connect(self._play_offline_table_row)
+        self.page_search.offline_table.context_requested.connect(self._offline_table_menu)
+        self.page_detail.play_clicked.connect(lambda: self.detail_play())
+        self.page_detail.shuffle_clicked.connect(lambda: self.detail_play(shuffle=True))
+        self.page_detail.queue_clicked.connect(lambda: self.detail_play(enqueue=True))
+        self.page_prompt.restyle()
+        self.library_list.open_requested.connect(self.on_card_open)
+        self.library_list.play_requested.connect(self.on_card_play)
+        self.library_list.context_requested.connect(self.on_card_context)
+        self.page_home.tiles.open_requested.connect(self.on_card_open)
+        self.page_home.tiles.play_requested.connect(self.on_card_play)
         root_layout.addLayout(content_layout, 1)
 
-        # Bottom Playbar stretching edge-to-edge with strictly centered controls
-        self.playbar = FrostedGlassFrame(radius=0.0, is_dark=self.is_dark_mode)
-        pb_layout = QVBoxLayout(self.playbar)
-        pb_layout.setContentsMargins(24, 12, 24, 14)
-        pb_layout.setSpacing(8)
+        # Bottom floating iOS 27 Liquid Glass Playbar dock
+        pb_wrap = QWidget()
+        self._pb_wrap = pb_wrap
+        pb_wrap_layout = QVBoxLayout(pb_wrap)
+        pb_wrap_layout.setContentsMargins(8, 0, 8, 8)
+        pb_wrap_layout.setSpacing(0)
 
-        prog_layout = QHBoxLayout()
+        self.playbar = FrostedGlassFrame(radius=22.0, is_dark=self.is_dark_mode)
+        pb_layout = QVBoxLayout(self.playbar)
+        pb_layout.setContentsMargins(22, 10, 22, 12)
+        pb_layout.setSpacing(6)
+
+        self.prog_widget = QWidget()
+        prog_layout = QHBoxLayout(self.prog_widget)
+        prog_layout.setContentsMargins(0, 0, 0, 0)
+        prog_layout.setSpacing(10)
         self.lbl_time_curr, self.lbl_time_total = QLabel("0:00"), QLabel("0:00")
-        self.lbl_time_curr.setStyleSheet("color: rgba(150, 150, 150, 0.8); font-size: 8.5pt;")
-        self.lbl_time_total.setStyleSheet("color: rgba(150, 150, 150, 0.8); font-size: 8.5pt;")
+        self.lbl_time_curr.setStyleSheet("color: rgba(165, 172, 184, 0.85); font-size: 8.5pt; font-weight: 500;")
+        self.lbl_time_total.setStyleSheet("color: rgba(165, 172, 184, 0.85); font-size: 8.5pt; font-weight: 500;")
         self.slider_progress = Fluid120HzProgressBar()
         prog_layout.addWidget(self.lbl_time_curr)
         prog_layout.addWidget(self.slider_progress, 1)
         prog_layout.addWidget(self.lbl_time_total)
-        pb_layout.addLayout(prog_layout)
+        pb_layout.addWidget(self.prog_widget)
 
-        SIDE_W = 300  # left and right zones share the same width -> middle is dead-centre
+        SIDE_W = 280  # left and right zones share the same width -> middle is centered cleanly
         ctrl_layout = QHBoxLayout()
         ctrl_layout.setContentsMargins(0, 0, 0, 0)
         ctrl_layout.setSpacing(0)
 
+        self.left_zone = QWidget()
+        self.left_zone.setFixedWidth(SIDE_W)
+        lz = QHBoxLayout(self.left_zone)
+        lz.setContentsMargins(0, 0, 0, 0)
+        lz.setSpacing(12)
+        self.cover_label = ClickableLabel()
+        self.cover_label.setFixedSize(50, 50)
+        self.cover_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cover_label.setToolTip("Open Now Playing")
+        self.cover_label.clicked.connect(lambda: self.navigate("now"))
         self.track_info_label = QLabel("No track loaded")
-        self.track_info_label.setFixedWidth(SIDE_W)
-        ctrl_layout.addWidget(self.track_info_label, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.track_info_label.setFixedWidth(SIDE_W - 50 - 12 - 34)
+        self.btn_heart = HeartButton()
+        self.btn_heart.clicked.connect(self.toggle_like)
+        lz.addWidget(self.cover_label)
+        lz.addWidget(self.track_info_label, 1)
+        lz.addWidget(self.btn_heart)
+        ctrl_layout.addWidget(self.left_zone, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.set_now_cover(None)
 
         ctrl_layout.addStretch(1)
         center_controls_widget = QWidget()
@@ -2162,137 +8244,2422 @@ class OxygenMusic(QMainWindow):
         cc_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
         self.btn_prev, self.btn_play, self.btn_next = SkipButton(False), AnimatedPlayPauseButton(), SkipButton(True)
+        self.btn_shuffle, self.btn_repeat = ToggleIconButton("shuffle"), ToggleIconButton("repeat")
+        self.btn_fullscreen = ToggleIconButton("fullscreen")
+        self.btn_shuffle.set_mode("on" if SETTINGS["shuffle"] else "off")
+        self.btn_repeat.set_mode(SETTINGS["repeat"])
+        self.btn_fullscreen.set_mode("on" if self.isFullScreen() else "off")
+        self.btn_shuffle.clicked.connect(self.toggle_shuffle)
+        self.btn_repeat.clicked.connect(self.cycle_repeat)
+        self.btn_fullscreen.clicked.connect(self.toggle_fullscreen)
         self.btn_prev.clicked.connect(self.play_previous)
         self.btn_play.clicked.connect(self.toggle_playback)
         self.btn_next.clicked.connect(self.play_next)
+        cc_layout.addWidget(self.btn_shuffle, 0, Qt.AlignmentFlag.AlignCenter)
         cc_layout.addWidget(self.btn_prev, 0, Qt.AlignmentFlag.AlignCenter)
         cc_layout.addWidget(self.btn_play, 0, Qt.AlignmentFlag.AlignCenter)
         cc_layout.addWidget(self.btn_next, 0, Qt.AlignmentFlag.AlignCenter)
+        cc_layout.addWidget(self.btn_repeat, 0, Qt.AlignmentFlag.AlignCenter)
+        cc_layout.addWidget(self.btn_fullscreen, 0, Qt.AlignmentFlag.AlignCenter)
         ctrl_layout.addWidget(center_controls_widget, 0, Qt.AlignmentFlag.AlignCenter)
         ctrl_layout.addStretch(1)
 
         vol_widget = QWidget()
+        self.vol_widget = vol_widget
         vol_widget.setFixedWidth(SIDE_W)
         vw_layout = QHBoxLayout(vol_widget)
         vw_layout.setContentsMargins(0, 0, 0, 0)
         vw_layout.setSpacing(8)
         self.vol_icon = AnimatedVolumeIcon()
-        self.vol_slider = QSlider(Qt.Orientation.Horizontal)
-        self.vol_slider.setRange(0, 100)
-        self.vol_slider.setValue(85)
-        self.vol_slider.setFixedWidth(90)
-        self.vol_slider.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.vol_slider.valueChanged.connect(lambda v: (self.audio_output.setVolume(v / 100.0), self.vol_icon.set_volume_level(v)))
+        self.vol_slider = FluidVolumeSlider(85)
+        self.vol_slider.valueChanged.connect(self._sync_volume_ui)
+        self.btn_queue_toggle = QueueButton()
+        self.btn_queue_toggle.clicked.connect(self.toggle_queue)
         vw_layout.addStretch(1)
+        vw_layout.addWidget(self.btn_queue_toggle)
         vw_layout.addWidget(self.vol_icon)
         vw_layout.addWidget(self.vol_slider)
 
+        for keep in (self.left_zone, vol_widget):
+            sp = keep.sizePolicy()
+            sp.setRetainSizeWhenHidden(True)
+            keep.setSizePolicy(sp)
         ctrl_layout.addWidget(vol_widget, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         pb_layout.addLayout(ctrl_layout)
-        root_layout.addWidget(self.playbar)
+        pb_wrap_layout.addWidget(self.playbar)
+        root_layout.addWidget(pb_wrap)
+
+    def _layout_overlay(self):
+        if not hasattr(self, "_overlay_container") or not hasattr(self, "np_card"):
+            return
+        w = self._overlay_container.width()
+        h = self._overlay_container.height()
+        if w <= 20 or h <= 20:
+            return
+        fs = getattr(self, "_is_video_fullscreen", False)
+        sw = max(220, min(580, w - 48))
+        self.attached_search.setFixedWidth(sw)
+        self.attached_search.adjustSize()
+        self.attached_search.move(max(12, (w - sw) // 2), 14)
+
+        search_vis = self.attached_search.isVisible() and not fs
+        top_y = 74 if search_vis else (18 if fs else 16)
+        bot_pad = max(34, min(52, int(h * 0.068))) if self.stage.show_bars else 18
+        avail_h = max(260, h - top_y - bot_pad)
+
+        wide = (w >= 620)
+        self.np_right_col.setVisible(wide)
+        if wide:
+            margin_x = max(14, min(30, int(w * 0.02)))
+            cw = max(560, w - 2 * margin_x)
+            left_w = max(330, min(510, int(cw * 0.45)))
+            self.np_left_col.setFixedWidth(left_w)
+            self.np_left_col.setMaximumWidth(left_w)
+            cov_max_w = max(180, left_w - 8)
+            cov_max_h = max(170, min(avail_h - 165, 435))
+        else:
+            cw = max(290, min(420, w - 28))
+            self.np_left_col.setFixedWidth(cw - 36)
+            cov_max_w = max(140, cw - 44)
+            cov_max_h = max(130, min(avail_h - 190, 260))
+
+        show_cov = bool(SETTINGS.get("show_center_cover", True))
+        self.np_cover_label.setVisible(show_cov)
+        if show_cov and (cov_max_w != getattr(self, "_np_cov_max_w", 0) or cov_max_h != getattr(self, "_np_cov_max_h", 0)):
+            self._np_cov_max_w = cov_max_w
+            self._np_cov_max_h = cov_max_h
+            self._np_cover_size = min(cov_max_w, cov_max_h)
+            self.refresh_cover_label()
+
+        ch = avail_h if wide else min(avail_h, self.np_card.sizeHint().height())
+        cx = max(12, (w - cw) // 2)
+        cy = top_y + (0 if wide else max(0, (avail_h - ch) // 2))
+        self.np_card.setFixedSize(cw, ch)
+        self.np_card.setGeometry(cx, cy, cw, ch)
+        self.set_display_title(self.current_title, self.current_sub)
+        self.attached_search.raise_()
+
+    def toggle_now_search(self):
+        self._now_search_open = not bool(getattr(self, "_now_search_open", False))
+        if hasattr(self, "np_btn_search"):
+            self.np_btn_search.set_mode("on" if self._now_search_open else "off")
+        if self._now_search_open and (self.current_nav[0] if self.current_nav else "now") != "now":
+            self.navigate("now")
+        self._sync_playbar_visibility()
+        if self._now_search_open:
+            QTimer.singleShot(20, self.attached_search.search_input.setFocus)
+
+    def _sync_playbar_visibility(self):
+        fs = getattr(self, "_is_video_fullscreen", False)
+        is_now = (self.current_nav[0] if self.current_nav else "now") == "now"
+        if fs or is_now:
+            self._pb_wrap.hide()
+            self._overlay_container.show()
+            self.np_card.show()
+            show_qs = bool(getattr(self, "_now_search_open", False)) and not fs
+            self.attached_search.setVisible(show_qs)
+            self.stage.cover_in_card = True
+            QTimer.singleShot(0, self._layout_overlay)
+        else:
+            self._pb_wrap.show()
+            self._overlay_container.show()
+            self.attached_search.setVisible(False)
+            self.stage.cover_in_card = True
+
+    def _sync_pos_ui(self, pos: int):
+        txt = self.fmt(pos)
+        self.lbl_time_curr.setText(txt)
+        self.slider_progress.sync_hardware_pos(pos)
+        if hasattr(self, "np_lbl_curr"):
+            self.np_lbl_curr.setText(txt)
+            self.np_slider_progress.sync_hardware_pos(pos)
+            dur = getattr(self, "_current_dur_ms", 0)
+            if dur > 0:
+                rem = max(0, dur - int(pos))
+                self.np_lbl_total.setText(f"-{self.fmt(rem)}")
+        if hasattr(self, "lyrics_panel"):
+            self.lyrics_panel.sync_pos(pos)
+        self.stage.sync_to_timestamp(pos)
+        if hasattr(self, "mpris_bridge") and self.mpris_bridge is not None:
+            self.mpris_bridge.set_position_us(int(max(0, pos)) * 1000)
+
+    def _sync_dur_ui(self, dur: int):
+        self._current_dur_ms = max(0, int(dur))
+        txt = self.fmt(dur)
+        self.slider_progress.set_duration(dur)
+        self.lbl_time_total.setText(txt)
+        if hasattr(self, "np_slider_progress"):
+            self.np_slider_progress.set_duration(dur)
+            pos = self.player.position() if hasattr(self, "player") else 0
+            rem = max(0, self._current_dur_ms - int(pos))
+            self.np_lbl_total.setText(f"-{self.fmt(rem)}" if self._current_dur_ms > 0 else "0:00")
+        if hasattr(self, "mpris_bridge") and self.mpris_bridge is not None:
+            self.mpris_bridge.push_state(length_us=int(self._current_dur_ms) * 1000)
+
+    def seek_to(self, pos: int):
+        self.player.setPosition(pos)
+        self._sync_pos_ui(pos)
+        if hasattr(self, "mpris_bridge") and self.mpris_bridge is not None:
+            self.mpris_bridge.emit_seeked(int(max(0, pos)) * 1000)
+
+    def _reset_track_progress(self):
+        self._current_dur_ms = 0
+        self.stage.set_spectrum(None)
+        self.stage.sync_to_timestamp(0)
+        for sl in (self.slider_progress, getattr(self, "np_slider_progress", None)):
+            if sl is not None:
+                sl.target_pos_ms = 0.0
+                sl.render_pos_ms = 0.0
+                sl.update()
+        self.lbl_time_curr.setText("0:00")
+        self.lbl_time_total.setText("0:00")
+        if hasattr(self, "np_lbl_curr"):
+            self.np_lbl_curr.setText("0:00")
+            self.np_lbl_total.setText("0:00")
+
+    def _sync_volume_ui(self, v: int):
+        v = max(0, min(100, int(v)))
+        self.audio_output.setVolume(v / 100.0)
+        self.vol_icon.set_volume_level(v)
+        if hasattr(self, "np_vol_icon"):
+            self.np_vol_icon.set_volume_level(v)
+        for sl in (self.vol_slider, getattr(self, "np_vol_slider", None)):
+            if sl is not None and sl.value() != v:
+                sl.blockSignals(True)
+                sl._val = v
+                sl._ensure_timer()
+                sl.blockSignals(False)
+        if hasattr(self, "mpris_bridge") and self.mpris_bridge is not None:
+            self.mpris_bridge.push_state(volume=float(v) / 100.0)
+
+    def _sync_heart_ui(self, liked: bool, animate: bool = False):
+        self.btn_heart.set_liked(liked, animate=animate)
+        if hasattr(self, "np_btn_heart"):
+            self.np_btn_heart.set_liked(liked, animate=animate)
+
+    def _sync_heart_enabled(self, enabled: bool):
+        self.btn_heart.setEnabled(enabled)
+        if hasattr(self, "np_btn_heart"):
+            self.np_btn_heart.setEnabled(enabled)
+
+    def fetch_song_cover(self, source: str = "", image_url: str = ""):
+        self.cover_token += 1
+        token = self.cover_token
+        w = CoverArtWorker(source, token, image_url=image_url)
+        w.ready.connect(self._on_song_cover_ready)
+        self._keep_worker(w)
+        self.cover_worker = w
+        w.start()
+
+    def _on_song_cover_ready(self, img, token: int):
+        if token != self.cover_token or img is None:
+            return
+        pm = QPixmap.fromImage(img)
+        if not pm.isNull():
+            self.set_now_cover(pm)
+
+    def _lyrics_track_key(self) -> str:
+        if self.current_filepath:
+            return self.current_filepath
+        sid = self.current_song_id()
+        if sid:
+            return f"server:{sid}"
+        return getattr(self, "_stream_page_url", "") or getattr(self, "current_source", "") or self.current_title
+
+    def set_lyrics_offset(self, offset_ms: int, persist: bool = True):
+        offset_ms = max(-180000, min(180000, int(offset_ms)))
+        self._lyrics_offset_ms = offset_ms
+        if hasattr(self, "lyrics_panel"):
+            self.lyrics_panel.set_offset(offset_ms)
+        if hasattr(self, "np_sync_pill"):
+            self.np_sync_pill.setText("⏱ Sync" if offset_ms == 0 else f"⏱ {offset_ms / 1000.0:+.1f}s")
+        if persist:
+            set_lyrics_offset(self._lyrics_track_key(), offset_ms)
+
+    def _nudge_lyrics_offset(self, delta_ms: int):
+        cur = int(getattr(self, "_lyrics_offset_ms", 0))
+        self.set_lyrics_offset(cur + int(delta_ms), persist=True)
+
+    def _sync_lyric_line_to_now(self, line_ts_ms: int):
+        pos = self.player.position() if hasattr(self, "player") else 0
+        self.set_lyrics_offset(int(pos) - int(line_ts_ms), persist=True)
+        self.toast(f"Lyrics synced ({self._lyrics_offset_ms / 1000.0:+.1f}s)", 1600)
+
+    def open_lyrics_sync_menu(self):
+        menu = QMenu(self)
+        menu.addAction("Earlier (-5.0s)", lambda: self._nudge_lyrics_offset(-5000))
+        menu.addAction("Earlier (-2.0s)", lambda: self._nudge_lyrics_offset(-2000))
+        menu.addAction("Earlier (-0.5s)", lambda: self._nudge_lyrics_offset(-500))
+        menu.addSeparator()
+        menu.addAction("Later (+0.5s)", lambda: self._nudge_lyrics_offset(500))
+        menu.addAction("Later (+2.0s)", lambda: self._nudge_lyrics_offset(2000))
+        menu.addAction("Later (+5.0s)", lambda: self._nudge_lyrics_offset(5000))
+        menu.addSeparator()
+        menu.addAction("Reset offset (0.0s)", lambda: self.set_lyrics_offset(0, persist=True))
+        menu.addSeparator()
+        hint = menu.addAction("Tip: Right-click any lyric line to snap it to now")
+        hint.setEnabled(False)
+        menu.exec(self.np_sync_pill.mapToGlobal(QPoint(0, -menu.sizeHint().height())))
+
+    def fetch_lyrics_for_track(self, title: str, artist: str = "", source: str = "", duration_ms: int = 0,
+                               source_label: str = "", raw_title: str = "", page_url: str = ""):
+        if source_label:
+            self.current_source_name = source_label
+        self._lyrics_candidates = []
+        self._lyrics_active_label = ""
+        saved_off = get_lyrics_offset(self._lyrics_track_key())
+        self.set_lyrics_offset(saved_off, persist=False)
+        self.lyrics_token += 1
+        tok = self.lyrics_token
+        if hasattr(self, "lyrics_panel"):
+            self.lyrics_panel.set_loading(title)
+        w = LyricsWorker(title, artist, source_uri=source, duration_ms=duration_ms,
+                         token=tok, raw_title=raw_title or title, page_url=page_url)
+        w.ready.connect(self._on_lyrics_ready)
+        self._keep_worker(w)
+        self.lyrics_worker = w
+        w.start()
+
+    def _on_lyrics_ready(self, token: int, synced, plain: str, _via: str, candidates: list = None):
+        if token != self.lyrics_token or not hasattr(self, "lyrics_panel"):
+            return
+        self._lyrics_candidates = list(candidates or [])
+        if self._lyrics_candidates:
+            self._lyrics_active_label = self._lyrics_candidates[0].get("label", "")
+        reason = "Funk / Instrumental track — No lyrics" if _via == "__FUNK_NO_LYRICS__" else ""
+        self.lyrics_panel.set_lyrics(synced, plain, empty_reason=reason)
+        if hasattr(self, "player"):
+            self.lyrics_panel.sync_pos(self.player.position())
+        self._maybe_auto_silence_offset()
+
+    def _maybe_auto_silence_offset(self):
+        """For Lyric/Music Videos with leading silence before the audio wave, auto-align studio LRC offset."""
+        if getattr(self, "_lyrics_offset_ms", 0) != 0:
+            return
+        if not self._lyrics_candidates or self.current_spectrum is None or not getattr(self.lyrics_panel, "synced", None):
+            return
+        cand_dur = int(self._lyrics_candidates[0].get("duration_s") or 0)
+        file_dur_ms = int(getattr(self, "_current_dur_ms", 0) or (len(self.current_spectrum) * 40))
+        if cand_dur <= 0 or file_dur_ms <= (cand_dur + 2) * 1000:
+            return
+        spec = self.current_spectrum
+        # Find first frame (40ms step) where music energy rises clearly above intro silence
+        energies = np.mean(spec, axis=1)
+        onset_idx = 0
+        for i, e in enumerate(energies[:750]):  # up to 30s
+            if e >= 0.055:
+                onset_idx = i
+                break
+        silence_ms = onset_idx * 40
+        if silence_ms >= 1500:
+            diff_ms = file_dur_ms - cand_dur * 1000
+            est_ms = min(silence_ms, diff_ms) if diff_ms > 0 else silence_ms
+            if est_ms >= 1500:
+                self.set_lyrics_offset(int(round(est_ms / 250.0) * 250), persist=False)
+
+    def _apply_lyrics_candidate(self, cand: dict, save_sidecar: bool = True):
+        if not cand or not hasattr(self, "lyrics_panel"):
+            return
+        self._lyrics_active_label = cand.get("label", "")
+        if cand not in self._lyrics_candidates:
+            self._lyrics_candidates.insert(0, cand)
+        self.lyrics_panel.set_lyrics(cand.get("synced") or [], cand.get("plain") or "")
+        if hasattr(self, "player"):
+            self.lyrics_panel.sync_pos(self.player.position())
+        if save_sidecar and self.current_filepath and os.path.exists(self.current_filepath):
+            content = (cand.get("raw_lrc") or cand.get("plain") or "").strip()
+            if content:
+                try:
+                    lrc_path = os.path.splitext(self.current_filepath)[0] + ".lrc"
+                    Path(lrc_path).write_text(content, encoding="utf-8")
+                except Exception:
+                    pass
+
+    def open_lyrics_search_dialog(self):
+        dlg = LyricsSearchDialog(self, title=self.current_title if self.current_title != "No track loaded" else "",
+                                 artist=self.current_sub or "", candidates=self._lyrics_candidates)
+        dlg.picked.connect(lambda c: self._apply_lyrics_candidate(c, save_sidecar=True))
+        dlg.exec()
+
+    def open_lyrics_menu(self):
+        menu = QMenu(self)
+        menu.addAction("Search Online Lyrics…", self.open_lyrics_search_dialog)
+        if self._lyrics_candidates:
+            menu.addSeparator()
+            for cand in self._lyrics_candidates[:8]:
+                lbl = cand.get("label", "Lyrics")
+                act = menu.addAction(lbl)
+                act.setCheckable(True)
+                act.setChecked(lbl == self._lyrics_active_label)
+                act.triggered.connect(lambda _=False, c=cand: self._apply_lyrics_candidate(c, save_sidecar=True))
+        menu.exec(self.np_source_pill.mapToGlobal(QPoint(0, -menu.sizeHint().height())))
 
     def toggle_sidebar(self):
         self.sidebar_container.toggle()
 
+    def _sync_layout_checkbox(self, key, value):
+        dlg = getattr(self, "_customize", None)
+        cb = getattr(dlg, "layout_checks", {}).get(key) if dlg is not None else None
+        if cb is not None:
+            cb.blockSignals(True)
+            cb.setChecked(bool(value))
+            cb.blockSignals(False)
+
+    def on_sidebar_opened_changed(self, opened):
+        SETTINGS["show_sidebar"] = bool(opened)         # dragging / animating can never leave this stale
+        save_settings()
+        self._sync_layout_checkbox("show_sidebar", opened)
+
+    def on_queue_opened_changed(self, opened):
+        SETTINGS["show_queue"] = bool(opened)
+        save_settings()
+        for btn in (getattr(self, "btn_queue_toggle", None), getattr(self, "np_btn_queue", None)):
+            if btn is not None:
+                btn.set_lit(bool(opened))
+        self._sync_layout_checkbox("show_queue", opened)
+
     def tick_glass(self):
-        global GLASS_PHASE
-        GLASS_PHASE += 0.02
+        GLASS_LIGHT[2] = False
+        if GLASS_RIPPLES:
+            GLASS_RIPPLES.clear()
         self.backdrop.update()
 
     def update_library_list_style(self):
-        if self.is_dark_mode:
-            bg_list, border_list = "rgba(0, 0, 0, 0.22)", "rgba(255, 255, 255, 0.10)"
-            hover_bg, hover_bd = "rgba(255, 255, 255, 0.07)", "rgba(255, 255, 255, 0.12)"
-            sel_fg = "#ffffff"
-        else:
-            bg_list, border_list = "rgba(255, 255, 255, 0.34)", "rgba(0, 0, 0, 0.06)"
-            hover_bg, hover_bd = "rgba(255, 255, 255, 0.26)", "rgba(0, 0, 0, 0.06)"
-            sel_fg = "#ffffff"
-        self.track_list.setStyleSheet(f"""
-            QListWidget {{
-                background: {bg_list};
-                border: 1px solid {border_list};
-                border-radius: 16px;
-                font-size: 10pt;
-                outline: none;
-                padding: 4px;
-            }}
-            QListWidget::item {{
-                padding: 10px 12px;
-                border-radius: 12px;
-                margin: 1px 2px;
-                border: 1px solid transparent;
-            }}
-            QListWidget::item:hover {{
-                background: {hover_bg};
-                border: 1px solid {hover_bd};
-            }}
-            QListWidget::item:selected {{
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                    stop:0 rgba(255, 85, 120, 0.62), stop:1 rgba(235, 0, 41, 0.38));
-                border: 1px solid rgba(255, 255, 255, 0.30);
-                color: {sel_fg};
-            }}
-            QScrollBar:vertical {{
-                background: transparent;
-                width: 6px;
-                margin: 4px;
-                border-radius: 3px;
-            }}
-            QScrollBar::handle:vertical {{
-                background: rgba(150, 150, 150, 0.3);
-                border-radius: 3px;
-            }}
-        """)
+        if not hasattr(self, "track_list"):
+            return
+        self.track_list.viewport().update()
+        if hasattr(self, "filter_input"):
+            if self.is_dark_mode:
+                self.filter_input.setStyleSheet(
+                    f"QLineEdit {{ background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.09); "
+                    f"border-radius: 16px; padding: 7px 14px; color: #f8fafc; font-size: 9.5pt; }}"
+                    f"QLineEdit:focus {{ background: rgba(255, 255, 255, 0.12); border: 1px solid {accent_rgba(0.55)}; }}"
+                )
+            else:
+                self.filter_input.setStyleSheet(
+                    f"QLineEdit {{ background: rgba(0, 0, 0, 0.06); border: 1px solid rgba(0, 0, 0, 0.06); "
+                    f"border-radius: 16px; padding: 7px 14px; color: #1d1d1f; font-size: 9.5pt; }}"
+                    f"QLineEdit:focus {{ background: rgba(255, 255, 255, 0.92); border: 1px solid {accent_hex()}; }}"
+                )
 
     def update_main_stylesheet(self):
+        fam = FONT_FAMILY
         if self.is_dark_mode:
-            self.setStyleSheet("""
-                QMainWindow { background-color: #060709; }
-                QWidget#rootCanvas { background-color: #060709; }
-                QWidget { color: #e2e8f0; font-family: '-apple-system', 'SF Pro Text', sans-serif; }
-                QLineEdit { background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 12px; padding: 8px 12px; color: #ffffff; }
-                QLineEdit:focus { border: 1.5px solid rgba(235, 0, 41, 0.6); }
-                QPushButton { background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 10px; padding: 7px 14px; font-weight: 500; }
-                QPushButton:hover { background: rgba(235, 0, 41, 0.2); border: 1px solid rgba(235, 0, 41, 0.6); }
+            self.setStyleSheet(f"""
+                QMainWindow {{ background-color: #07080d; }}
+                QWidget#rootCanvas {{ background-color: #07080d; }}
+                QWidget {{ color: #f1f5f9; font-family: '{fam}', 'SF Pro Text', sans-serif; }}
+                QDialog {{ background-color: #11131a; border-radius: 20px; }}
+                QLineEdit {{ background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 16px; padding: 8px 14px; color: #ffffff; }}
+                QLineEdit:focus {{ border: 1.2px solid {accent_rgba(0.65)}; background: rgba(255, 255, 255, 0.12); }}
+                QPushButton {{ background: rgba(255, 255, 255, 0.10); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 16px; padding: 7px 15px; font-weight: 600; }}
+                QPushButton:hover {{ background: rgba(255, 255, 255, 0.18); border: 1px solid rgba(255, 255, 255, 0.16); }}
+                QPushButton:disabled {{ color: rgba(226, 232, 240, 0.35); }}
+                QMenu {{ background: rgba(24, 26, 34, 0.96); border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 16px; padding: 8px; }}
+                QMenu::item {{ padding: 8px 22px; border-radius: 10px; }}
+                QMenu::item:selected {{ background: {accent_rgba(0.38)}; }}
+                QMenu::separator {{ height: 1px; background: rgba(255, 255, 255, 0.10); margin: 5px 8px; }}
+                QTabWidget::pane {{ border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 12px; top: -1px; }}
+                QTabBar::tab {{ background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.08); padding: 7px 16px; border-top-left-radius: 12px; border-top-right-radius: 12px; margin-right: 2px; }}
+                QTabBar::tab:selected {{ background: {accent_rgba(0.32)}; }}
+                QComboBox, QFontComboBox {{ background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 10px; padding: 5px 10px; }}
+                QComboBox QAbstractItemView {{ background: #14161c; selection-background-color: {accent_rgba(0.45)}; border: 1px solid rgba(255, 255, 255, 0.12); }}
+                QCheckBox {{ spacing: 8px; }}
+                QListWidget {{ background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 14px; }}
+                QSlider::groove:horizontal {{ height: 5px; background: rgba(255, 255, 255, 0.18); border-radius: 2px; }}
+                QSlider::sub-page:horizontal {{ background: {accent_hex()}; border-radius: 2px; }}
+                QSlider::handle:horizontal {{ background: #ffffff; width: 16px; height: 16px; margin: -6px 0; border-radius: 8px; border: none; }}
+                QSlider::groove:vertical {{ width: 5px; background: rgba(255, 255, 255, 0.18); border-radius: 2px; }}
+                QSlider::handle:vertical {{ background: #ffffff; width: 16px; height: 16px; margin: 0 -6px; border-radius: 8px; border: none; }}
             """)
         else:
-            self.setStyleSheet("""
-                QMainWindow { background-color: #e9edf2; }
-                QWidget#rootCanvas { background-color: #e9edf2; }
-                QWidget { color: #1d1d1f; font-family: '-apple-system', 'SF Pro Text', sans-serif; }
-                QLineEdit { background: rgba(255, 255, 255, 0.52); border: 1px solid rgba(0, 0, 0, 0.08); border-radius: 12px; padding: 8px 12px; color: #1d1d1f; }
-                QLineEdit:focus { border: 1.5px solid #eb0029; }
-                QPushButton { background: rgba(255, 255, 255, 0.48); border: 1px solid rgba(0, 0, 0, 0.07); border-radius: 10px; padding: 7px 14px; font-weight: 500; }
-                QPushButton:hover { background: rgba(255, 255, 255, 0.68); border: 1px solid rgba(235, 0, 41, 0.35); color: #9d1730; }
+            self.setStyleSheet(f"""
+                QMainWindow {{ background-color: #f2f4f8; }}
+                QWidget#rootCanvas {{ background-color: #f2f4f8; }}
+                QWidget {{ color: #1d1d1f; font-family: '{fam}', 'SF Pro Text', sans-serif; }}
+                QDialog {{ background-color: #f5f5f7; border-radius: 20px; }}
+                QLineEdit {{ background: rgba(255, 255, 255, 0.85); border: 1px solid rgba(0, 0, 0, 0.08); border-radius: 16px; padding: 8px 14px; color: #1d1d1f; }}
+                QLineEdit:focus {{ border: 1.2px solid {accent_hex()}; background: #ffffff; }}
+                QPushButton {{ background: rgba(255, 255, 255, 0.72); border: 1px solid rgba(0, 0, 0, 0.06); border-radius: 16px; padding: 7px 15px; font-weight: 600; }}
+                QPushButton:hover {{ background: #ffffff; border: 1px solid {accent_rgba(0.4)}; color: {accent_hex()}; }}
+                QPushButton:disabled {{ color: rgba(29, 29, 31, 0.35); }}
+                QMenu {{ background: rgba(255, 255, 255, 0.96); border: 1px solid rgba(0, 0, 0, 0.10); border-radius: 16px; padding: 8px; }}
+                QMenu::item {{ padding: 8px 22px; border-radius: 10px; }}
+                QMenu::item:selected {{ background: {accent_rgba(0.16)}; }}
+                QMenu::separator {{ height: 1px; background: rgba(0, 0, 0, 0.08); margin: 5px 8px; }}
+                QTabWidget::pane {{ border: 1px solid rgba(0, 0, 0, 0.08); border-radius: 12px; top: -1px; }}
+                QTabBar::tab {{ background: rgba(255, 255, 255, 0.65); border: 1px solid rgba(0, 0, 0, 0.08); padding: 7px 16px; border-top-left-radius: 12px; border-top-right-radius: 12px; margin-right: 2px; }}
+                QTabBar::tab:selected {{ background: {accent_rgba(0.18)}; }}
+                QComboBox, QFontComboBox {{ background: rgba(255, 255, 255, 0.88); border: 1px solid rgba(0, 0, 0, 0.10); border-radius: 10px; padding: 5px 10px; }}
+                QComboBox QAbstractItemView {{ background: #ffffff; selection-background-color: {accent_rgba(0.25)}; border: 1px solid rgba(0, 0, 0, 0.10); }}
+                QCheckBox {{ spacing: 8px; }}
+                QListWidget {{ background: rgba(255, 255, 255, 0.72); border: 1px solid rgba(0, 0, 0, 0.08); border-radius: 14px; }}
+                QSlider::groove:horizontal {{ height: 4px; background: rgba(0, 0, 0, 0.14); border-radius: 2px; }}
+                QSlider::sub-page:horizontal {{ background: {accent_hex()}; border-radius: 2px; }}
+                QSlider::handle:horizontal {{ background: #ffffff; border: 1px solid rgba(0, 0, 0, 0.20); width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; }}
+                QSlider::groove:vertical {{ width: 4px; background: rgba(0, 0, 0, 0.14); border-radius: 2px; }}
+                QSlider::handle:vertical {{ background: #ffffff; border: 1px solid rgba(0, 0, 0, 0.20); width: 14px; height: 14px; margin: 0 -5px; border-radius: 7px; }}
             """)
 
     def toggle_theme(self):
-        self.is_dark_mode = not self.is_dark_mode
+        self.set_dark_mode(not self.is_dark_mode)
+
+    def set_dark_mode(self, dark: bool):
+        self.is_dark_mode = bool(dark)
+        SETTINGS["dark"] = self.is_dark_mode
+        save_settings()
+        self.restyle_all()
+
+    def restyle_all(self):
+        """Re-apply theme, accent color and font everywhere."""
         self.update_main_stylesheet()
-        self.sidebar.is_dark = self.is_dark_mode
-        self.sidebar.update()
-        self.playbar.is_dark = self.is_dark_mode
-        self.playbar.update()
+        for frame in (self.nav_panel, self.sidebar, self.main_panel, self.playbar, self.queue_frame, self.np_card, self.np_playbar):
+            frame.is_dark = self.is_dark_mode
+            frame.update()
+        self.lyrics_panel.is_dark = self.is_dark_mode
+        self.lyrics_panel.update()
+        pill_bg = "rgba(255, 255, 255, 0.12)" if self.is_dark_mode else "rgba(0, 0, 0, 0.08)"
+        pill_hov = "rgba(255, 255, 255, 0.22)" if self.is_dark_mode else "rgba(0, 0, 0, 0.14)"
+        pill_bd = "rgba(255, 255, 255, 0.16)" if self.is_dark_mode else "rgba(0, 0, 0, 0.12)"
+        pill_fg = "rgba(242, 245, 252, 0.92)" if self.is_dark_mode else "rgba(25, 28, 36, 0.92)"
+        pill_style = (
+            f"QPushButton {{ background: {pill_bg}; border: 1px solid {pill_bd}; border-radius: 15px; "
+            f"padding: 6px 13px; font-size: 8.7pt; font-weight: 600; color: {pill_fg}; }} "
+            f"QPushButton:hover {{ background: {pill_hov}; border-color: {pill_bd}; }}"
+        )
+        self.np_sync_pill.setStyleSheet(pill_style)
+        self.np_source_pill.setStyleSheet(pill_style)
+        self.np_util_pill.setStyleSheet(
+            f"QFrame {{ background: {pill_bg}; border: 1px solid {pill_bd}; border-radius: 15px; }}"
+        )
         self.attached_search.is_dark = self.is_dark_mode
         self.attached_search.outer_frame.is_dark = self.is_dark_mode
         self.attached_search.outer_frame.update()
         self.attached_search.update_style()
         self.stage.is_dark = self.is_dark_mode
+        self.backdrop.is_dark = self.is_dark_mode
+        self.update_library_list_style()
+        self.style_nav()
+        for w in (self.page_home, self.page_search, self.page_detail, self.page_prompt, self.page_detail.table):
+            w.restyle()
+        self.refresh_cover_label()
+        self.lib_chips.restyle()
+        self.refresh_queue_view()
+        self.logo_label.update()
+        sub_c = "rgba(232, 238, 248, 0.80)" if self.is_dark_mode else "rgba(45, 50, 62, 0.78)"
+        self.np_artist_lbl.setStyleSheet(f"font-size: 10.5pt; font-weight: 500; color: {sub_c}; background: transparent;")
+        tm_c = "rgba(215, 222, 234, 0.85)" if self.is_dark_mode else "rgba(55, 60, 72, 0.85)"
+        self.np_lbl_curr.setStyleSheet(f"color: {tm_c}; font-size: 8.5pt; font-weight: 500; background: transparent;")
+        self.np_lbl_total.setStyleSheet(f"color: {tm_c}; font-size: 8.5pt; font-weight: 500; background: transparent;")
+        for wdg in (self.btn_play, self.btn_prev, self.btn_next,
+                    self.slider_progress, self.vol_icon, self.vol_slider, self.sidebar_handle, self.btn_gear, self.stage, self.backdrop,
+                    self.btn_shuffle, self.btn_repeat, self.btn_fullscreen, self.btn_heart, self.btn_queue_toggle,
+                    self.np_btn_play, self.np_btn_prev, self.np_btn_next, self.np_slider_progress,
+                    self.np_vol_icon, self.np_vol_slider, self.np_btn_shuffle, self.np_btn_repeat,
+                    self.np_btn_search, self.np_btn_fullscreen, self.np_btn_heart, self.np_btn_queue,
+                    self.library_list.viewport(), self.page_home.tiles):
+            wdg.update()
+        self.set_display_title(self.current_title, self.current_sub)
+
+    def apply_appearance(self):
+        apply_global_style_settings()
+        _DOT_CURSORS.clear()
+        self.update_dot_cursor(force=True)
+        self.restyle_all()
+        self.apply_visualizer_settings()
+
+    def apply_visualizer_settings(self):
+        self.stage.viz_style = SETTINGS["viz_style"]
+        self.stage.viz_color = SETTINGS["viz_color"]
+        self.stage.viz_gain = float(SETTINGS["viz_gain"])
         self.stage.update()
+
+    def apply_layout_settings(self):
+        s = SETTINGS
+        fs = getattr(self, "_is_video_fullscreen", False)
+        is_now = (self.current_nav[0] if getattr(self, "current_nav", None) else "now") == "now"
+        self.attached_search.setVisible(bool(getattr(self, "_now_search_open", False)) and is_now and not fs)
+        self.stage.has_search = self.attached_search.isVisible()
+        self.stage.show_cover = bool(s["show_center_cover"])
+        self.stage.show_bars = bool(s["show_visualizer"])
+        self.left_zone.setVisible(bool(s["show_title"]))
+        self.vol_widget.setVisible(bool(s["show_volume"]))
+        self.prog_widget.setVisible(bool(s["show_progress"]))
+        if hasattr(self, "np_card"):
+            self.np_cover_label.setVisible(bool(s["show_center_cover"]))
+            self.np_title_box.setVisible(bool(s["show_title"]))
+            self.np_prog_widget.setVisible(bool(s["show_progress"]))
+            self.np_vol_icon.setVisible(bool(s["show_volume"]))
+            self.np_vol_slider.setVisible(bool(s["show_volume"]))
+            self._layout_overlay()
+        animate = self.isVisible()               # at start-up the panels snap into place instead of animating
+        self.queue_panel.set_open(bool(s["show_queue"]), animate)
+        for btn in (self.btn_queue_toggle, getattr(self, "np_btn_queue", None)):
+            if btn is not None:
+                btn.set_lit(self.queue_panel.is_open())
+        self.sidebar_container.set_open(bool(s["show_sidebar"]), animate)
         self.backdrop.is_dark = self.is_dark_mode
         self.backdrop.update()
-        self.update_library_list_style()
+        self.stage.update()
+
+    def apply_backdrop_animation(self):
+        self.glass_timer.stop()
+        GLASS_LIGHT[2] = False
+        GLASS_RIPPLES.clear()
+        self.backdrop.update()
+
+    def apply_everything(self):
+        apply_global_style_settings()
+        self.is_dark_mode = bool(SETTINGS["dark"])
+        self.restyle_all()
+        self.apply_visualizer_settings()
+        self.apply_layout_settings()
+        self.apply_backdrop_animation()
+        self.request_eq_apply(100)
+
+    def open_customize(self):
+        dlg = getattr(self, "_customize", None)
+        if dlg is not None and dlg.isVisible():
+            dlg.raise_()
+            dlg.activateWindow()
+            return
+        self._customize = CustomizeDialog(self)
+        self._customize.show()
+
+    def show_stage_menu(self, global_pos):
+        menu = QMenu(self)
+        fs_label = "Exit full screen   Esc" if getattr(self, "_is_video_fullscreen", False) else "Full screen   F11"
+        menu.addAction(fs_label, self.toggle_fullscreen)
+        menu.addSeparator()
+        menu.addAction("🎨 Customize…   Ctrl+,", self.open_customize)
+        sub = menu.addMenu("Visualizer style")
+        for label, key in CustomizeDialog.VIZ_STYLES:
+            act = sub.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(SETTINGS["viz_style"] == key)
+            act.triggered.connect(lambda _=False, k=key: self.quick_viz_style(k))
+        menu.addAction("Toggle dark / light   Ctrl+T", self.toggle_theme)
+        menu.exec(global_pos)
+
+    def quick_viz_style(self, key: str):
+        SETTINGS["viz_style"] = key
+        save_settings()
+        self.apply_visualizer_settings()
+
+    # ------------------------- Equalizer -------------------------
+    def init_equalizer(self):
+        self.current_source = ""       # the original file path / stream URL of the playing song
+        self.eq_active_file = ""       # processed WAV currently loaded in the player ("" = original)
+        self.eq_status = ""
+        self.eq_token = 0
+        self.eq_worker = None
+        self._eq_workers = []
+        self._eq_swap = None           # (position_ms, was_playing) while the source is being swapped
+        self.eq_timer = QTimer(self)
+        self.eq_timer.setSingleShot(True)
+        self.eq_timer.timeout.connect(self.apply_equalizer)
+        try:                            # leftovers from a previous run
+            for f in EQ_CACHE_DIR.glob("eq_*.wav"):
+                f.unlink()
+        except Exception:
+            pass
+
+    def set_eq_status(self, text: str):
+        self.eq_status = text
+        dlg = getattr(self, "_customize", None)
+        if dlg is not None:
+            try:
+                dlg.set_eq_status(text)
+            except RuntimeError:
+                pass
+
+    def request_eq_apply(self, delay_ms: int = 700):
+        self.eq_timer.start(delay_ms)     # debounce slider drags
+
+    def on_new_source(self, source: str):
+        """A new song just started playing from `source` (original file or stream URL)."""
+        self.current_source = source
+        self.eq_active_file = ""
+        self._eq_swap = None
+        self.eq_token += 1
+        if self.eq_worker and self.eq_worker.isRunning():
+            self.eq_worker.stop()
+        gains = [float(g) for g in SETTINGS["eq_gains"]]
+        if SETTINGS["eq_on"] and any(abs(g) > 0.05 for g in gains):
+            self.apply_equalizer()
+
+    def apply_equalizer(self):
+        if not self.current_source:
+            return
+        gains = [float(g) for g in SETTINGS["eq_gains"]]
+        active = SETTINGS["eq_on"] and any(abs(g) > 0.05 for g in gains)
+        self.eq_token += 1
+        token = self.eq_token
+        if self.eq_worker and self.eq_worker.isRunning():
+            self.eq_worker.stop()
+        if not active:
+            if self.eq_active_file:
+                self.swap_source(self.current_source, "")       # back to the untouched original
+            self.set_eq_status("Equalizer off" if not SETTINGS["eq_on"] else "Flat - nothing to apply")
+            return
+        self.set_eq_status("Applying equalizer…")
+        worker = EqRenderWorker(self.current_source, gains, token)
+        worker.done.connect(self.on_eq_rendered)
+        self._eq_workers = [w for w in self._eq_workers if w.isRunning()] + [worker]
+        self.eq_worker = worker
+        worker.start()
+
+    def on_eq_rendered(self, path: str, token: int):
+        if token != self.eq_token:          # a newer request / song replaced this one
+            if path:
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+            return
+        if not path:
+            self.set_eq_status("Equalizer could not be applied (is ffmpeg installed?)")
+            return
+        self.swap_source(path, path)
+        self.set_eq_status("Equalizer active")
+
+    def swap_source(self, target: str, processed_file: str):
+        """Load `target` into the player at the same position, keeping play/pause state."""
+        pos = self.player.position()
+        was_playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        self._eq_swap = (pos, was_playing)
+        self.eq_active_file = processed_file
+        url = QUrl(target) if "://" in target else QUrl.fromLocalFile(target)
+        self.player.setSource(url)
+
+    def cleanup_eq_cache(self):
+        try:
+            for f in EQ_CACHE_DIR.glob("eq_*.wav"):
+                if str(f) != self.eq_active_file:
+                    f.unlink()
+        except Exception:
+            pass
+
+    # ===================== server browsing & built-in OxygenCloud =====================
+    def init_server_state(self):
+        self.cloud_server = None
+        self._cloud_port = 0
+        if HAS_CLOUD and oxygencloud_server is not None:
+            try:
+                self.cloud_server = oxygencloud_server.OxygenCloudServer("0.0.0.0", 8765)
+                self._cloud_port = self.cloud_server.start()
+            except Exception:
+                self.cloud_server = None
+                self._cloud_port = 0
+        self.client = make_client(SETTINGS.get("server") or {})
+        self.covers = CoverLoader()
+        self._api_workers = []
+        self.history = []
+        self.current_nav = ("now", None)
+        self._loaded = set()
+        self._home_token = 0
+        self._detail_token = 0
+        self._search_token = 0
+        self._albums_state = {"offset": 0, "done": False, "loading": False, "token": 0}
+        self.queue = []
+        self.queue_qid = 0
+        self.queue_current = None
+        self.playback_mode = "library"
+        self.now_cover_pm = None
+        self._lib_cache = {}
+        self._lib_token = 0
+        self._sb_compact = False
+        self._stream_page_url = ""
+        self._discover_list = []
+        self._discover_row = -1
+
+    def cloud_base_url(self) -> str:
+        if getattr(self, "_cloud_port", 0):
+            return f"http://127.0.0.1:{int(self._cloud_port)}"
+        return ""
+
+    def play_discover_row(self, songs, row: int):
+        if not songs or not (0 <= row < len(songs)):
+            return
+        self._discover_list = list(songs)
+        self._discover_row = int(row)
+        tr = self._discover_list[self._discover_row]
+        if tr.get("local_path"):
+            self.play_local_file(tr["local_path"], raw_title=tr.get("raw_title") or tr.get("title") or "")
+            self.page_home.table.mark_playing(tr.get("id"))
+            return
+        url = tr.get("url") or ""
+        if not url:
+            self.toast("Track has no playable source", 2000)
+            return
+        self._stream_page_url = url
+        self._stream_token += 1
+        tok = self._stream_token
+        self._pending_stream_meta = (tr.get("cover", ""), tr.get("artist", ""))
+        self.page_home.table.mark_playing(tr.get("id"))
+        self.page_detail.table.mark_playing(tr.get("id"))
+        self.toast(f"Loading {tr.get('title', 'track')}…", 1800)
+
+        w = StreamUrlWorker(
+            url,
+            direct_url=tr.get("direct_url", ""),
+            title=tr.get("title", "Online Stream"),
+            artist=tr.get("artist", ""),
+            cover=tr.get("cover", ""),
+        )
+        w.cover_meta.connect(lambda tu, ar, t=tok: setattr(self, "_pending_stream_meta", (tu, ar)) if t == self._stream_token else None)
+        w.stream_ready.connect(
+            lambda s, su, t, e, tok=tok, tr=tr: self.handle_stream_ready(
+                s, su, tr.get("title") or t, e, mode="discover", artist_override=tr.get("artist", ""), token=tok
+            )
+        )
+        self._keep_worker(w)
+        self.stream_worker = w
+        w.start()
+
+    def run_api(self, fn, on_ok, on_err=None):
+        """Run a blocking server call in a worker thread; callbacks arrive on the UI thread."""
+        w = ApiWorker(fn)
+        w.ok.connect(on_ok)
+        w.failed.connect(on_err or self.show_server_error)
+        self._api_workers.append(w)
+        w.finished.connect(lambda w=w: self._api_workers.remove(w) if w in self._api_workers else None)
+        w.start()
+
+    def show_server_error(self, msg):
+        self.toast(msg or "Server error")
+
+    def toast(self, text, ms=2600):
+        if not hasattr(self, "_toast"):
+            self._toast = QLabel(self.backdrop)
+            self._toast.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._toast.setWordWrap(True)
+            self._toast_fx = QGraphicsOpacityEffect(self._toast)
+            self._toast.setGraphicsEffect(self._toast_fx)
+            self._toast_fade = QPropertyAnimation(self._toast_fx, b"opacity", self)
+            self._toast_fade.finished.connect(self._toast_faded)
+            self._toast_move = QPropertyAnimation(self._toast, b"pos", self)
+            self._toast_hiding = False
+            self._toast_timer = QTimer(self)
+            self._toast_timer.setSingleShot(True)
+            self._toast_timer.timeout.connect(self._toast_out)
+        dark = self.is_dark_mode
+        self._toast.setStyleSheet(
+            f"background: {'rgba(28, 30, 38, 0.97)' if dark else 'rgba(255, 255, 255, 0.98)'};"
+            f" color: {'#f1f5f9' if dark else '#1d1d1f'}; border: 1px solid {accent_rgba(0.55)};"
+            f" border-radius: 14px; padding: 9px 18px; font-size: 10pt;")
+        w, h = self.backdrop.width(), self.backdrop.height()
+        self._toast.setMaximumWidth(max(200, w - 60))
+        self._toast.setText(text)
+        self._toast.adjustSize()
+        x = max(8, (w - self._toast.width()) // 2)
+        pb_h = self.playbar.height() if (hasattr(self, "_pb_wrap") and self._pb_wrap.isVisible()) else 10
+        y = h - pb_h - self._toast.height() - 18
+        self._toast_fade.stop()
+        self._toast_move.stop()
+        self._toast_hiding = False
+        self._toast.show()
+        self._toast.raise_()
+        if SETTINGS.get("glass_fx", "full") == "off":
+            self._toast_fx.setOpacity(1.0)
+            self._toast.move(x, y)
+        else:                                    # fade in while floating up into place
+            self._toast_fade.setDuration(200)
+            self._toast_fade.setStartValue(0.0)
+            self._toast_fade.setEndValue(1.0)
+            self._toast_fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._toast_move.setDuration(300)
+            self._toast_move.setStartValue(QPoint(x, y + 14))
+            self._toast_move.setEndValue(QPoint(x, y))
+            self._toast_move.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._toast.move(x, y + 14)
+            self._toast_fade.start()
+            self._toast_move.start()
+        self._toast_timer.start(ms)
+
+    def _toast_out(self):
+        if SETTINGS.get("glass_fx", "full") == "off":
+            self._toast.hide()
+            return
+        self._toast_hiding = True
+        self._toast_fade.stop()
+        self._toast_fade.setDuration(260)
+        self._toast_fade.setStartValue(1.0)
+        self._toast_fade.setEndValue(0.0)
+        self._toast_fade.setEasingCurve(QEasingCurve.Type.InCubic)
+        self._toast_fade.start()
+
+    def _toast_faded(self):
+        if self._toast_hiding:
+            self._toast.hide()
+            self._toast_hiding = False
+
+    def request_cover(self, cover_id, size, callback):
+        if not cover_id:
+            return
+        if isinstance(cover_id, str) and cover_id.startswith(("http://", "https://")):
+            self.covers.request(f"url|{cover_id}|{size}", cover_id, size, callback)
+            return
+        c = self.client
+        if not c:
+            return
+        self.covers.request(f"{c.url}|{cover_id}|{size}", c.cover_url(cover_id, size), size, callback)
+
+    # ---- server connection ----
+    def open_server_dialog(self):
+        ServerDialog(self).exec()
+
+    def set_server(self, client):
+        SETTINGS["server"] = client.export() if client else {}
+        save_settings()
+        self.client = client
+        self._loaded.clear()
+        self._lib_cache.clear()
+        self.history.clear()
+        for g in (self.page_albums.grid, self.page_artists.grid, self.page_playlists.grid, self.page_detail.grid,
+                  self.page_search.grid_artists, self.page_search.grid_albums):
+            g.clear()
+        for _, g in self.page_home.sections.values():
+            g.clear()
+        self._albums_state = {"offset": 0, "done": False, "loading": False, "token": self._albums_state["token"] + 1}
+        self.update_server_button()
+        if client:
+            self.toast("Connected to " + re.sub(r"^https?://", "", client.url))
+        else:
+            if self.playback_mode == "queue":
+                self.player.stop()
+            self.clear_queue()
+        self.set_library_chip("playlists" if client else "offline")
+        self.navigate("home", push=False)
+
+    def _apply_sidebar_margins(self, w: int):
+        m = 6 if self._sb_compact else int(min(14, max(8, 8 + (max(122, w) - 122) * 0.06)))
+        self._np_layout.setContentsMargins(m, 12, m, 10)
+        self._sb_layout.setContentsMargins(m, 14, m, 12)
+
+    def _adapt_sidebar_text(self, w: int):
+        if self._sb_compact:
+            self.update_server_button()
+            return
+        self.lib_title_btn.setText("Your Library  ›" if w >= 180 else "Library  ›")
+        is_offline = (self.lib_chips.current == "offline")
+        if w < 210:
+            self.filter_input.setPlaceholderText("Search…")
+        else:
+            self.filter_input.setPlaceholderText("Search offline tracks" if is_offline else "Search in Your Library")
+        self.update_server_button(w)
+
+    def on_sidebar_width(self, w):
+        if not hasattr(self, "lib_chips") or self.sidebar_container.sliding:     # no popping during the glide
+            return
+        if w > 0:
+            if not self._sb_compact and w < 112:
+                self.set_sidebar_compact(True)
+            elif self._sb_compact and w >= 122:
+                self.set_sidebar_compact(False)
+        self._apply_sidebar_margins(w)
+        self._adapt_sidebar_text(w)
+
+    def set_sidebar_compact(self, compact):
+        """Narrow sidebar -> tidy icon rail (Spotify's collapsed library) without any sudden width jump."""
+        if compact == self._sb_compact:
+            return
+        self._sb_compact = compact
+        for wdg in (self.lib_chips, self.filter_input, self.lib_title_btn, self.logo_label):
+            wdg.setVisible(not compact)
+        self.btn_gear.setVisible(True)
+        header_lay = self._np_layout.itemAt(0).layout() if self._np_layout.count() > 0 else None
+        if header_lay is not None:
+            if not hasattr(self, "_hdr_pad_l"):
+                self._hdr_pad_l = QSpacerItem(0, 0, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
+                self._hdr_pad_r = QSpacerItem(0, 0, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
+                header_lay.insertSpacerItem(0, self._hdr_pad_l)
+                header_lay.addSpacerItem(self._hdr_pad_r)
+            mid_sp = header_lay.itemAt(2).spacerItem() if header_lay.count() >= 4 else None
+            if compact:
+                self._hdr_pad_l.changeSize(0, 0, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+                self._hdr_pad_r.changeSize(0, 0, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+                if mid_sp:
+                    mid_sp.changeSize(0, 0, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
+            else:
+                self._hdr_pad_l.changeSize(0, 0, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
+                self._hdr_pad_r.changeSize(0, 0, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
+                if mid_sp:
+                    mid_sp.changeSize(0, 0, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+            header_lay.invalidate()
+        w_cur = self.sidebar_container.width() if hasattr(self, "sidebar_container") else 280
+        self._apply_sidebar_margins(w_cur)
+        self.nav.set_compact(compact)
+        self.track_list.compact = compact
+        self.library_list.compact = compact
+        self._adapt_sidebar_text(w_cur)
+        self.track_list.viewport().update()
+        self.library_list.viewport().update()
+
+    def update_server_button(self, w: int = None):
+        if w is None:
+            w = self.sidebar_container.width() if hasattr(self, "sidebar_container") else 280
+        if self._sb_compact:
+            self.server_btn.setText("●" if self.client else "＋")
+            self.server_btn.setToolTip("Connected to " + self.client.url if self.client else "Connect to a server")
+            return
+        if self.client:
+            host = re.sub(r"^https?://", "", self.client.url)
+            self.server_btn.setText("●  " + host if w >= 200 else "● Server")
+            self.server_btn.setToolTip("Connected - click to change or disconnect")
+        else:
+            self.server_btn.setText("Connect to a server…" if w >= 215 else "Connect…")
+            self.server_btn.setToolTip("Browse Navidrome / Jellyfin from here")
+
+    # ---- "Your Library" panel (Spotify style) ----
+    def set_library_chip(self, key, initial=False):
+        self.lib_chips.select(key, emit=False)
+        self.filter_input.blockSignals(True)
+        self.filter_input.clear()
+        self.filter_input.blockSignals(False)
+        if key == "offline":
+            self.lib_stack.setCurrentIndex(1)
+            self.filter_library("")
+        else:
+            self.lib_stack.setCurrentIndex(0)
+            self.load_library(key)
+        w_cur = self.sidebar_container.width() if hasattr(self, "sidebar_container") else 280
+        self._adapt_sidebar_text(w_cur)
+
+    def load_library(self, key):
+        self._lib_token += 1
+        token, client = self._lib_token, self.client
+        self.library_list.clear()
+        if not client:
+            self.lib_hint.setText("Connect a server to see your playlists, albums and artists here.")
+            self.lib_hint.show()
+            return
+        if key in self._lib_cache:
+            self._fill_library(key, self._lib_cache[key])
+            return
+        self.lib_hint.setText("Loading…")
+        self.lib_hint.show()
+        fns = {"playlists": lambda: client.playlists(), "albums": lambda: client.albums("name", 0, 300),
+               "artists": lambda: client.artists()}
+        self.run_api(fns[key], lambda items: self._library_loaded(token, key, items),
+                     lambda msg: self._library_failed(token, msg))
+
+    def _library_loaded(self, token, key, items):
+        if token != self._lib_token:
+            return
+        self._lib_cache[key] = items
+        self._fill_library(key, items)
+
+    def _library_failed(self, token, msg):
+        if token == self._lib_token:
+            self.lib_hint.setText(msg)
+            self.lib_hint.show()
+
+    def _fill_library(self, key, items):
+        ll = self.library_list
+        ll.clear()
+        if key == "playlists":
+            ll.add_entries([{"id": "liked", "name": "Liked Songs", "cover": None}], "liked")
+        ll.add_entries(items, {"playlists": "playlist", "albums": "album", "artists": "artist"}[key])
+        self.lib_hint.setText("Nothing here yet.")
+        self.lib_hint.setVisible(not items and key != "playlists")
+        ll.filter(self.filter_input.text())
+
+    def on_library_filter(self, text):
+        if self.lib_chips.current == "offline":
+            self.filter_library(text)
+        else:
+            self.library_list.filter(text)
+
+    def open_library_page(self):
+        key = self.lib_chips.current
+        if key in ("playlists", "albums", "artists"):
+            self.navigate(key)
+
+    # ---- transport: shuffle / repeat / like ----
+    def toggle_shuffle(self):
+        SETTINGS["shuffle"] = not SETTINGS["shuffle"]
+        save_settings()
+        mode = "on" if SETTINGS["shuffle"] else "off"
+        self.btn_shuffle.set_mode(mode)
+        if hasattr(self, "np_btn_shuffle"):
+            self.np_btn_shuffle.set_mode(mode)
+        if hasattr(self, "mpris_bridge") and self.mpris_bridge is not None:
+            self.mpris_bridge.push_state(shuffle=bool(SETTINGS["shuffle"]))
+        self.toast("Shuffle on" if SETTINGS["shuffle"] else "Shuffle off", 1400)
+
+    def cycle_repeat(self):
+        SETTINGS["repeat"] = {"off": "all", "all": "one", "one": "off"}[SETTINGS["repeat"]]
+        save_settings()
+        self.btn_repeat.set_mode(SETTINGS["repeat"])
+        if hasattr(self, "np_btn_repeat"):
+            self.np_btn_repeat.set_mode(SETTINGS["repeat"])
+        if hasattr(self, "mpris_bridge") and self.mpris_bridge is not None:
+            r = SETTINGS["repeat"]
+            self.mpris_bridge.push_state(loop="Track" if r == "one" else ("Playlist" if r == "all" else "None"))
+        self.toast({"off": "Repeat off", "all": "Repeat all", "one": "Repeat one"}[SETTINGS["repeat"]], 1400)
+
+    def _update_track_list_like_icon(self, filepath: str, liked: bool):
+        for i in range(self.track_list.count()):
+            it = self.track_list.item(i)
+            if it.data(Qt.ItemDataRole.UserRole) == filepath:
+                it.setData(Qt.ItemDataRole.UserRole + 1, bool(liked))
+                self.track_list.viewport().update()
+                break
+
+    def toggle_like(self):
+        if self.playback_mode == "queue":
+            i = self.queue_index()
+            if i < 0 or not self.client:
+                self.toast("Play a song first to like it")
+                return
+            entry, client = self.queue[i], self.client
+            new = not entry.get("starred")
+            entry["starred"] = new
+            self._sync_heart_ui(new, animate=True)
+
+            def revert(msg, e=entry):
+                e["starred"] = not new
+                if self.queue_current == e["qid"]:
+                    self._sync_heart_ui(not new)
+                self.toast(msg)
+
+            self.run_api(lambda: client.set_favorite(entry["id"], new),
+                         lambda _r: self.toast("Added to Liked Songs" if new else "Removed from Liked Songs", 1600), revert)
+            self._lib_cache.pop("playlists", None)
+        elif self.playback_mode == "library" and self.current_filepath:
+            new = not is_local_track_liked(self.current_filepath)
+            set_local_track_liked(self.current_filepath, new)
+            self._sync_heart_ui(new, animate=True)
+            self._update_track_list_like_icon(self.current_filepath, new)
+            self.toast("Added to Liked Songs" if new else "Removed from Liked Songs", 1600)
+        elif self.playback_mode in ("stream", "discover") and self.current_source:
+            key = self._stream_page_url or self.current_source
+            new = not is_stream_liked(key)
+            set_stream_liked(key, self.current_title, new)
+            self._sync_heart_ui(new, animate=True)
+            self.toast("Added to Liked Songs" if new else "Removed from Liked Songs", 1600)
+        else:
+            self.toast("Play a song first to like it")
+
+    def toggle_song_favorite(self, song):
+        if not self.client:
+            return
+        new = not song.get("starred")
+        song["starred"] = new
+        if self.current_song_id() == song["id"]:
+            self._sync_heart_ui(new, animate=True)
+
+        def revert(msg):
+            song["starred"] = not new
+            if self.current_song_id() == song["id"]:
+                self._sync_heart_ui(not new)
+            self.toast(msg)
+
+        self.run_api(lambda: self.client.set_favorite(song["id"], new),
+                     lambda _r: self.toast("Added to Liked Songs" if new else "Removed from Liked Songs", 1600), revert)
+        self._lib_cache.pop("playlists", None)
+
+    def on_track_finished(self):
+        """The song ended: honour repeat / shuffle, otherwise just go to the next one."""
+        if self.playback_mode == "queue" and self.queue:
+            j = next_queue_position(self.queue_index(), len(self.queue), SETTINGS["shuffle"], SETTINGS["repeat"])
+            if j is not None:
+                self.play_queue_index(j)
+            return
+        n = self.track_list.count()
+        if self.playback_mode == "library" and n > 0:
+            row = self.track_list.currentRow()
+            if SETTINGS["repeat"] == "one" and row >= 0:
+                self.play_track_at_row(row)
+                return
+            if SETTINGS["shuffle"] and n > 1:
+                j = random.randrange(n - 1)
+                self.play_track_at_row(j + 1 if j >= row else j)
+                return
+        self.play_next()
+
+    # ---- navigation ----
+    def style_nav(self):
+        if hasattr(self, "nav"):
+            self.nav.viewport().update()
+        if hasattr(self, "queue_list"):
+            dark = self.is_dark_mode
+            hover = "rgba(255, 255, 255, 0.06)" if dark else "rgba(0, 0, 0, 0.05)"
+            pill_bg = "rgba(255, 255, 255, 0.14)" if dark else "rgba(255, 255, 255, 0.90)"
+            self.queue_list.setStyleSheet(f"""
+                QListWidget {{ background: transparent; border: none; outline: none; font-size: 10pt; font-weight: 600; }}
+                QListWidget::item {{ padding: 4px 10px; border-radius: 12px; margin: 2px 0; border: none; }}
+                QListWidget::item:hover {{ background: {hover}; }}
+                QListWidget::item:selected {{ background: {pill_bg}; color: {'#ffffff' if dark else '#1d1d1f'}; border: none; }}
+            """)
+
+    def select_nav_row(self, key):
+        self.nav.blockSignals(True)
+        row = next((i for i in range(self.nav.count()) if self.nav.item(i).data(Qt.ItemDataRole.UserRole) == key), -1)
+        self.nav.setCurrentRow(row)
+        self.nav.blockSignals(False)
+        self.nav._animate_pill_to(row)
+
+    def on_nav_changed(self, current, previous):
+        if current is not None:
+            self.navigate(current.data(Qt.ItemDataRole.UserRole))
+
+    def navigate(self, key, payload=None, push=True):
+        if key == "discover":
+            key = "home"
+        if key != "now" and getattr(self, "_is_video_fullscreen", False):
+            self._pre_fs_nav = None
+            self._set_video_fullscreen(False)
+        if push and self.current_nav and self.current_nav != (key, payload):
+            self.history.append(self.current_nav)
+            self.history = self.history[-40:]
+        self.current_nav = (key, payload)
+        self.select_nav_row(key)
+        self.btn_back.setEnabled(bool(self.history))
+        if key == "now":
+            was_now = (self.pages.currentIndex() == 0)
+            self.pages.setCurrentIndex(0)
+            self.topbar.hide()
+            self._sync_playbar_visibility()
+            if not was_now:
+                QTimer.singleShot(16, self._animate_now_entrance)
+            return
+        if key == "home":
+            self.topbar.setVisible(bool(self.client))
+            self.server_search.setVisible(bool(self.client))
+            self._sync_playbar_visibility()
+            self.pages.setCurrentWidget(self.page_home)
+            self.ensure_loaded("home", self.load_home)
+            return
+        if key == "search":
+            self.topbar.setVisible(bool(self.client))
+            self.server_search.setVisible(bool(self.client))
+            self._sync_playbar_visibility()
+            self.open_search(payload)
+            return
+        if key == "collection":
+            self.topbar.show()
+            self.server_search.setVisible(bool(self.client))
+            self._sync_playbar_visibility()
+            self.open_collection(payload or {})
+            return
+        self.topbar.show()
+        self.server_search.setVisible(bool(self.client))
+        self._sync_playbar_visibility()
+        if not self.client:
+            self.pages.setCurrentWidget(self.page_prompt)
+            return
+        if key == "albums":
+            self.pages.setCurrentWidget(self.page_albums)
+            self.ensure_loaded("albums", lambda: self.load_albums(True))
+        elif key == "artists":
+            self.pages.setCurrentWidget(self.page_artists)
+            self.ensure_loaded("artists", self.load_artists)
+        elif key == "playlists":
+            self.pages.setCurrentWidget(self.page_playlists)
+            self.ensure_loaded("playlists", self.load_playlists)
+        elif key in ("album", "artist", "playlist", "liked"):
+            self.open_detail(key, payload)
+
+    def play_offline_mix(self):
+        if hasattr(self, "track_list") and self.track_list.count() > 0:
+            row = random.randrange(self.track_list.count())
+            self.play_track_at_row(row)
+            self.navigate("now")
+        else:
+            self.open_discover_topic("Hot Hits Tamil songs", "youtube", auto_play=True)
+
+    def open_discover_topic(self, query: str, source: str = "youtube", auto_play: bool = False,
+                            name: str = "", cover: str = ""):
+        cb = self.cloud_base_url() if hasattr(self, "cloud_base_url") else ""
+        label = name or query
+        cov = cover or (f"{cb}/api/art?kind=playlist&name={quote(label)}&q={quote(query)}" if cb else "")
+        self.navigate("collection", {
+            "kind": "playlist",
+            "name": label,
+            "subtitle": "Tamil Mix · Free HD Stream & MP3 / FLAC",
+            "query": query,
+            "source": source or "youtube",
+            "cover": cov,
+            "auto_play": bool(auto_play),
+        })
+
+    def go_back(self):
+        if self.history:
+            key, payload = self.history.pop()
+            self.navigate(key, payload, push=False)
+
+    def ensure_loaded(self, key, fn):
+        if key not in self._loaded:
+            self._loaded.add(key)
+            fn()
+
+    def refresh_page(self):
+        key, payload = self.current_nav
+        if key != "now" and self.client:
+            self._loaded.discard(key)
+            self.navigate(key, payload, push=False)
+
+    # ---- home / albums / artists / playlists ----
+    def _offline_home_entries(self, limit: int = 8) -> tuple:
+        entries, songs, artists = [], [], []
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=5)
+            rows = conn.cursor().execute(
+                "SELECT title, filepath, COALESCE(liked, 0) FROM songs ORDER BY COALESCE(liked, 0) DESC, id DESC LIMIT 40"
+            ).fetchall()
+            conn.close()
+            for idx, (raw_t, fp, liked) in enumerate(rows):
+                if not fp or not os.path.exists(fp):
+                    continue
+                art, clean_t = split_track_title(raw_t or "")
+                human_art = _humanize_name(art)
+                if human_art.lower() in ("o.m", "om", "ost"):
+                    human_art = "Sai Abhyankkar" if "fa fa" in (clean_t or raw_t).lower() else ""
+                if human_art:
+                    artists.append(human_art)
+                base = os.path.splitext(fp)[0]
+                cov = ""
+                for ext in (".jpg", ".jpeg", ".png", ".webp"):
+                    if os.path.exists(base + ext):
+                        cov = base + ext
+                        break
+                songs.append({
+                    "id": f"local:{fp}",
+                    "title": clean_t or raw_t,
+                    "artist": human_art or "Offline Library",
+                    "album": "Liked Songs" if liked else "Offline Library",
+                    "duration": 0,
+                    "local_path": fp,
+                    "raw_title": raw_t,
+                    "track": idx + 1,
+                })
+                if len(entries) < limit:
+                    entries.append({
+                        "id": f"local:{fp}",
+                        "name": clean_t or raw_t,
+                        "artist": human_art or "Offline",
+                        "local_path": fp,
+                        "local_title": raw_t,
+                        "local_cover": cov,
+                    })
+        except Exception:
+            pass
+        return entries, songs, artists
+
+    def load_home(self):
+        page, client = self.page_home, self.client
+        self._home_token += 1
+        token = self._home_token
+        hour = time.localtime().tm_hour
+        page.greeting.setText("Good morning" if hour < 12 else "Good afternoon" if hour < 18 else "Good evening")
+        page.btn_hero_server.setVisible(not bool(client))
+        for label, key in page.SECTIONS:
+            lbl, grid = page.sections[key]
+            grid.clear()
+            lbl.hide()
+            grid.hide()
+        offline_picks, offline_songs, offline_artists = self._offline_home_entries(7)
+        page._populate_artists(offline_artists)
+        if not page.songs:
+            page.songs = offline_songs
+            page.table.set_songs(offline_songs)
+            if offline_songs:
+                page.lbl_songs.setText("Songs · Library")
+                page.status.setText(f"{len(offline_songs)} offline songs ready · Or pick a Playlist / Artist above.")
+        if not client:
+            quick = [{"id": "liked", "kind": "liked", "name": "Liked Songs"}] + offline_picks
+            curated = [
+                {"id": "mix:hothits", "name": "Hot Hits Tamil", "query": "Hot Hits Tamil songs", "source": "youtube"},
+                {"id": "mix:anirudh", "name": "Anirudh Ravichander", "query": "Anirudh Ravichander Tamil hits", "source": "youtube"},
+                {"id": "mix:yuvan", "name": "Yuvan Shankar Raja", "query": "Yuvan Shankar Raja Tamil hits", "source": "youtube"},
+                {"id": "mix:rahman", "name": "A.R. Rahman Classics", "query": "A R Rahman Tamil hits", "source": "youtube"},
+                {"id": "mix:sid", "name": "Sid Sriram Melodies", "query": "Sid Sriram Tamil songs", "source": "youtube"},
+                {"id": "mix:kuthu", "name": "Tamil Kuthu Vibes", "query": "Tamil Kuthu mass songs", "source": "youtube"},
+                {"id": "mix:raaja", "name": "Ilaiyaraaja Gold", "query": "Ilaiyaraaja Tamil classics", "source": "youtube"},
+            ]
+            cb = self.cloud_base_url()
+            for c in curated:
+                if len(quick) >= 8:
+                    break
+                if cb:
+                    c["cover"] = f"{cb}/api/art?kind=playlist&name={quote(c['name'])}&q={quote(c['query'])}"
+                quick.append(c)
+            page.tiles.set_entries(quick[:8])
+            page.lbl_quick.setVisible(bool(quick))
+            return
+        page.status.setText("Loading server library…")
+        page.tiles.set_entries([{"id": "liked", "kind": "liked", "name": "Liked Songs"}] + offline_picks[:7])
+        state = {"left": len(page.SECTIONS), "shown": 0, "data": {}}
+        for label, key in page.SECTIONS:
+            lbl, grid = page.sections[key]
+            self.run_api(lambda k=key: client.albums(k, 0, 20),
+                         lambda albums, k=key: self._home_section(token, k, albums, state),
+                         lambda msg: self._home_failed(token, msg))
+
+    def _home_section(self, token, key, albums, state):
+        if token != self._home_token:
+            return
+        lbl, grid = self.page_home.sections[key]
+        if albums:
+            grid.add_entries(albums, "album")
+            lbl.show()
+            grid.show()
+            state["shown"] += 1
+        state["data"][key] = albums
+        state["left"] -= 1
+        if state["left"] == 0:
+            self.page_home.status.setText("" if state["shown"] else "Nothing here yet - add some music to your server.")
+            picks = state["data"].get("recent") or state["data"].get("newest") or []
+            self.page_home.tiles.set_entries([{"id": "liked", "kind": "liked", "name": "Liked Songs"}] + picks[:7])
+
+    def _home_failed(self, token, msg):
+        if token == self._home_token:
+            self.page_home.status.setText(msg)
+            self._loaded.discard("home")
+
+    def load_albums(self, reset=True):
+        if not self.client:
+            return
+        pg, st = self.page_albums, self._albums_state
+        if reset:
+            st.update({"offset": 0, "done": False, "loading": False, "token": st["token"] + 1})
+            pg.grid.clear()
+        if st["loading"] or st["done"]:
+            return
+        st["loading"] = True
+        token, kind, offset, client = st["token"], pg.sort_combo.currentData(), st["offset"], self.client
+        pg.status.setText("Loading…" if offset == 0 else "")
+        self.run_api(lambda: client.albums(kind, offset, 60),
+                     lambda albums: self._albums_loaded(token, kind, albums),
+                     lambda msg: self._albums_failed(token, msg))
+
+    def _albums_loaded(self, token, kind, albums):
+        st, pg = self._albums_state, self.page_albums
+        if token != st["token"]:
+            return
+        st["loading"] = False
+        st["offset"] += len(albums)
+        if len(albums) < 60 or kind == "random":
+            st["done"] = True
+        pg.grid.add_entries(albums, "album")
+        pg.status.setText("" if pg.grid.count() else "No albums found.")
+        QTimer.singleShot(150, self._albums_fill_check)
+
+    def _albums_fill_check(self):
+        if self.current_nav[0] == "albums" and not self._albums_state["done"] and not self.page_albums.grid.fills_viewport():
+            self.load_albums(False)
+
+    def _albums_failed(self, token, msg):
+        if token == self._albums_state["token"]:
+            self._albums_state["loading"] = False
+            self.page_albums.status.setText(msg)
+            self._loaded.discard("albums")
+
+    def load_artists(self):
+        pg, client = self.page_artists, self.client
+        pg.grid.clear()
+        pg.status.setText("Loading…")
+        self.run_api(lambda: client.artists(), self._artists_loaded,
+                     lambda msg: (pg.status.setText(msg), self._loaded.discard("artists")))
+
+    def _artists_loaded(self, artists):
+        pg = self.page_artists
+        pg.grid.clear()
+        pg.grid.add_entries(artists, "artist")
+        pg.status.setText("" if artists else "No artists found.")
+        self.filter_artists(pg.filter_edit.text())
+
+    def filter_artists(self, text):
+        t = (text or "").strip().lower()
+        g = self.page_artists.grid
+        for i in range(g.count()):
+            it = g.item(i)
+            it.setHidden(bool(t) and t not in ((it.data(Qt.ItemDataRole.UserRole) or {}).get("name", "")).lower())
+
+    def load_playlists(self):
+        pg, client = self.page_playlists, self.client
+        pg.grid.clear()
+        pg.status.setText("Loading…")
+        self.run_api(lambda: client.playlists(), self._playlists_loaded,
+                     lambda msg: (pg.status.setText(msg), self._loaded.discard("playlists")))
+
+    def _playlists_loaded(self, playlists):
+        pg = self.page_playlists
+        pg.grid.clear()
+        pg.grid.add_entries(playlists, "playlist")
+        pg.status.setText("" if playlists else "No playlists on this server yet.")
+
+    # ---- detail pages ----
+    def open_collection(self, payload: dict):
+        payload = dict(payload or {})
+        kind = payload.get("kind") or "playlist"
+        name = payload.get("name") or payload.get("title") or payload.get("query") or "Playlist"
+        subtitle = payload.get("subtitle") or ""
+        query = payload.get("query") or ""
+        source = payload.get("source") or "youtube"
+        cover = payload.get("cover") or payload.get("thumb") or ""
+        local_songs = payload.get("songs")
+        auto_play = bool(payload.get("auto_play", False))
+
+        entry = {
+            "id": payload.get("id") or f"col:{kind}:{name}",
+            "name": name,
+            "artist": subtitle,
+            "cover": cover,
+            "query": query,
+            "source": source,
+            "kind": kind,
+        }
+        pg = self.page_detail
+        self.pages.setCurrentWidget(pg)
+        self._detail_token += 1
+        token = self._detail_token
+        pg.entry, pg.kind = dict(entry), kind
+        pg.begin(kind, entry)
+
+        if cover:
+            if isinstance(cover, str) and cover.startswith(("http://", "https://")):
+                self.request_cover(cover, 400, lambda pm, t=token: self._detail_cover(t, pm))
+            elif isinstance(cover, str) and os.path.exists(cover):
+                pm = QPixmap(cover)
+                if not pm.isNull():
+                    self._detail_cover(token, pm)
+
+        if local_songs is not None:
+            songs = list(local_songs)
+            pg.show_songs(kind, entry, songs)
+            pg.table.mark_playing(self.current_song_id())
+            if not cover and songs:
+                first_cov = songs[0].get("cover") or songs[0].get("thumb") or ""
+                if isinstance(first_cov, str) and first_cov.startswith(("http://", "https://")):
+                    self.request_cover(first_cov, 400, lambda pm, t=token: self._detail_cover(t, pm))
+                elif songs[0].get("local_path"):
+                    base = os.path.splitext(songs[0]["local_path"])[0]
+                    for ext in (".jpg", ".jpeg", ".png", ".webp"):
+                        if os.path.exists(base + ext):
+                            pm = QPixmap(base + ext)
+                            if not pm.isNull():
+                                self._detail_cover(token, pm)
+                            break
+            if auto_play and songs:
+                self._play_detail_row(0)
+            return
+
+        if query:
+            pg.status.setText(f"Loading tracks for “{name}” ({source})…")
+            w = DiscoverSearchWorker(query, source=source, limit=35)
+            w.results_signal.connect(
+                lambda ok, res, err, t=token, k=kind, info=dict(entry), ap=auto_play:
+                self._collection_loaded(t, k, info, ok, res, err, ap)
+            )
+            self._keep_worker(w)
+            w.start()
+            return
+
+        _picks, off_songs, _arts = self._offline_home_entries(200)
+        if kind == "liked":
+            off_songs = [s for s in off_songs if is_local_track_liked(s.get("local_path", ""))] or off_songs
+        pg.show_songs(kind, entry, off_songs)
+        pg.table.mark_playing(self.current_song_id())
+        if not off_songs:
+            pg.status.setText("No tracks found.")
+        elif auto_play:
+            self._play_detail_row(0)
+
+    def _collection_loaded(self, token, kind, info, ok, res, err, auto_play=False):
+        if token != self._detail_token:
+            return
+        pg = self.page_detail
+        if not ok or not res:
+            pg.show_songs(kind, info, [])
+            pg.status.setText(err or "No playable tracks found")
+            return
+        tracks = []
+        for idx, it in enumerate(res):
+            cov = it.get("cover") or it.get("thumb") or ""
+            tracks.append({
+                "id": it.get("id") or it.get("url") or it.get("direct_url") or f"disc:{idx}",
+                "title": it.get("title") or "Track",
+                "raw_title": it.get("raw_title") or it.get("title") or "",
+                "artist": it.get("artist") or info.get("name") or "Artist",
+                "album": info.get("name") or it.get("album") or ("Archive FLAC" if it.get("source") == "archive" else "Online Stream"),
+                "duration": int(it.get("duration") or 0),
+                "track": idx + 1,
+                "url": it.get("url") or "",
+                "direct_url": it.get("direct_url") or "",
+                "thumb": cov,
+                "cover": cov or info.get("cover") or "",
+                "source": it.get("source") or info.get("source") or "youtube",
+            })
+        merged = dict(info)
+        if not merged.get("cover") and tracks and tracks[0].get("thumb"):
+            merged["cover"] = tracks[0]["thumb"]
+            self.request_cover(merged["cover"], 400, lambda pm, t=token: self._detail_cover(t, pm))
+        pg.entry = merged
+        pg.show_songs(kind, merged, tracks)
+        pg.table.mark_playing(self.current_song_id())
+        if auto_play and tracks:
+            self._play_detail_row(0)
+
+    def _play_detail_row(self, row: int):
+        pg = self.page_detail
+        songs = pg.songs or []
+        if not songs or not (0 <= row < len(songs)):
+            return
+        tr = songs[row]
+        if tr.get("url") or tr.get("local_path") or tr.get("source"):
+            self.play_discover_row(songs, row)
+        else:
+            self.play_songs(songs, row)
+
+    def open_detail(self, kind, entry):
+        pg, client = self.page_detail, self.client
+        self.pages.setCurrentWidget(pg)
+        self._detail_token += 1
+        token = self._detail_token
+        pg.entry, pg.kind = dict(entry), kind
+        pg.begin(kind, entry)
+        self.request_cover(entry.get("cover"), 400, lambda pm, t=token: self._detail_cover(t, pm))
+        fn = {"artist": client.artist, "album": client.album, "playlist": client.playlist,
+              "liked": lambda _id: ({"id": "liked", "name": "Liked Songs"}, client.favorites())}[kind]
+        self.run_api(lambda: fn(entry["id"]),
+                     lambda res: self._detail_loaded(token, kind, entry, res),
+                     lambda msg: self._detail_failed(token, msg))
+
+    def _detail_cover(self, token, pm):
+        if token == self._detail_token and pm is not None:
+            self.page_detail.set_cover(pm)
+            self.page_detail.set_tint(dominant_color(pm))
+
+    def _detail_loaded(self, token, kind, entry, res):
+        if token != self._detail_token:
+            return
+        info, items = res
+        merged = dict(entry)
+        merged.update({k: v for k, v in info.items() if v})
+        pg = self.page_detail
+        pg.entry = merged
+        if merged.get("cover") and merged.get("cover") != entry.get("cover"):
+            self.request_cover(merged["cover"], 400, lambda pm, t=token: self._detail_cover(t, pm))
+        if kind == "artist":
+            pg.show_artist(merged, items)
+        else:
+            pg.show_songs(kind, merged, items)
+            pg.table.mark_playing(self.current_song_id())
+
+    def _detail_failed(self, token, msg):
+        if token == self._detail_token:
+            self.page_detail.status.setText(msg)
+
+    def detail_play(self, shuffle=False, enqueue=False):
+        pg = self.page_detail
+
+        def act(songs):
+            songs = list(songs)
+            if not songs:
+                return
+            if any(s.get("url") or s.get("local_path") or s.get("source") for s in songs):
+                if enqueue:
+                    if not self._discover_list:
+                        self._discover_list = list(songs)
+                        self._discover_row = 0
+                        if self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                            self.play_discover_row(self._discover_list, 0)
+                            return
+                    else:
+                        self._discover_list.extend(songs)
+                    n = len(songs)
+                    self.toast("Added to queue: " + (songs[0].get("title", "track") if n == 1 else f"{n} songs"), 1800)
+                    return
+                if shuffle:
+                    random.shuffle(songs)
+                self.play_discover_row(songs, 0)
+                return
+            if shuffle:
+                random.shuffle(songs)
+            self.add_to_queue(songs) if enqueue else self.play_songs(songs, 0)
+
+        if pg.songs:
+            act(pg.songs)
+        elif pg.entry.get("query"):
+            if enqueue:
+                self.toast("Still loading tracks…", 1600)
+            else:
+                self.open_collection({**pg.entry, "auto_play": True})
+        elif self.client:
+            self.fetch_songs_for(pg.entry, pg.kind, act)
+
+    # ---- search ----
+    def on_server_search(self):
+        q = self.server_search.text().strip()
+        if q:
+            self.navigate("search", {"q": q})
+
+    def open_search(self, payload):
+        q = (payload or {}).get("q", "").strip()
+        pg, client = self.page_search, self.client
+        self.pages.setCurrentWidget(pg)
+        if not q:
+            pg.reset("")
+            pg.status.setText("Search your offline songs or free music from YouTube Music, SoundCloud & Archive.")
+            pg.search_input.setFocus()
+            return
+        self._search_token += 1
+        token = self._search_token
+        pg.reset(q)
+        pg.status.setText("Searching offline library & online catalog…")
+
+        # 1. Always search local offline library instantly
+        off_rows = []
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=5)
+            rows = conn.cursor().execute("SELECT title, filepath FROM songs ORDER BY id DESC").fetchall()
+            conn.close()
+            ql = q.lower()
+            for r_i, (raw_t, fp) in enumerate(rows):
+                if fp and os.path.exists(fp) and ql in (raw_t or "").lower():
+                    art, ct = split_track_title(raw_t or "")
+                    off_rows.append({
+                        "id": f"local:{fp}",
+                        "title": ct or raw_t,
+                        "artist": _humanize_name(art) or "Offline",
+                        "album": "Offline Library",
+                        "duration": 0,
+                        "local_path": fp,
+                    })
+        except Exception:
+            pass
+        if off_rows:
+            pg.offline_table.set_songs(off_rows)
+            pg.lbl_offline.show()
+            pg.offline_table.show()
+
+        # 2. Search Navidrome/Jellyfin server if connected, else search YouTube Music via DiscoverSearchWorker
+        if client:
+            self.run_api(lambda: client.search(q), lambda res: self._search_loaded(token, res),
+                         lambda msg: pg.status.setText(msg) if token == self._search_token else None)
+        else:
+            w = DiscoverSearchWorker(q, source="youtube")
+            w.results_signal.connect(lambda ok, res, err, t=token, has_off=bool(off_rows): self._search_online_done(t, ok, res, err, has_off))
+            self._keep_worker(w)
+            self._page_search_worker = w
+            w.start()
+
+    def _search_online_done(self, token: int, ok: bool, res: list, err: str, has_off: bool):
+        if token != self._search_token:
+            return
+        pg = self.page_search
+        if ok and res:
+            pg.table.set_songs(res)
+            pg.lbl_songs.setText("Online Music (YouTube Music)")
+            pg.lbl_songs.show()
+            pg.table.show()
+            pg.status.setText("")
+        else:
+            pg.status.setText("" if has_off else (err or "No matching tracks found."))
+
+    def _play_offline_table_row(self, row: int):
+        songs = self.page_search.offline_table.songs
+        if not (0 <= row < len(songs)):
+            return
+        fp = songs[row].get("local_path") or ""
+        for i in range(self.track_list.count()):
+            if self.track_list.item(i).data(Qt.ItemDataRole.UserRole) == fp:
+                self.play_track_at_row(i)
+                return
+
+    def _offline_table_menu(self, songs, pos):
+        if not songs:
+            return
+        menu = QMenu(self)
+        menu.addAction("▶  Play", lambda: self._play_offline_table_row(
+            next((i for i, s in enumerate(self.page_search.offline_table.songs) if s is songs[0]), 0)))
+        menu.exec(pos)
+
+    def _play_search_song_row(self, row: int):
+        songs = self.page_search.table.songs
+        if not (0 <= row < len(songs)):
+            return
+        if songs[row].get("source"):
+            self.play_discover_row(songs, row)
+        else:
+            self.play_songs(songs, row)
+
+    def _search_song_menu(self, songs, pos):
+        if songs and songs[0].get("source"):
+            self.page_discover.on_song_menu(songs, pos)
+        else:
+            self.song_menu(songs, pos)
+
+    def _search_loaded(self, token, res):
+        if token != self._search_token:
+            return
+        pg = self.page_search
+        if res["artists"]:
+            pg.grid_artists.add_entries(res["artists"], "artist")
+            pg.lbl_artists.show()
+            pg.grid_artists.show()
+        if res["albums"]:
+            pg.grid_albums.add_entries(res["albums"], "album")
+            pg.lbl_albums.show()
+            pg.grid_albums.show()
+        if res["songs"]:
+            pg.table.set_songs(res["songs"])
+            pg.lbl_songs.setText("Songs")
+            pg.lbl_songs.show()
+            pg.table.show()
+            pg.table.mark_playing(self.current_song_id())
+        has_off = bool(pg.offline_table.songs)
+        pg.status.setText("" if (has_off or res["artists"] or res["albums"] or res["songs"]) else "No results.")
+
+    # ---- cards / menus ----
+    def on_card_open(self, entry, kind):
+        if entry.get("kind") == "liked" or entry.get("id") == "liked":
+            if self.client:
+                self.navigate("liked", entry)
+            else:
+                _picks, off_songs, _arts = self._offline_home_entries(200)
+                liked = [s for s in off_songs if is_local_track_liked(s.get("local_path", ""))]
+                songs = liked or off_songs
+                if not songs:
+                    self.toast("Like or download a song first!", 1800)
+                    return
+                self.navigate("collection", {
+                    "kind": "liked",
+                    "name": "Liked Songs",
+                    "subtitle": f"{len(songs)} Liked & Offline Tracks",
+                    "songs": songs,
+                    "cover": entry.get("cover", ""),
+                })
+            return
+        if entry.get("query"):
+            self.open_discover_topic(
+                entry["query"], entry.get("source", "youtube"),
+                auto_play=False, name=entry.get("name", ""), cover=entry.get("cover", "")
+            )
+            return
+        if entry.get("local_path"):
+            self.play_local_file(entry["local_path"], raw_title=entry.get("local_title") or entry.get("name") or "")
+            self.navigate("now")
+            return
+        self.navigate(kind, entry)
+
+    def on_card_play(self, entry, kind):
+        if entry.get("kind") == "liked" or entry.get("id") == "liked":
+            if self.client:
+                self.fetch_songs_for(entry, "liked", lambda songs: self.play_songs(songs, 0))
+            else:
+                _picks, off_songs, _arts = self._offline_home_entries(40)
+                liked = [s for s in off_songs if is_local_track_liked(s.get("local_path", ""))]
+                target = liked or off_songs
+                if target:
+                    self.play_local_file(target[0]["local_path"], raw_title=target[0].get("raw_title") or "")
+                else:
+                    self.toast("Like or download a song first!", 1800)
+            return
+        if entry.get("query"):
+            self.open_discover_topic(entry["query"], entry.get("source", "youtube"), auto_play=True)
+            return
+        if entry.get("local_path"):
+            self.play_local_file(entry["local_path"], raw_title=entry.get("local_title") or entry.get("name") or "")
+            return
+        self.fetch_songs_for(entry, kind, lambda songs: self.play_songs(songs, 0))
+
+    def on_card_context(self, entry, kind, pos):
+        menu = QMenu(self)
+        menu.addAction("▶  Play", lambda: self.on_card_play(entry, kind))
+        menu.addAction("⏭  Play next", lambda: self.fetch_songs_for(entry, kind, lambda s: self.add_to_queue(s, next_up=True)))
+        menu.addAction("＋  Add to queue", lambda: self.fetch_songs_for(entry, kind, self.add_to_queue))
+        menu.addSeparator()
+        menu.addAction("Open", lambda: self.navigate(kind, entry))
+        menu.exec(pos)
+
+    def song_menu(self, songs, pos):
+        if not songs:
+            return
+        s0 = songs[0]
+        is_col = any(s.get("url") or s.get("local_path") or s.get("source") for s in songs)
+        menu = QMenu(self)
+        if is_col:
+            def _play_now():
+                pg_songs = self.page_detail.songs if self.pages.currentWidget() is self.page_detail else []
+                if len(songs) == 1 and pg_songs:
+                    sid = s0.get("id")
+                    for idx, tr in enumerate(pg_songs):
+                        if (sid and tr.get("id") == sid) or tr is s0:
+                            self.play_discover_row(pg_songs, idx)
+                            return
+                self.play_discover_row(list(songs), 0)
+
+            def _enqueue(next_up=False):
+                if not self._discover_list:
+                    self._discover_list = list(songs)
+                    self._discover_row = 0
+                    if self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                        self.play_discover_row(self._discover_list, 0)
+                        return
+                elif next_up:
+                    at = max(0, self._discover_row + 1)
+                    self._discover_list[at:at] = list(songs)
+                else:
+                    self._discover_list.extend(songs)
+                n = len(songs)
+                self.toast(("Playing next: " if next_up else "Added to queue: ") + (s0.get("title", "track") if n == 1 else f"{n} songs"), 1800)
+
+            menu.addAction("▶  Play", _play_now)
+            menu.addAction("⏭  Play next", lambda: _enqueue(True))
+            menu.addAction("＋  Add to queue", lambda: _enqueue(False))
+            if len(songs) == 1:
+                if s0.get("url") or s0.get("direct_url"):
+                    menu.addSeparator()
+                    menu.addAction(
+                        "⬇  Download MP3 (320 kbps)",
+                        lambda s=s0: self.download_track_from_url(
+                            s.get("url") or s.get("direct_url"), "mp3_320",
+                            custom_title=s.get("title", ""), cover_url=s.get("thumb") or s.get("cover", ""),
+                            direct_url=s.get("direct_url", ""),
+                        ),
+                    )
+                    menu.addAction(
+                        "✦  Download FLAC (Lossless)",
+                        lambda s=s0: self.download_track_from_url(
+                            s.get("url") or s.get("direct_url"), "flac",
+                            custom_title=s.get("title", ""), cover_url=s.get("thumb") or s.get("cover", ""),
+                            direct_url=s.get("direct_url", ""),
+                        ),
+                    )
+                    key = s0.get("url") or s0.get("direct_url")
+                    liked = is_stream_liked(key)
+
+                    def _tog_stream(k=key, t=s0.get("title", ""), nl=not liked):
+                        set_stream_liked(k, t, nl)
+                        self.toast("Added to Liked Songs" if nl else "Removed from Liked Songs", 1600)
+
+                    menu.addAction("♡  Remove from Liked Songs" if liked else "♥  Save to Liked Songs", _tog_stream)
+                elif s0.get("local_path"):
+                    fp = s0["local_path"]
+                    liked = is_local_track_liked(fp)
+
+                    def _tog_local(p=fp, nl=not liked):
+                        set_local_track_liked(p, nl)
+                        self._update_track_list_like_icon(p, nl)
+                        self.toast("Added to Liked Songs" if nl else "Removed from Liked Songs", 1600)
+
+                    menu.addSeparator()
+                    menu.addAction("♡  Remove from Liked Songs" if liked else "♥  Save to Liked Songs", _tog_local)
+            menu.exec(pos)
+            return
+
+        menu.addAction("▶  Play", lambda: self.play_songs(songs, 0))
+        menu.addAction("⏭  Play next", lambda: self.add_to_queue(songs, next_up=True))
+        menu.addAction("＋  Add to queue", lambda: self.add_to_queue(songs))
+        if len(songs) == 1 and self.client:
+            s = songs[0]
+            menu.addSeparator()
+            label = "♡  Remove from Liked Songs" if s.get("starred") else "♥  Save to Liked Songs"
+            menu.addAction(label, lambda s=s: self.toggle_song_favorite(s))
+        menu.exec(pos)
+
+    def fetch_songs_for(self, entry, kind, callback):
+        c = self.client
+        if not c:
+            return
+        if kind == "album":
+            fn = lambda: c.album(entry["id"])[1]
+        elif kind == "playlist":
+            fn = lambda: c.playlist(entry["id"])[1]
+        elif kind == "liked":
+            fn = lambda: c.favorites()
+        else:
+            def fn():
+                out = []
+                for a in c.artist(entry["id"])[1]:
+                    out.extend(c.album(a["id"])[1])
+                return out
+        self.run_api(fn, lambda songs: callback(songs) if songs else self.toast("Nothing to play here"))
+
+    # ===================== play queue =====================
+    def new_queue_entry(self, song):
+        self.queue_qid += 1
+        e = dict(song)
+        e["qid"] = self.queue_qid
+        return e
+
+    def queue_index(self):
+        return next((i for i, e in enumerate(self.queue) if e["qid"] == self.queue_current), -1)
+
+    def current_song_id(self):
+        i = self.queue_index() if self.playback_mode == "queue" else -1
+        return self.queue[i]["id"] if i >= 0 else None
+
+    def play_songs(self, songs, start=0):
+        if not songs:
+            return
+        self.queue = [self.new_queue_entry(s) for s in songs]
+        self.play_queue_index(max(0, min(start, len(self.queue) - 1)))
+
+    def add_to_queue(self, songs, next_up=False):
+        songs = list(songs or [])
+        if not songs:
+            return
+        entries = [self.new_queue_entry(s) for s in songs]
+        idle = self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState
+        if not self.queue:
+            self.queue = entries
+            if idle:
+                self.play_queue_index(0)
+                return
+        elif next_up:
+            at = self.queue_index() + 1
+            self.queue[at:at] = entries
+        else:
+            self.queue.extend(entries)
+        self.refresh_queue_view()
+        n = len(entries)
+        self.toast(("Playing next: " if next_up else "Added to queue: ") + (songs[0]["title"] if n == 1 else f"{n} songs"))
+
+    def play_queue_index(self, i):
+        if not self.client or not (0 <= i < len(self.queue)):
+            return
+        e = self.queue[i]
+        self.queue_current = e["qid"]
+        self.playback_mode = "queue"
+        self.current_filepath = ""
+        self._reset_track_progress()
+        url = self.client.stream_url(e["id"])
+        self.player.setSource(QUrl(url))
+        self.player.play()
+        self.on_new_source(url)
+        self.current_source_name = "Library"
+        self.set_display_title(e["title"], e.get("artist", ""))
+        self.fetch_lyrics_for_track(e["title"], e.get("artist", ""), source=url,
+                                    duration_ms=int((e.get("duration") or 0) * 1000), source_label="Library")
+        self.cover_token += 1
+        self._sync_heart_enabled(True)
+        self._sync_heart_ui(bool(e.get("starred")))
+        self.set_now_cover(None)
+        if e.get("cover"):
+            self.request_cover(e["cover"], 400, lambda pm, q=e["qid"]: self.set_now_cover(pm) if (pm is not None and self.queue_current == q) else None)
+        if self.audio_worker and self.audio_worker.isRunning():
+            self.audio_worker.stop()
+            self.audio_worker.wait(50)
+        self.start_audio_analysis(url)
+        self.refresh_queue_view()
+        self.mark_current_song()
+        QTimer.singleShot(30000, lambda q=e["qid"], sid=e["id"]: self._scrobble_if_current(q, sid))
+
+    def _scrobble_if_current(self, qid, song_id):
+        c = self.client
+        if c and self.queue_current == qid and self.playback_mode == "queue":
+            self.run_api(lambda: c.scrobble(song_id), lambda _r: None, lambda _m: None)
+
+    def on_non_queue_playback(self, mode):
+        """An offline-library or streamed (YouTube) song started: leave queue mode."""
+        self.playback_mode = mode
+        self.queue_current = None
+        self._sync_heart_enabled(True)
+        self.set_now_cover(None)
+        self.refresh_queue_view()
+        self.mark_current_song()
+
+    def mark_current_song(self):
+        sid = self.current_song_id()
+        for t in (self.page_detail.table, self.page_search.table, self.page_home.table):
+            t.mark_playing(sid)
+
+    def refresh_cover_label(self):
+        self.cover_label.setPixmap(rounded_pixmap(self.now_cover_pm, 52, 9.0))
+        if hasattr(self, "np_cover_label"):
+            mw = max(80, int(getattr(self, "_np_cov_max_w", getattr(self, "_np_cover_size", 320))))
+            mh = max(80, int(getattr(self, "_np_cov_max_h", getattr(self, "_np_cover_size", 320))))
+            fit_pm = rounded_pixmap_fit(self.now_cover_pm, mw, mh, 20.0)
+            self.np_cover_label.setFixedSize(max(1, fit_pm.width()), max(1, fit_pm.height()))
+            self.np_cover_label.setPixmap(fit_pm)
+
+    def _animate_now_entrance(self):
+        if not hasattr(self, "np_card") or SETTINGS.get("glass_fx", "full") == "off":
+            return
+        try:
+            old_grp = getattr(self, "_np_enter_grp", None)
+            if old_grp is not None:
+                old_grp.stop()
+            eff = QGraphicsOpacityEffect(self.np_card)
+            eff.setOpacity(0.18)
+            self.np_card.setGraphicsEffect(eff)
+            end_pt = self.np_card.pos()
+            start_pt = QPoint(end_pt.x(), end_pt.y() + 18)
+
+            from PyQt6.QtCore import QParallelAnimationGroup
+            grp = QParallelAnimationGroup(self)
+            a_op = QPropertyAnimation(eff, b"opacity", grp)
+            a_op.setDuration(300)
+            a_op.setStartValue(0.18)
+            a_op.setEndValue(1.0)
+            a_op.setEasingCurve(QEasingCurve.Type.OutQuart)
+            a_mv = QPropertyAnimation(self.np_card, b"pos", grp)
+            a_mv.setDuration(320)
+            a_mv.setStartValue(start_pt)
+            a_mv.setEndValue(end_pt)
+            a_mv.setEasingCurve(QEasingCurve.Type.OutQuart)
+            grp.addAnimation(a_op)
+            grp.addAnimation(a_mv)
+
+            def done():
+                try:
+                    self.np_card.setGraphicsEffect(None)
+                except RuntimeError:
+                    pass
+            grp.finished.connect(done)
+            self._np_enter_grp = grp
+            grp.start()
+        except Exception:
+            pass
+
+    def _animate_cover_fade(self):
+        if not hasattr(self, "np_cover_label") or SETTINGS.get("glass_fx", "full") == "off":
+            return
+        try:
+            old = getattr(self, "_cov_fade_anim", None)
+            if old is not None:
+                old.stop()
+            eff = QGraphicsOpacityEffect(self.np_cover_label)
+            eff.setOpacity(0.28)
+            self.np_cover_label.setGraphicsEffect(eff)
+            anim = QPropertyAnimation(eff, b"opacity", self)
+            anim.setDuration(260)
+            anim.setStartValue(0.28)
+            anim.setEndValue(1.0)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            def done():
+                try:
+                    self.np_cover_label.setGraphicsEffect(None)
+                except RuntimeError:
+                    pass
+            anim.finished.connect(done)
+            self._cov_fade_anim = anim
+            anim.start()
+        except Exception:
+            pass
+
+    def set_now_cover(self, pm):
+        """Cover of the playing song: trim letterbox bars, update playbar, Now Playing card & backdrop."""
+        clean_pm = trim_cover_bars(pm) if (pm is not None and not pm.isNull()) else pm
+        had_cov = self.now_cover_pm is not None
+        self.now_cover_pm = clean_pm
+        self.refresh_cover_label()
+        if clean_pm is not None and (not had_cov or SETTINGS.get("glass_fx", "full") != "off"):
+            self._animate_cover_fade()
+        tint = dominant_color(clean_pm) if (clean_pm is not None and SETTINGS.get("dynamic_color", True)) else None
+        backdrop_tint = tint
+        self.backdrop.set_tint(backdrop_tint)
+        if hasattr(self, "np_card"):
+            self.np_card.set_tint(backdrop_tint)
+            self.np_card.set_cover(clean_pm)
+        self.stage.tint = tint
+        self.stage.set_cover(clean_pm)
+        self._save_mpris_cover(clean_pm)
+
+    def _on_video_tint(self, col):
+        if self.now_cover_pm is None and SETTINGS.get("dynamic_color", True):
+            self.backdrop.set_tint(col)
+
+    def refresh_dynamic_color(self):
+        self.set_now_cover(self.now_cover_pm)
+        self.page_detail.update()
+
+    def refresh_queue_view(self):
+        if not hasattr(self, "queue_list"):
+            return
+        ql = self.queue_list
+        ql.blockSignals(True)
+        ql.clear()
+        for e in self.queue:
+            playing = e["qid"] == self.queue_current
+            it = QListWidgetItem(f"{'▶  ' if playing else ''}{e['title']}\n{e.get('artist', '')}  ·  {fmt_duration(e.get('duration'))}")
+            it.setData(Qt.ItemDataRole.UserRole, e)
+            it.setSizeHint(QSize(0, 54))
+            if playing:
+                f = it.font()
+                f.setBold(True)
+                it.setFont(f)
+                it.setForeground(accent_light())
+            ql.addItem(it)
+        ql.blockSignals(False)
+        self.queue_count.setText(f"{len(self.queue)} songs" if self.queue else "")
+        cur = self.queue_index()
+        if cur >= 0:
+            ql.scrollToItem(ql.item(cur))
+
+    def sync_queue_from_view(self):
+        entries = [self.queue_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.queue_list.count())]
+        if all(entries):
+            self.queue = entries
+
+    def queue_context_menu(self, pos):
+        it = self.queue_list.itemAt(pos)
+        if not it:
+            return
+        row = self.queue_list.row(it)
+        menu = QMenu(self)
+        menu.addAction("▶  Play", lambda: self.play_queue_index(row))
+        menu.addAction("✖  Remove from queue", lambda: self.remove_from_queue(row))
+        menu.exec(self.queue_list.mapToGlobal(pos))
+
+    def remove_from_queue(self, row):
+        if 0 <= row < len(self.queue):
+            if self.queue[row]["qid"] == self.queue_current:
+                self.queue_current = None
+            del self.queue[row]
+            self.refresh_queue_view()
+
+    def clear_queue(self):
+        self.queue = []
+        self.queue_current = None
+        self.refresh_queue_view()
+
+    def toggle_queue(self):
+        self.queue_panel.toggle()
+
+    def _set_video_fullscreen(self, enable: bool):
+        enable = bool(enable)
+        if enable == getattr(self, "_is_video_fullscreen", False) and enable == self.isFullScreen():
+            return
+        if getattr(self, "_fs_transitioning", False):
+            return
+        self._fs_transitioning = True
+        try:
+            self._is_video_fullscreen = enable
+            if enable:
+                cur = self.current_nav[0] if self.current_nav else "now"
+                if cur != "now":
+                    self._pre_fs_nav = self.current_nav
+                    self.navigate("now", push=False)
+                else:
+                    self._pre_fs_nav = None
+                    self.pages.setCurrentIndex(0)
+                    self.topbar.hide()
+                self.sidebar_container.hide()
+                self.sidebar_handle.hide()
+                self.queue_panel.hide()
+                self._cw_layout.setContentsMargins(0, 0, 0, 0)
+                self.main_panel.radius = 0.0
+                self.stage.corner_radius = 0.0
+                self.stage.has_search = False
+                self._sync_playbar_visibility()
+                self.main_panel.update()
+                self.stage.update()
+                for b in (self.btn_fullscreen, getattr(self, "np_btn_fullscreen", None)):
+                    if b is not None:
+                        b.set_mode("on")
+                if not self.isFullScreen():
+                    self.showFullScreen()
+                self.setFocus()
+                self.toast("Esc, F11, or double-click to exit full screen", ms=2000)
+            else:
+                self._cw_layout.setContentsMargins(0, 8, 8, 8)
+                self.main_panel.radius = 22.0
+                self.stage.corner_radius = 22.0
+                self.stage.has_search = bool(SETTINGS["show_search"])
+                self.sidebar_container.show()
+                self.sidebar_handle.show()
+                self.queue_panel.show()
+                for b in (self.btn_fullscreen, getattr(self, "np_btn_fullscreen", None)):
+                    if b is not None:
+                        b.set_mode("off")
+                if self.isFullScreen():
+                    self.showNormal()
+                if self._pre_fs_nav is not None:
+                    k, payload = self._pre_fs_nav
+                    self._pre_fs_nav = None
+                    self.navigate(k, payload, push=False)
+                self._sync_playbar_visibility()
+                self.main_panel.update()
+                self.stage.update()
+        finally:
+            self._fs_transitioning = False
+
+    def toggle_fullscreen(self):
+        self._set_video_fullscreen(not (getattr(self, "_is_video_fullscreen", False) or self.isFullScreen()))
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "btn_fullscreen"):
+            fs = self.isFullScreen()
+            if not getattr(self, "_fs_transitioning", False):
+                if not fs and getattr(self, "_is_video_fullscreen", False):
+                    self._set_video_fullscreen(False)
+                    return
+                mode = "on" if (fs or getattr(self, "_is_video_fullscreen", False)) else "off"
+                for b in (self.btn_fullscreen, getattr(self, "np_btn_fullscreen", None)):
+                    if b is not None:
+                        b.set_mode(mode)
+
+    def keyPressEvent(self, event):
+        if getattr(self, "_is_video_fullscreen", False) and event.key() == Qt.Key.Key_Space:
+            if not isinstance(QApplication.focusWidget(), QLineEdit):
+                self.toggle_playback()
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    # ===================== background video disabled (replaced by song-synced backdrop) =====================
+    def init_bg_video(self):
+        self._bg_token = 0
+        self._bg_title = ""
+        self.stage.set_video_frame(None)
+
+    def apply_bg_settings(self):
+        self.stage.update()
+
+    def refresh_bg_video(self):
+        self.stage.set_video_frame(None)
+
+    def stop_bg_video(self):
+        self.stage.set_video_frame(None)
+
+    def start_bg_video(self, title: str, artist: str = "", page_url: str = ""):
+        self.stage.set_video_frame(None)
+
+    def resync_bg_video(self, force=True):
+        pass
+
+    # ===================== red dot mouse pointer =====================
+    def init_dot_cursor(self):
+        self._dot_kind = None
+        self._dot_key = None
+        self._dot_active = False
+        self._dot_hover = 0.0           # eased 0..1: ring opens over clickable things
+        self._dot_press = 0.0           # eased 0..1: ring closes while the button is down
+        self._dot_last_pos = None
+        self._dot_last_btn = None
+        self._dot_last_goal = 0.0
+        self.dot_timer = QTimer(self)
+        self.dot_timer.timeout.connect(self.update_dot_cursor)
+        self.dot_timer.start(32)
+        self.update_dot_cursor(force=True)
+
+    def update_dot_cursor(self, force=False):
+        if not SETTINGS.get("dot_cursor", True):
+            if self._dot_active:
+                QApplication.restoreOverrideCursor()
+                self._dot_active = False
+                self._dot_kind = self._dot_key = None
+            return
+        cur_pos = QCursor.pos()
+        pressed = bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
+        moved = (cur_pos != self._dot_last_pos) or (pressed != self._dot_last_btn)
+        if not force and not moved and self._dot_hover == self._dot_last_goal and self._dot_press in (0.0, 1.0):
+            return
+        if moved or force:
+            self._dot_last_pos = cur_pos
+            self._dot_last_btn = pressed
+            w = QApplication.widgetAt(cur_pos)
+            shape = w.cursor().shape() if w is not None else None
+            extra, hover_goal = "normal", 0.0
+            if shape == Qt.CursorShape.PointingHandCursor:
+                hover_goal = 1.0
+            elif shape == Qt.CursorShape.IBeamCursor:
+                extra = "text"
+            elif shape in (Qt.CursorShape.SplitHCursor, Qt.CursorShape.SizeHorCursor):
+                extra, hover_goal = "resize", 1.0
+            self._dot_last_extra = extra
+            self._dot_last_goal = hover_goal
+        else:
+            extra, hover_goal = getattr(self, "_dot_last_extra", "normal"), self._dot_last_goal
+        self._dot_hover += (hover_goal - self._dot_hover) * 0.5
+        self._dot_press += ((1.0 if pressed else 0.0) - self._dot_press) * 0.6
+        if abs(hover_goal - self._dot_hover) < 0.07:
+            self._dot_hover = hover_goal
+        if abs((1.0 if pressed else 0.0) - self._dot_press) < 0.07:
+            self._dot_press = 1.0 if pressed else 0.0
+        self._dot_kind = "press" if pressed else ("hover" if hover_goal else extra)
+        key = (extra, round(self._dot_hover * 4), round(self._dot_press * 4))
+        if key == self._dot_key and self._dot_active and not force:
+            return
+        self._dot_key = key
+        cur = dot_cursor(*key)
+        if self._dot_active:
+            QApplication.changeOverrideCursor(cur)
+        else:
+            QApplication.setOverrideCursor(cur)
+            self._dot_active = True
 
     def init_mpris(self):
+        self.mpris_bridge = None
         if not HAS_DBUS:
             return
         try:
-            bus = QDBusConnection.sessionBus()
-            bus.registerService("org.mpris.MediaPlayer2.oxygenmusic")
-            bus.registerObject("/org/mpris/MediaPlayer2", self)
-            self.mpris_root = MprisRootAdaptor(self)
-            self.mpris_player = MprisPlayerAdaptor(self)
+            b = MprisBridge("org.mpris.MediaPlayer2.oxygenmusic", self)
+            b.sig_play_pause.connect(self.toggle_playback)
+            b.sig_play.connect(lambda: self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState and self.toggle_playback())
+            b.sig_pause.connect(lambda: self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState and self.toggle_playback())
+            b.sig_stop.connect(self.player.stop)
+            b.sig_next.connect(self.play_next)
+            b.sig_prev.connect(self.play_previous)
+            b.sig_seek_rel_ms.connect(self._mpris_seek_rel)
+            b.sig_set_pos_ms.connect(self.seek_to)
+            b.sig_set_loop.connect(self._mpris_set_loop)
+            b.sig_set_shuffle.connect(self._mpris_set_shuffle)
+            b.sig_set_volume.connect(lambda v: self._sync_volume_ui(int(round(max(0.0, min(1.0, v)) * 100))))
+            b.sig_raise.connect(lambda: (self.showNormal(), self.raise_(), self.activateWindow()))
+            b.sig_quit.connect(QApplication.instance().quit)
+            self.mpris_bridge = b
+            b.start()
+        except Exception:
+            self.mpris_bridge = None
+
+    def _mpris_seek_rel(self, delta_ms: int):
+        cur_ms = self.player.position() if hasattr(self, "player") else 0
+        dur_ms = max(0, getattr(self, "_current_dur_ms", 0))
+        nxt = max(0, cur_ms + int(delta_ms))
+        if dur_ms > 0:
+            nxt = min(dur_ms, nxt)
+        self.seek_to(nxt)
+
+    def _mpris_set_loop(self, val: str):
+        SETTINGS["repeat"] = "one" if val == "Track" else ("all" if val == "Playlist" else "off")
+        save_settings()
+        for btn in (self.btn_repeat, getattr(self, "np_btn_repeat", None)):
+            if btn is not None:
+                btn.set_mode(SETTINGS["repeat"])
+        if self.mpris_bridge is not None:
+            r = SETTINGS["repeat"]
+            self.mpris_bridge.push_state(loop="Track" if r == "one" else ("Playlist" if r == "all" else "None"))
+
+    def _mpris_set_shuffle(self, val: bool):
+        SETTINGS["shuffle"] = bool(val)
+        save_settings()
+        for btn in (self.btn_shuffle, getattr(self, "np_btn_shuffle", None)):
+            if btn is not None:
+                btn.set_mode("on" if SETTINGS["shuffle"] else "off")
+        if self.mpris_bridge is not None:
+            self.mpris_bridge.push_state(shuffle=bool(SETTINGS["shuffle"]))
+
+    def _save_mpris_cover(self, pm):
+        try:
+            if pm is not None and not pm.isNull():
+                scaled = pm.scaled(300, 300, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                from PyQt6.QtCore import QBuffer, QIODevice
+                buf = QBuffer()
+                buf.open(QIODevice.OpenModeFlag.WriteOnly)
+                scaled.save(buf, "PNG")
+                raw = bytes(buf.data())
+                digest = hashlib.md5(raw).hexdigest()[:12]
+                out_path = MPRIS_ART_DIR / f"cover_{digest}.png"
+                if not out_path.exists():
+                    for old in MPRIS_ART_DIR.glob("cover_*.png"):
+                        try:
+                            old.unlink()
+                        except Exception:
+                            pass
+                    out_path.write_bytes(raw)
+                self._mpris_art_uri = QUrl.fromLocalFile(str(out_path)).toString()
+            else:
+                self._mpris_art_uri = ""
+            if getattr(self, "mpris_bridge", None) is not None:
+                self.mpris_bridge.push_state(art_url=self._mpris_art_uri)
         except Exception:
             pass
 
@@ -2300,59 +10667,135 @@ class OxygenMusic(QMainWindow):
         self.tray = QSystemTrayIcon(self.app_icon, self)
         menu = QMenu()
         menu.addAction("Toggle Dark / Light (Ctrl+T)", self.toggle_theme)
+        menu.addAction("Customize… (Ctrl+,)", self.open_customize)
         menu.addAction("Show / Hide", lambda: self.setVisible(not self.isVisible()))
         menu.addAction("Quit", QApplication.instance().quit)
         self.tray.setContextMenu(menu)
         self.tray.show()
 
-    def set_display_title(self, text: str):
-        self.current_title = text
-        self.track_info_label.setText(QFontMetrics(self.track_info_label.font()).elidedText(text, Qt.TextElideMode.ElideRight, self.track_info_label.width()))
+    def set_display_title(self, text: str, sub: str = ""):
+        self.current_title, self.current_sub = text, sub
+        lbl = self.track_info_label
+        fm = QFontMetrics(lbl.font())
+        w = max(40, lbl.width())
+        body = f"<div style='font-weight:600; font-size:10pt;'>{html.escape(fm.elidedText(text, Qt.TextElideMode.ElideRight, w))}</div>"
+        if sub:
+            body += f"<div style='font-size:8.5pt; color:#8a8f98;'>{html.escape(fm.elidedText(sub, Qt.TextElideMode.ElideRight, w))}</div>"
+        lbl.setTextFormat(Qt.TextFormat.RichText)
+        lbl.setText(body)
+        if hasattr(self, "np_title_lbl"):
+            col_w = self.np_left_col.width() if hasattr(self, "np_left_col") and self.np_left_col.width() > 80 else self.np_card.width()
+            nw = max(180, col_w - 20)
+            nfm = QFontMetrics(self.np_title_lbl.font())
+            self.np_title_lbl.setText(nfm.elidedText(text, Qt.TextElideMode.ElideRight, nw))
+            if sub:
+                sfm = QFontMetrics(self.np_artist_lbl.font())
+                self.np_artist_lbl.setText(sfm.elidedText(sub, Qt.TextElideMode.ElideRight, nw))
+                self.np_artist_lbl.show()
+            else:
+                self.np_artist_lbl.clear()
+                self.np_artist_lbl.hide()
+            if hasattr(self, "np_source_pill"):
+                src_lbl = getattr(self, "current_source_name", "OxygenMusic") or "OxygenMusic"
+                pill_txt = f"♫  {src_lbl} · {text}  ▾" if text and text != "No track loaded" else "♫  OxygenMusic  ▾"
+                rw = self.np_right_col.width() if hasattr(self, "np_right_col") and self.np_right_col.width() > 100 else 440
+                sw = self.np_sync_pill.sizeHint().width() if hasattr(self, "np_sync_pill") else 74
+                uw = self.np_util_pill.sizeHint().width() if hasattr(self, "np_util_pill") else 210
+                pill_max = max(120, min(260, rw - uw - sw - 28))
+                pfm = QFontMetrics(self.np_source_pill.font())
+                self.np_source_pill.setText(pfm.elidedText(pill_txt, Qt.TextElideMode.ElideRight, pill_max))
+        if getattr(self, "mpris_bridge", None) is not None:
+            self.mpris_bridge.push_state(
+                title=text or "No track loaded",
+                artist=sub or getattr(self, "current_source_name", "OxygenMusic") or "OxygenMusic",
+                album=getattr(self, "current_source_name", "OxygenMusic") or "OxygenMusic",
+            )
+
+    def closeEvent(self, event):
+        try:
+            self.player.stop()
+            if getattr(self, "mpris_bridge", None) is not None:
+                self.mpris_bridge.stop_loop()
+                self.mpris_bridge.wait(300)
+            if getattr(self, "cloud_server", None) is not None:
+                self.cloud_server.stop()
+            if self.audio_worker and self.audio_worker.isRunning():
+                self.audio_worker.stop()
+            for w in list(getattr(self, "_workers", ())):
+                if w.isRunning():
+                    w.wait(400)
+        except Exception:
+            pass
+        super().closeEvent(event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.set_display_title(self.current_title)
+        self.set_display_title(self.current_title, self.current_sub)
         if hasattr(self, "sidebar_container"):
             self.sidebar_container.set_width(self.sidebar_container.width())  # re-clamp to the new window width
 
     def connect_signals(self):
-        self.player.positionChanged.connect(lambda pos: (self.lbl_time_curr.setText(self.fmt(pos)), self.slider_progress.sync_hardware_pos(pos), self.stage.sync_to_timestamp(pos)))
-        self.player.durationChanged.connect(lambda dur: (self.slider_progress.set_duration(dur), self.lbl_time_total.setText(self.fmt(dur))))
-        self.player.playbackStateChanged.connect(lambda st: (
-            self.btn_play.set_playing(st == QMediaPlayer.PlaybackState.PlayingState),
-            self.stage.set_playing(st == QMediaPlayer.PlaybackState.PlayingState)))
+        self.player.positionChanged.connect(self._sync_pos_ui)
+        self.player.durationChanged.connect(self._sync_dur_ui)
+        self.player.playbackStateChanged.connect(self._on_playback_state_changed)
         self.player.mediaStatusChanged.connect(self.on_media_status_changed)
-        self.slider_progress.position_seek.connect(self.player.setPosition)
+        self.slider_progress.position_seek.connect(self.seek_to)
+        if hasattr(self, "np_slider_progress"):
+            self.np_slider_progress.position_seek.connect(self.seek_to)
         self.track_list.itemDoubleClicked.connect(lambda item: self.play_track_at_row(self.track_list.row(item)))
+
+    def _on_playback_state_changed(self, st):
+        playing = (st == QMediaPlayer.PlaybackState.PlayingState)
+        self.btn_play.set_playing(playing)
+        if hasattr(self, "np_btn_play"):
+            self.np_btn_play.set_playing(playing)
+        if hasattr(self, "np_slider_progress"):
+            self.np_slider_progress.set_playing(playing)
+        if hasattr(self, "lyrics_panel"):
+            self.lyrics_panel.set_playing(playing)
+        self.stage.set_playing(playing)
+        if getattr(self, "mpris_bridge", None) is not None:
+            mpris_st = "Playing" if st == QMediaPlayer.PlaybackState.PlayingState else (
+                "Paused" if st == QMediaPlayer.PlaybackState.PausedState else "Stopped"
+            )
+            self.mpris_bridge.push_state(status=mpris_st)
 
     def show_library_context_menu(self, pos):
         item = self.track_list.itemAt(pos)
         if not item:
             return
         menu = QMenu(self)
-        
+        path = item.data(Qt.ItemDataRole.UserRole)
+        liked = is_local_track_liked(path)
+        like_action = QAction("♡  Remove from Liked Songs" if liked else "♥  Save to Liked Songs", self)
+        like_action.triggered.connect(lambda: self.toggle_local_item_like(item))
+
         info_action = QAction("ℹ️ View Track Details", self)
         info_action.triggered.connect(lambda: self.show_track_details(item))
         
         delete_action = QAction("🗑 Delete Track from Library", self)
         delete_action.triggered.connect(lambda: self.delete_selected_track(item))
         
-        song_title = item.data(Qt.ItemDataRole.ToolTipRole) or item.text().replace("♫  ", "")
+        menu.addAction(like_action)
         menu.addAction(info_action)
-        if load_imported_lyrics(song_title):
-            tap_action = QAction("⏱ Tap-Sync Lyrics…", self)
-            tap_action.triggered.connect(lambda: self.tap_sync_lyrics_for(song_title))
-            menu.addAction(tap_action)
-            remove_action = QAction("✖ Remove Imported Lyrics", self)
-            remove_action.triggered.connect(lambda: self.remove_imported_lyrics_for(song_title))
-            menu.addAction(remove_action)
         menu.addSeparator()
         menu.addAction(delete_action)
         menu.exec(self.track_list.mapToGlobal(pos))
 
+    def toggle_local_item_like(self, item):
+        path = item.data(Qt.ItemDataRole.UserRole)
+        if not path:
+            return
+        new = not is_local_track_liked(path)
+        set_local_track_liked(path, new)
+        self._update_track_list_like_icon(path, new)
+        if self.playback_mode == "library" and self.current_filepath == path:
+            self._sync_heart_ui(new, animate=True)
+        self.toast("Added to Liked Songs" if new else "Removed from Liked Songs", 1600)
+
     def show_track_details(self, item):
         path = item.data(Qt.ItemDataRole.UserRole)
-        title = item.data(Qt.ItemDataRole.ToolTipRole) or item.text().replace("♫  ", "")
+        title = item.data(Qt.ItemDataRole.ToolTipRole) or item.text().replace("♫  ", "").replace("♥  ", "")
         
         file_size = "Unknown"
         file_ext = Path(path).suffix.upper().replace(".", "")
@@ -2374,7 +10817,7 @@ class OxygenMusic(QMainWindow):
 
     def delete_selected_track(self, item):
         path = item.data(Qt.ItemDataRole.UserRole)
-        title = item.data(Qt.ItemDataRole.ToolTipRole) or item.text().replace("♫  ", "")
+        title = item.data(Qt.ItemDataRole.ToolTipRole) or item.text().replace("♫  ", "").replace("♥  ", "")
         
         reply = QMessageBox.question(
             self, "Delete Track",
@@ -2386,6 +10829,9 @@ class OxygenMusic(QMainWindow):
             if self.current_filepath == path:
                 self.player.stop()
                 self.player.setSource(QUrl())
+                self.current_filepath = ""
+                self.current_source = ""
+                self._sync_heart_ui(False)
                 self.set_display_title("No track loaded")
             try:
                 if os.path.exists(path):
@@ -2399,50 +10845,61 @@ class OxygenMusic(QMainWindow):
                 QMessageBox.critical(self, "Error", f"Could not delete track:\n{e}")
 
     def on_media_status_changed(self, status):
-        if status == QMediaPlayer.MediaStatus.EndOfMedia:
-            self.play_next()
+        if self._eq_swap and status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
+            pos, was_playing = self._eq_swap       # equalizer source swap finished: resume exactly where we were
+            self._eq_swap = None
+            self.player.setPosition(pos)
+            if was_playing:
+                self.player.play()
+            self.cleanup_eq_cache()
+        elif status == QMediaPlayer.MediaStatus.EndOfMedia:
+            self.on_track_finished()
 
     def fmt(self, ms):
         s = ms // 1000
         m, s = divmod(s, 60)
         return f"{m}:{s:02d}"
 
+    def play_local_file(self, path: str, raw_title: str = ""):
+        if not path or not os.path.exists(path):
+            return
+        title = raw_title or os.path.splitext(os.path.basename(path))[0]
+        for i in range(self.track_list.count()):
+            if self.track_list.item(i).data(Qt.ItemDataRole.UserRole) == path:
+                self.track_list.setCurrentRow(i)
+                title = self.track_list.item(i).data(Qt.ItemDataRole.ToolTipRole) or title
+                break
+        self.current_filepath = path
+        self._reset_track_progress()
+        self.player.setSource(QUrl.fromLocalFile(path))
+        self.player.play()
+        self.on_new_source(path)
+        artist, clean_t = split_track_title(title)
+        self.current_source_name = "Offline"
+        self.set_display_title(clean_t or title, artist)
+        self.on_non_queue_playback("library")
+        self._sync_heart_ui(is_local_track_liked(path))
+        self.fetch_song_cover(path)
+        self.fetch_lyrics_for_track(clean_t or title, artist, source=path, source_label="Offline", raw_title=title)
+        self.start_audio_analysis(path)
+
     def play_track_at_row(self, row: int):
         if 0 <= row < self.track_list.count():
             self.track_list.setCurrentRow(row)
             item = self.track_list.item(row)
             path = item.data(Qt.ItemDataRole.UserRole)
-            title = item.data(Qt.ItemDataRole.ToolTipRole) or item.text().replace("♫  ", "")
-            if os.path.exists(path):
-                self.current_filepath = path
-                self.player.setSource(QUrl.fromLocalFile(path))
-                self.player.play()
-                self.set_display_title(title)
-
-                if self.audio_worker and self.audio_worker.isRunning():
-                    self.audio_worker.stop()
-                    self.audio_worker.wait(50)
-                self.start_audio_analysis(path)
-
-                self.fetch_lyrics(title)
-    def refresh_translate_button(self):
-        # No translation/import controls are displayed on the visualizer.
-        synced = self.stage.lyrics_state == "ok"
-        self.sync_ctrl.setVisible(synced)
-        if synced:
-            w, h = self.center_stack.width(), self.center_stack.height()
-            self.sync_ctrl.move(int((w - self.sync_ctrl.width()) / 2), int(h - 28 - 34 - 8))
-            self.sync_ctrl.raise_()
-            self.sync_ctrl.set_offset(self.stage.lyric_offset_ms, auto=self.auto_done and not self.manual_offset)
-
-
+            title = item.data(Qt.ItemDataRole.ToolTipRole) or item.text().replace("♫  ", "").replace("♥  ", "")
+            self.play_local_file(path, raw_title=title)
 
     def start_audio_analysis(self, source: str):
         self.audio_token += 1
         token = self.audio_token
         self.current_spectrum = None
+        if self.audio_worker and self.audio_worker.isRunning():
+            self.audio_worker.stop()
         worker = AudioAnalysisWorker(source)
         worker.analysis_ready.connect(lambda spec, t=token: self.on_spectrum_ready(spec, t))
+        self._keep_worker(worker)
         self.audio_worker = worker
         worker.start()
 
@@ -2451,187 +10908,7 @@ class OxygenMusic(QMainWindow):
             return
         self.stage.set_spectrum(spec)
         self.current_spectrum = spec
-        self.auto_align_lyrics()
-
-    def auto_align_lyrics(self):
-        """Once both the lyrics and the song's audio analysis are ready, sync them automatically."""
-        if self.auto_done or self.lyrics_kind is None or self.current_spectrum is None:
-            return
-        try:
-            flux = onset_flux(self.current_spectrum)
-            if self.lyrics_kind == "plain":
-                aligned = auto_align_plain(self.lyrics_base, self.player.duration(), flux)
-                if aligned:
-                    self.stage.set_lyrics(aligned)
-            elif not self.manual_offset:
-                # First correct the LRC against the actual audio, then apply the
-                # remaining global drift.  This is substantially tighter than
-                # applying one offset to the whole song.
-                refined = refine_synced_timing(self.lyrics_base, flux)
-                self.lyrics_base = refined
-                self.stage.set_lyrics(refined)
-                residual = auto_calibrate_offset([t for t, _ in refined], flux)
-                if residual:
-                    shifted = [(max(0, int(t + residual)), line) for t, line in refined]
-                    self.lyrics_base = shifted
-                    self.stage.set_lyrics(shifted)
-                    self.stage.set_lyric_offset(0)
-                else:
-                    self.stage.set_lyric_offset(0)
-            self.auto_done = True
-        except Exception:
-            self.auto_done = True      # never let auto-sync break playback
-        self.refresh_translate_button()
-
-    def adjust_lyrics_offset(self, delta):
-        """Manual timing nudge for the current song (saved). Reset (None) hands control back to automatic sync."""
-        if not self.lyrics_title or not self.stage.lyrics:
-            return
-        if delta is None:
-            try:
-                delete_lyric_offset(self.lyrics_title)
-            except Exception:
-                pass
-            self.manual_offset = False
-            self.stage.set_lyric_offset(0)
-            self.auto_done = False
-            self.auto_align_lyrics()
-            self.refresh_translate_button()
-            return
-        new = max(-15000, min(15000, self.stage.lyric_offset_ms + int(delta)))
-        self.manual_offset = True
-        self.stage.set_lyric_offset(new)
-        self.sync_ctrl.set_offset(new, auto=False)
-        try:
-            save_lyric_offset(self.lyrics_title, new)
-        except Exception:
-            pass
-
-    def tap_sync_lyrics_for(self, title: str):
-        got = load_imported_lyrics(title)
-        if not got:
-            QMessageBox.information(self, "Tap-sync", "Import lyrics for this song first.")
-            return
-        if title != self.lyrics_title or self.player.source().isEmpty():
-            QMessageBox.information(self, "Tap-sync", "Play this song first, then start Tap-sync.")
-            return
-        kind, lines = got
-        texts = [str(x[1]) if kind == "synced" else str(x) for x in lines]
-        self.player.setPosition(0)
-        self.player.play()
-        dlg = TapSyncDialog(self, title, texts)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            try:
-                save_imported_lyrics(title, "synced", [[ms, t] for ms, t in dlg.result_lines()])
-            except Exception as e:
-                QMessageBox.critical(self, "Error", f"Could not save timing:\n{e}")
-                return
-            self.lyrics_token += 1
-            self.try_load_imported(title)
-
-    def try_load_imported(self, title: str) -> bool:
-        """Use lyrics the user imported for this song (they win over any online lookup)."""
-        got = load_imported_lyrics(title)
-        if not got:
-            return False
-        kind, lines = got
-        if kind == "synced":
-            timed = [(int(t), str(x)) for t, x in lines]
-        else:
-            timed = spread_plain_lines([str(x) for x in lines], self.player.duration())
-        self.stage.set_lyrics(timed)
-        self.lyrics_kind = kind
-        self.lyrics_base = timed if kind == "synced" else [str(x) for x in lines]
-        self.auto_done = False
-        self.refresh_translate_button()
-        self.auto_align_lyrics()
-        return True
-
-    def import_lyrics_for(self, title: str):
-        if not title:
-            return
-        dlg = LyricsImportDialog(title, self)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        kind, lines = parse_user_lyrics(dlg.text())
-        if not kind:
-            QMessageBox.warning(self, "Import lyrics", "No lyrics found in that text.")
-            return
-        try:
-            save_imported_lyrics(title, kind, lines)
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"Could not save lyrics:\n{e}")
-            return
-        if title == self.lyrics_title:
-            self.lyrics_token += 1          # cancel any lookup still in flight
-            self.try_load_imported(title)
-        if kind == "plain":
-            if title == self.lyrics_title:
-                ask = QMessageBox.question(
-                    self, "Lyrics saved",
-                    "Saved. These lyrics have no timestamps, so they are only roughly spread across the song.\n\n"
-                    "Tap-sync now to match them exactly to the music?",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.Yes)
-                if ask == QMessageBox.StandardButton.Yes:
-                    self.tap_sync_lyrics_for(title)
-            else:
-                QMessageBox.information(self, "Lyrics saved",
-                                        "Saved. These lyrics have no timestamps, so they are only roughly spread across "
-                                        "the song. Play the song, then right-click it in the library and choose "
-                                        "Tap-Sync Lyrics for exact timing.")
-
-    def remove_imported_lyrics_for(self, title: str):
-        try:
-            delete_imported_lyrics(title)
-        except Exception:
-            return
-        if title == self.lyrics_title:
-            self.fetch_lyrics(title)
-
-    def open_translation_search(self):
-        """Open a web search for an English translation (nothing is fetched or stored by the app)."""
-        artist, track = LyricsWorker.split_title(self.lyrics_title)
-        query = f"{artist} {track} english translation lyrics".strip()
-        QDesktopServices.openUrl(QUrl("https://www.google.com/search?q=" + quote_plus(query)))
-
-    def fetch_lyrics(self, title: str):
-        """Look up the real synced lyrics for the song that just started."""
-        self.lyrics_title = title
-        self.sync_ctrl.hide()
-        saved = load_lyric_offset(title)
-        self.manual_offset = saved is not None          # a fix you saved yourself beats the automatic one
-        self.stage.lyric_offset_ms = saved or 0
-        self.lyrics_kind, self.lyrics_base, self.auto_done = None, None, False
-        self.lyrics_token += 1
-        token = self.lyrics_token
-        self.stage.set_lyrics_state("loading")
-        # short delay so the player knows the track duration (used to pick the right version)
-        QTimer.singleShot(800, lambda: self._launch_lyrics(token, title, 0))
-
-    def _launch_lyrics(self, token: int, title: str, tries: int = 0):
-        if token != self.lyrics_token:
-            return  # a newer song already started
-        dur = self.player.duration()
-        if dur <= 0 and tries < 4:   # duration not known yet -> wait a little
-            QTimer.singleShot(700, lambda: self._launch_lyrics(token, title, tries + 1))
-            return
-        if self.try_load_imported(title):
-            return  # the user's own lyrics for this song
-        worker = LyricsWorker(title, dur / 1000.0 if dur > 0 else 0.0, token)
-        worker.lyrics_ready.connect(self.on_lyrics_ready)
-        self._lyrics_workers = [w for w in self._lyrics_workers if w.isRunning()] + [worker]
-        self.lyrics_worker = worker
-        worker.start()
-
-    def on_lyrics_ready(self, lyrics, token):
-        if token == self.lyrics_token:
-            self.stage.set_lyrics(lyrics)
-            self.lyrics_kind = "synced" if lyrics else None
-            self.lyrics_base = list(lyrics)
-            self.auto_done = False
-            self.refresh_translate_button()
-            self.auto_align_lyrics()
+        self._maybe_auto_silence_offset()
 
     def toggle_playback(self):
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
@@ -2639,10 +10916,23 @@ class OxygenMusic(QMainWindow):
         else:
             if not self.player.source().isEmpty():
                 self.player.play()
+            elif self.queue:
+                self.play_queue_index(0)
             elif self.track_list.count() > 0:
                 self.play_track_at_row(0)
 
     def play_next(self):
+        if self.playback_mode == "discover" and getattr(self, "_discover_list", None):
+            j = next_queue_position(self._discover_row, len(self._discover_list), SETTINGS["shuffle"], SETTINGS["repeat"])
+            if j is not None:
+                self.play_discover_row(self._discover_list, j)
+            return
+        if self.playback_mode == "queue" and self.queue:
+            rep_mode = "all" if SETTINGS["repeat"] == "one" else SETTINGS["repeat"]
+            j = next_queue_position(self.queue_index(), len(self.queue), SETTINGS["shuffle"], rep_mode)
+            if j is not None:
+                self.play_queue_index(j)
+            return
         c = self.track_list.currentRow()
         if c + 1 < self.track_list.count():
             self.play_track_at_row(c + 1)
@@ -2650,8 +10940,23 @@ class OxygenMusic(QMainWindow):
             self.play_track_at_row(0)
 
     def play_previous(self):
+        if self.playback_mode == "discover" and getattr(self, "_discover_list", None):
+            if self.player.position() > 3000 or self._discover_row <= 0:
+                self.seek_to(0)
+            else:
+                self.play_discover_row(self._discover_list, self._discover_row - 1)
+            return
+        if self.playback_mode == "queue" and self.queue:
+            i = self.queue_index()
+            if self.player.position() > 3000 or i <= 0:
+                self.seek_to(0)
+            else:
+                self.play_queue_index(i - 1)
+            return
         c = self.track_list.currentRow()
-        if c - 1 >= 0:
+        if self.player.position() > 3000:
+            self.seek_to(0)
+        elif c - 1 >= 0:
             self.play_track_at_row(c - 1)
 
     def start_online_search(self):
@@ -2664,9 +10969,11 @@ class OxygenMusic(QMainWindow):
         self.attached_search.results_list.addItem(QListWidgetItem("Searching online..."))
         self.attached_search.animate_dropdown(True, target_height=60)
 
-        self.search_worker = SearchWorker(q)
-        self.search_worker.results_signal.connect(self.handle_search_results_finished)
-        self.search_worker.start()
+        w = SearchWorker(q)
+        w.results_signal.connect(self.handle_search_results_finished)
+        self._keep_worker(w)
+        self.search_worker = w
+        w.start()
 
     def handle_search_results_finished(self, success, res, err):
         self.attached_search.results_list.clear()
@@ -2695,50 +11002,86 @@ class OxygenMusic(QMainWindow):
             return
         self.attached_search.animate_dropdown(False)
         self.attached_search.search_input.setText("Loading stream...")
+        self._stream_page_url = url
+        self._stream_token += 1
+        tok = self._stream_token
+        self._pending_stream_meta = ("", "")
 
-        if self.stream_worker and self.stream_worker.isRunning():
-            self.stream_worker.wait(50)
-        self.stream_worker = StreamUrlWorker(url)
-        self.stream_worker.stream_ready.connect(lambda s, su, t, e: self.handle_stream_ready(s, su, title if title != "Online Stream" else t, e))
-        self.stream_worker.start()
+        w = StreamUrlWorker(url, title=title)
+        w.cover_meta.connect(lambda tu, ar, t=tok: setattr(self, "_pending_stream_meta", (tu, ar)) if t == self._stream_token else None)
+        w.stream_ready.connect(lambda s, su, t, e, tok=tok: self.handle_stream_ready(s, su, title if title != "Online Stream" else t, e, token=tok))
+        self._keep_worker(w)
+        self.stream_worker = w
+        w.start()
 
-    def handle_stream_ready(self, success, stream_url, title, err):
-        if success:
-            self.player.setSource(QUrl(stream_url))
+    def handle_stream_ready(self, success, stream_url, title, err, mode="stream", artist_override="", token=None):
+        if token is not None and token != self._stream_token:
+            return
+        if success and stream_url:
+            self.current_filepath = ""
+            self._reset_track_progress()
+            src_qurl = QUrl.fromLocalFile(stream_url) if os.path.exists(str(stream_url)) else QUrl(stream_url)
+            self.player.setSource(src_qurl)
             self.player.play()
-            self.set_display_title(f"⚡ Streaming: {title}")
+            self.on_new_source(stream_url)
+            thumb_url, uploader = getattr(self, "_pending_stream_meta", ("", ""))
+            a, clean_t = split_track_title(title)
+            self.current_source_name = "Home" if mode == "discover" else "Stream"
+            self.set_display_title(clean_t or title, artist_override or a or uploader)
+            self.on_non_queue_playback(mode)
+            key = self._stream_page_url or stream_url
+            self._sync_heart_ui(is_stream_liked(key))
+            if thumb_url:
+                self.fetch_song_cover("", image_url=thumb_url)
+            else:
+                self.set_now_cover(None)
+            self.fetch_lyrics_for_track(
+                clean_t or title, artist_override or a or uploader, source=stream_url,
+                source_label=self.current_source_name, raw_title=title,
+                page_url=getattr(self, "_stream_page_url", ""),
+            )
             self.attached_search.search_input.clear()
-            self.attached_search.search_input.setPlaceholderText('⌘ Type to search online music...')
-
-            if self.audio_worker and self.audio_worker.isRunning():
-                self.audio_worker.stop()
-                self.audio_worker.wait(50)
+            self.attached_search.search_input.setPlaceholderText('Search online music...')
             self.start_audio_analysis(stream_url)
-
-            self.fetch_lyrics(title)
         else:
-            QMessageBox.critical(self, "Streaming Failed", f"Could not stream track:\n{err}")
+            self.toast(f"Playback failed: {err or 'unavailable stream'}", 3200)
+            if hasattr(self, "page_home"):
+                self.page_home.status.setText(f"Could not play “{title}”: {err or 'stream unavailable'}")
             self.attached_search.search_input.clear()
 
-    def download_track_from_url(self, url):
+    def download_track_from_url(self, url, dl_format=None, custom_title="", cover_url="", direct_url=""):
         self.attached_search.animate_dropdown(False)
-        self.attached_search.search_input.setText("Downloading to library...")
+        fmt = dl_format or SETTINGS.get("dl_format", "mp3_320")
+        self.toast(f"Downloading ({fmt.upper().replace('_', ' ')})…", 2000)
 
-        self.download_worker = DownloadWorker(url)
-        self.download_worker.finished_signal.connect(self.handle_download_finished)
-        self.download_worker.start()
+        w = DownloadWorker(url, dl_format=fmt, custom_title=custom_title,
+                           cover_url=cover_url, direct_url=direct_url)
+        w.finished_signal.connect(self.handle_download_finished)
+        self._keep_worker(w)
+        self.download_worker = w
+        w.start()
 
     def handle_download_finished(self, success, path, title):
         if success:
             try:
                 conn = sqlite3.connect(DB_PATH)
-                conn.cursor().execute("INSERT OR REPLACE INTO songs (title, filepath) VALUES (?, ?)", (title, path))
+                conn.cursor().execute(
+                    "INSERT INTO songs (title, filepath) VALUES (?, ?) ON CONFLICT(filepath) DO UPDATE SET title = excluded.title",
+                    (title, path),
+                )
                 conn.commit()
                 conn.close()
                 self.load_library_from_db()
+                if HAS_CLOUD and oxygencloud_server is not None:
+                    try:
+                        oxygencloud_server.rescan_cloud_library()
+                    except Exception:
+                        pass
                 self.attached_search.search_input.clear()
-                self.attached_search.search_input.setPlaceholderText('⌘ Type to search online music...')
-                QMessageBox.information(self, "Download Complete", f"Added to library:\n{title}")
+                self.attached_search.search_input.setPlaceholderText('Search online music...')
+                self.toast(f"Downloaded: {os.path.basename(path)}", 2800)
+                if hasattr(self, "page_discover"):
+                    self.page_discover.status.setText(f"Saved to Offline library: {os.path.basename(path)}")
             except Exception as e:
                 QMessageBox.critical(self, "Error", str(e))
         else:
@@ -2748,12 +11091,17 @@ class OxygenMusic(QMainWindow):
     def load_library_from_db(self):
         self.track_list.clear()
         conn = sqlite3.connect(DB_PATH)
-        for title, path in conn.cursor().execute("SELECT title, filepath FROM songs ORDER BY id DESC").fetchall():
-            item = QListWidgetItem(f"♫  {title}")
+        for title, path, liked in conn.cursor().execute("SELECT title, filepath, COALESCE(liked, 0) FROM songs ORDER BY id DESC").fetchall():
+            item = QListWidgetItem(title)
+            item.setSizeHint(QSize(0, 48))
             item.setData(Qt.ItemDataRole.UserRole, path)
+            item.setData(Qt.ItemDataRole.UserRole + 1, bool(liked))
             item.setData(Qt.ItemDataRole.ToolTipRole, title)
             self.track_list.addItem(item)
         conn.close()
+        self._loaded.discard("home")
+        if hasattr(self, "page_home") and not self.client and self.current_nav and self.current_nav[0] == "home":
+            self.load_home()
 
     def filter_library(self, text: str):
         for i in range(self.track_list.count()):
@@ -2762,6 +11110,9 @@ class OxygenMusic(QMainWindow):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    app.setApplicationName("oxygenmusic")
+    app.setApplicationDisplayName("OxygenMusic")
+    app.setDesktopFileName("oxygenmusic")          # matches oxygenmusic.desktop (icon + taskbar grouping)
     window = OxygenMusic()
     window.show()
     sys.exit(app.exec())

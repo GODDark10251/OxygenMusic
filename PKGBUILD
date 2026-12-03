@@ -1,18 +1,23 @@
-# Maintainer: Chetham Gladwin <chetham@oxygenmusic.local>
+# Maintainer: Chetham Gladwin <chethamgladwin@gmail.com>
 pkgname=oxygen-music
-pkgver=1.0.0
+pkgver=2.0.0
 pkgrel=1
-pkgdesc="A high-performance Linux music player featuring iOS 27 Liquid Glass aesthetics and spatial visualizers"
+pkgdesc="Native Linux music player with ColorOS 17 Liquid Glass UI, built-in OxygenCloud server, synced lyrics, spatial visualizers, and HD MP3/FLAC streaming"
 arch=("any")
-url="https://github.com/chethamgkadwin/oxygenmusic"
+url="https://github.com/GODDark10251/OxygenMusic"
 license=("MIT")
 depends=("python" "python-pyqt6" "python-scipy" "python-numpy" "ffmpeg" "yt-dlp" "python-requests")
-source=("oxygen_music.py" "oxygenmusic.desktop" "oxygenmusic.svg")
-sha256sums=("SKIP" "SKIP" "SKIP")
+optdepends=(
+    "python-mutagen: embedded cover art and tag inspection for OxygenCloud"
+    "python-dbus: MPRIS v2 D-Bus integration for Hyprland/Quickshell/Waybar"
+)
+source=("oxygen_music.py" "oxygencloud_server.py" "oxygenmusic.desktop" "oxygenmusic.svg")
+sha256sums=("SKIP" "SKIP" "SKIP" "SKIP")
 
 package() {
     install -Dm755 "$srcdir/oxygen_music.py" "$pkgdir/usr/share/oxygenmusic/oxygen_music.py"
-    
+    install -Dm644 "$srcdir/oxygencloud_server.py" "$pkgdir/usr/share/oxygenmusic/oxygencloud_server.py"
+
     install -dm755 "$pkgdir/usr/bin"
     ln -s "/usr/share/oxygenmusic/oxygen_music.py" "$pkgdir/usr/bin/oxygenmusic"
 

@@ -1,0 +1,6 @@
+PyQt6
+numpy
+scipy
+requests
+yt-dlp
+mutagen
