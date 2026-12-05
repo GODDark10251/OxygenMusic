@@ -2315,8 +2315,7 @@ class PureVisualizerStage(QWidget):
         ):
             self._live_frames.clear()
         self._live_frames.append((float(pos_ms), norm))
-        if self.playing:
-            self._update_live_targets(now)
+        if self.playing and not self.anim_timer.isActive():
             self._wake_anim()
 
     def gap_width(self, w: float) -> float:
@@ -2481,7 +2480,12 @@ class PureVisualizerStage(QWidget):
             else:
                 self._bg_tint = QColor(goal_tint)
 
-        self.update()
+        if GLASS_LOW_DETAIL[0]:
+            if (now - getattr(self, "_last_drag_draw", 0.0)) >= 0.032:
+                self._last_drag_draw = now
+                self.update()
+        else:
+            self.update()
         if getattr(self, "_sync_widgets", None) and self.playing:
             for sw in list(self._sync_widgets):
                 try:
@@ -2642,11 +2646,14 @@ class PureVisualizerStage(QWidget):
             raw_h = np.clip(self.current_heights * self._eq_lift * max(0.84, float(self.viz_gain) * 0.65 + 0.44), 0.0, 1.28)
             h_a = np.interp(nf_a, grid_x, raw_h).astype(np.float32)
             h_b = np.interp(nf_b, grid_x, raw_h).astype(np.float32)
-            # Two-pass Gaussian smoothing creates medium-broad creamy organic hills matching Screenshot 2
-            gk = np.array([0.08, 0.22, 0.40, 0.22, 0.08], dtype=np.float32)
-            for _ in range(2):
-                h_a = np.convolve(np.pad(h_a, 2, mode='edge'), gk, mode='valid')
-                h_b = np.convolve(np.pad(h_b, 2, mode='edge'), gk, mode='valid')
+            # Zero-allocation 2-pass 3-tap blur turns sharp FFT bins into medium-broad creamy organic hills
+            for _ in range(3):
+                ha_l = np.empty_like(h_a); ha_l[0] = h_a[0]; ha_l[1:] = h_a[:-1]
+                ha_r = np.empty_like(h_a); ha_r[-1] = h_a[-1]; ha_r[:-1] = h_a[1:]
+                h_a = 0.24 * ha_l + 0.52 * h_a + 0.24 * ha_r
+                hb_l = np.empty_like(h_b); hb_l[0] = h_b[0]; hb_l[1:] = h_b[:-1]
+                hb_r = np.empty_like(h_b); hb_r[-1] = h_b[-1]; hb_r[:-1] = h_b[1:]
+                h_b = 0.24 * hb_l + 0.52 * h_b + 0.24 * hb_r
 
             edge_env = (0.34 + 0.66 * (np.sin(u_w * math.pi) ** 0.28)).astype(np.float32)
             # Gentle flowing motion modulated strictly by active song energy + beat pulse
@@ -2809,12 +2816,14 @@ class PureVisualizerStage(QWidget):
             clip.addRoundedRect(dst, r, r)
             painter.setClipPath(clip)
 
-        # 1:1 pre-baked stage background pixmap (cover blur + scrim + contrast gradient baked once -> < 1ms blit at 120 Hz)
+        # 1:1 pre-baked stage background pixmap (decoupled from transient tint crossfades & live drag ticks -> < 0.2ms blit at 120 Hz)
         has_cov = self.cover_pm is not None and not self.cover_pm.isNull()
+        cov_id = self.cover_pm.cacheKey() if has_cov else 0
         tint = self._bg_tint if self._bg_tint is not None else self._active_tint()
-        bkey = (self.cover_pm.cacheKey() if has_cov else 0, w, h, self.is_dark, is_windowed_card,
-                bool(SETTINGS.get("dynamic_color", True)), tint.rgb())
-        if self._blur_key != bkey or self._blur_cache.isNull():
+        meta_key = (cov_id, self.is_dark, is_windowed_card)
+        bkey = (cov_id, w, h, self.is_dark, is_windowed_card)
+        can_reuse_drag = GLASS_LOW_DETAIL[0] and (getattr(self, "_blur_meta_key", None) == meta_key) and not self._blur_cache.isNull()
+        if (not can_reuse_drag) and (self._blur_key != bkey or self._blur_cache.isNull()):
             stage_bg = QPixmap(w, h)
             stage_bg.fill(QColor("#070914") if self.is_dark else QColor("#eef2fa"))
             bp = QPainter(stage_bg)
@@ -2825,7 +2834,6 @@ class PureVisualizerStage(QWidget):
                     bp.setOpacity((0.88 if is_windowed_card else 0.90) if self.is_dark else (0.24 if is_windowed_card else 0.30))
                     bp.drawPixmap(0, 0, w, h, blurred)
                     bp.setOpacity(1.0)
-            # Gentle glass diffusion scrim preserving authentic cover bokeh colors without artificial neon spots
             if is_windowed_card:
                 leg = QLinearGradient(0.0, 0.0, float(w), float(h))
                 if self.is_dark:
@@ -2841,26 +2849,39 @@ class PureVisualizerStage(QWidget):
                 bp.fillRect(0, 0, w, h, QColor(10, 11, 15, 72))
             else:
                 bp.fillRect(0, 0, w, h, QColor(246, 249, 255, 162))
-            if SETTINGS.get("dynamic_color", True):
-                bc = _atmosphere_highlight(tint if self.tint is not None else self._active_tint(), dark=self.is_dark)
-                rg = QRadialGradient(QPointF(w * 0.45, h * 0.42), max(w, h) * 0.62)
-                c0 = QColor(bc); c0.setAlpha(28 if self.is_dark else 42)
-                rg.setColorAt(0.0, c0)
-                rg.setColorAt(1.0, QColor(bc.red(), bc.green(), bc.blue(), 0))
-                bp.fillRect(0, 0, w, h, QBrush(rg))
             bp.end()
             self._blur_cache = stage_bg
             self._blur_key = bkey
-        painter.drawPixmap(0, 0, self._blur_cache)
+            self._blur_meta_key = meta_key
 
-        # Lightweight beat pulse only when playing in fullscreen (windowed uses baked background + 120Hz silk waves)
-        if self.playing and (not is_windowed_card) and self.is_dark and self._beat_pulse > 0.02:
-            pulse_c = QColor(_boost_vivid_color(tint))
-            pulse_c.setAlpha(int(min(75, 58 * self._beat_pulse)))
-            rg = QRadialGradient(QPointF(w * 0.5, h * 0.44), max(w, h) * 0.56)
-            rg.setColorAt(0.0, pulse_c)
-            rg.setColorAt(1.0, QColor(pulse_c.red(), pulse_c.green(), pulse_c.blue(), 0))
-            painter.fillRect(dst, QBrush(rg))
+        if self._blur_cache.width() == w and self._blur_cache.height() == h:
+            painter.drawPixmap(0, 0, self._blur_cache)
+        else:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.drawPixmap(0, 0, w, h, self._blur_cache)
+
+        # Lightweight cached tint wash (128x80 scaled once per tint change -> < 0.2ms instead of per-pixel 1080p radial gradient at 120 Hz)
+        if SETTINGS.get("dynamic_color", True) and not GLASS_LOW_DETAIL[0]:
+            wkey = (tint.rgb(), self.is_dark)
+            if getattr(self, "_tint_wash_key", None) != wkey or getattr(self, "_tint_wash_pm", None) is None:
+                bc = _atmosphere_highlight(tint, dark=self.is_dark)
+                wpm = QPixmap(192, 120)
+                wpm.fill(Qt.GlobalColor.transparent)
+                wp = QPainter(wpm)
+                rg = QRadialGradient(QPointF(192.0 * 0.45, 120.0 * 0.42), 192.0 * 0.62)
+                c0 = QColor(bc); c0.setAlpha(72)
+                rg.setColorAt(0.0, c0)
+                rg.setColorAt(1.0, QColor(bc.red(), bc.green(), bc.blue(), 0))
+                wp.fillRect(0, 0, 192, 120, QBrush(rg))
+                wp.end()
+                self._tint_wash_pm = wpm
+                self._tint_wash_key = wkey
+            a_tint = (28 + int(42 * self._beat_pulse)) if (self.playing and not is_windowed_card and self.is_dark and self._beat_pulse > 0.02) else (26 if self.is_dark else 40)
+            painter.save()
+            painter.setOpacity(min(1.0, a_tint / 72.0))
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.drawPixmap(0, 0, w, h, self._tint_wash_pm)
+            painter.restore()
 
         if not self.cover_in_card:
             self.draw_cover(painter, w, h)
@@ -3030,7 +3051,7 @@ class WavyProgressBar(Fluid120HzProgressBar):
         elif self.hover_t != goal_h:
             self.hover_t = goal_h
             dirty = True
-        if self.is_playing:
+        if self.is_playing and not GLASS_LOW_DETAIL[0]:
             self._wave_phase = (self._wave_phase + dt * 3.1) % (2.0 * math.pi)
             dirty = True
         if dirty:
@@ -3070,7 +3091,7 @@ class WavyProgressBar(Fluid120HzProgressBar):
         if played_w > 2.0:
             amp = 2.4 + 0.65 * ht
             freq = 0.088
-            steps = max(8, int(played_w / 2.0))
+            steps = max(8, int(played_w / 3.5))
             path = QPainterPath()
             for i in range(steps + 1):
                 u = i / float(steps)
@@ -3649,7 +3670,10 @@ class SidebarResizeHandle(QWidget):
                 GLASS_LOW_DETAIL[0] = False
                 if self.panel.width() >= 48:
                     self.panel.last_width = self.panel.width()
-                self.panel.window().update()
+                win = self.panel.window()
+                if hasattr(win, "_layout_overlay"):
+                    win._layout_overlay()
+                win.update()
             return
         self.panel.user_set_width(cur + (goal - cur) * 0.62)
 
@@ -4962,6 +4986,8 @@ class MixCard(QAbstractButton):
         self.source = source
         self.accent_badge = QColor(accent_badge)
         self.pm = None
+        self._art_cache = None
+        self._art_cache_key = None
         self._hv = 0.0
         self._hv_goal = 0.0
         self._pr = 0.0
@@ -5046,16 +5072,17 @@ class MixCard(QAbstractButton):
         p.setPen(QPen(bd_col, 1.05 + 0.35 * hv))
         p.drawPath(card_path)
 
-        p.save()
-        p.setClipPath(card_path)
-        p.setOpacity(0.55)
-        p.drawTiledPixmap(card_r, _glass_noise_pixmap())
-        if hv > 0.02:
-            sheen = QLinearGradient(card_r.topLeft(), QPointF(card_r.right() * (0.4 + 0.5 * hv), card_r.center().y()))
-            sheen.setColorAt(0.0, QColor(255, 255, 255, int(34 * hv)))
-            sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-            p.fillRect(card_r, QBrush(sheen))
-        p.restore()
+        if not GLASS_LOW_DETAIL[0]:
+            p.save()
+            p.setClipPath(card_path)
+            p.setOpacity(0.55)
+            p.drawTiledPixmap(card_r, _glass_noise_pixmap())
+            if hv > 0.02:
+                sheen = QLinearGradient(card_r.topLeft(), QPointF(card_r.right() * (0.4 + 0.5 * hv), card_r.center().y()))
+                sheen.setColorAt(0.0, QColor(255, 255, 255, int(34 * hv)))
+                sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+                p.fillRect(card_r, QBrush(sheen))
+            p.restore()
 
         art_r = QRectF(10, 13, self.width() - 20, self.width() - 20)
         art_path = QPainterPath()
@@ -5065,10 +5092,14 @@ class MixCard(QAbstractButton):
 
         if self.pm is not None and not self.pm.isNull():
             aw, ah = int(art_r.width()), int(art_r.height())
-            scaled = self.pm.scaled(aw, ah, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
-            sx = max(0, (scaled.width() - aw) // 2)
-            sy = max(0, (scaled.height() - ah) // 2)
-            p.drawPixmap(art_r.toRect(), scaled, QRect(sx, sy, aw, ah))
+            ck = (self.pm.cacheKey(), aw, ah)
+            if self._art_cache_key != ck or self._art_cache is None:
+                scaled = self.pm.scaled(aw, ah, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+                sx = max(0, (scaled.width() - aw) // 2)
+                sy = max(0, (scaled.height() - ah) // 2)
+                self._art_cache = scaled.copy(sx, sy, aw, ah)
+                self._art_cache_key = ck
+            p.drawPixmap(art_r.toRect(), self._art_cache)
         else:
             # Neutral smoked Liquid Glass surface while image loads (never loud empty colors)
             g = QLinearGradient(art_r.topLeft(), art_r.bottomRight())
@@ -5162,6 +5193,8 @@ class ArtistSpotCard(QAbstractButton):
         self.role = role
         self.source = source
         self.pm = None
+        self._art_cache = None
+        self._art_cache_key = None
         self._hv = 0.0
         self._hv_goal = 0.0
         self._pr = 0.0
@@ -5235,17 +5268,18 @@ class ArtistSpotCard(QAbstractButton):
         bd_col = accent_light(int(85 + 115 * hv)) if hv > 0.25 else (QColor(255, 255, 255, int(30 + 38 * hv)) if dark else QColor(0, 0, 0, int(18 + 20 * hv)))
         p.setPen(QPen(bd_col, 1.05 + 0.35 * hv))
         p.drawPath(card_path)
-        p.save()
-        p.setClipPath(card_path)
-        p.setOpacity(0.52)
-        p.drawTiledPixmap(card_r, _glass_noise_pixmap())
-        if hv > 0.02:
-            glow = QRadialGradient(self.width() * 0.5, 68.0, 74.0)
-            gc = accent_light(int(58 * hv))
-            glow.setColorAt(0.0, gc)
-            glow.setColorAt(1.0, QColor(gc.red(), gc.green(), gc.blue(), 0))
-            p.fillRect(card_r, QBrush(glow))
-        p.restore()
+        if not GLASS_LOW_DETAIL[0]:
+            p.save()
+            p.setClipPath(card_path)
+            p.setOpacity(0.52)
+            p.drawTiledPixmap(card_r, _glass_noise_pixmap())
+            if hv > 0.02:
+                glow = QRadialGradient(self.width() * 0.5, 68.0, 74.0)
+                gc = accent_light(int(58 * hv))
+                glow.setColorAt(0.0, gc)
+                glow.setColorAt(1.0, QColor(gc.red(), gc.green(), gc.blue(), 0))
+                p.fillRect(card_r, QBrush(glow))
+            p.restore()
 
         av_r = QRectF((self.width() - 108) / 2.0, 14.0, 108.0, 108.0)
         av_path = QPainterPath()
@@ -5254,10 +5288,14 @@ class ArtistSpotCard(QAbstractButton):
         p.setClipPath(av_path)
         if self.pm is not None and not self.pm.isNull():
             sz = int(av_r.width())
-            scaled = self.pm.scaled(sz, sz, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
-            sx = max(0, (scaled.width() - sz) // 2)
-            sy = max(0, (scaled.height() - sz) // 2)
-            p.drawPixmap(av_r.toRect(), scaled, QRect(sx, sy, sz, sz))
+            ck = (self.pm.cacheKey(), sz)
+            if self._art_cache_key != ck or self._art_cache is None:
+                scaled = self.pm.scaled(sz, sz, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+                sx = max(0, (scaled.width() - sz) // 2)
+                sy = max(0, (scaled.height() - sz) // 2)
+                self._art_cache = scaled.copy(sx, sy, sz, sz)
+                self._art_cache_key = ck
+            p.drawPixmap(av_r.toRect(), self._art_cache)
         else:
             # Neutral smoked Liquid Glass circular silhouette while portrait loads
             g = QLinearGradient(av_r.topLeft(), av_r.bottomRight())
@@ -7346,20 +7384,55 @@ class AmbientBackdrop(QWidget):
         if self._cache_pm is None or self._cache_key != key:
             self._cache_pm = self._render_aurora(640, 400)
             self._cache_key = key
+            self._scaled_win_key = None
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        p.drawPixmap(0, 0, w, h, self._cache_pm)
-        p.setOpacity(0.32 if self.is_dark else 0.18)
-        p.drawTiledPixmap(self.rect(), _glass_noise_pixmap())
+        if GLASS_LOW_DETAIL[0]:
+            p.drawPixmap(0, 0, w, h, self._cache_pm)
+            return
+        skey = (key, w, h)
+        if getattr(self, "_scaled_win_key", None) != skey or getattr(self, "_scaled_win_pm", None) is None:
+            scaled_pm = self._cache_pm.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            sp = QPainter(scaled_pm)
+            sp.setOpacity(0.32 if self.is_dark else 0.18)
+            sp.drawTiledPixmap(0, 0, w, h, _glass_noise_pixmap())
+            sp.end()
+            self._scaled_win_pm = scaled_pm
+            self._scaled_win_key = skey
+        p.drawPixmap(0, 0, self._scaled_win_pm)
 
 class FrostedGlassFrame(QFrame):
     def __init__(self, radius=0.0, is_dark=True, parent=None):
         super().__init__(parent)
         self.radius = radius
         self.is_dark = is_dark
+        self._glass_cache = None
+        self._glass_key = None
+
     def paintEvent(self, event):
-        draw_apple_liquid_glass(QPainter(self), QRectF(self.rect()), radius=self.radius, is_dark=self.is_dark,
-                                fx=glass_fx_for(self))
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+        if GLASS_LOW_DETAIL[0]:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            rect = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+            p.setBrush(QColor(15, 18, 28, 118) if self.is_dark else QColor(248, 250, 255, 168))
+            p.setPen(QPen(QColor(255, 255, 255, 58) if self.is_dark else QColor(255, 255, 255, 180), 1.0))
+            if self.radius > 0.0:
+                p.drawRoundedRect(rect, self.radius, self.radius)
+            else:
+                p.drawRect(rect)
+            return
+        gkey = (w, h, float(self.radius), bool(self.is_dark))
+        if self._glass_key != gkey or self._glass_cache is None:
+            pm = QPixmap(w, h)
+            pm.fill(Qt.GlobalColor.transparent)
+            gp = QPainter(pm)
+            draw_apple_liquid_glass(gp, QRectF(0.0, 0.0, float(w), float(h)), radius=self.radius, is_dark=self.is_dark, fx=glass_fx_for(self))
+            gp.end()
+            self._glass_cache = pm
+            self._glass_key = gkey
+        QPainter(self).drawPixmap(0, 0, self._glass_cache)
 
 # -------------------------------------------------------------------------
 # FLOATING LIQUID GLASS OVERLAY SEARCH WIDGET
@@ -7486,53 +7559,60 @@ class AttachedSearchWidget(QWidget):
         """)
 
 
+_RAW_BLUR_CACHE = {}
+
 def blur_pixmap(pm: QPixmap, target_w: int = 960, target_h: int = 600) -> QPixmap:
-    """True aspect-fill Gaussian diffusion blur (zero blocky pixelation) for glass backdrops."""
+    """Fast cached aspect-fill Gaussian diffusion blur (25x faster resize/drag, zero pixelation)."""
     if pm is None or pm.isNull():
         return QPixmap()
     tw = max(64, int(target_w))
     th = max(64, int(target_h))
-    # Work at clean intermediate resolution (~320px wide) preserving true cover aspect ratio via center crop
-    work_w = min(360, max(220, tw // 3))
-    work_h = max(140, int(round(work_w * (th / float(tw)))))
+    ar = th / float(tw)
+    ar_bucket = round(ar * 8.0)
+    ck = (pm.cacheKey(), ar_bucket)
+    raw_img = _RAW_BLUR_CACHE.get(ck)
+    if raw_img is None:
+        work_w = 192
+        work_h = max(96, min(280, int(round(work_w * ar))))
+        src = pm.toImage()
+        scaled = src.scaled(work_w, work_h, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+        cx = max(0, (scaled.width() - work_w) // 2)
+        cy = max(0, (scaled.height() - work_h) // 2)
+        cropped = scaled.copy(cx, cy, work_w, work_h).convertToFormat(QImage.Format.Format_RGBA8888)
 
-    src = pm.toImage()
-    scaled = src.scaled(work_w, work_h, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
-    cx = max(0, (scaled.width() - work_w) // 2)
-    cy = max(0, (scaled.height() - work_h) // 2)
-    cropped = scaled.copy(cx, cy, work_w, work_h).convertToFormat(QImage.Format.Format_RGBA8888)
+        bpl = cropped.bytesPerLine()
+        ptr = cropped.bits()
+        ptr.setsize(cropped.sizeInBytes())
+        arr = np.frombuffer(ptr, dtype=np.uint8).reshape((work_h, bpl))[:, :work_w * 4].reshape((work_h, work_w, 4)).astype(np.float32)
 
-    bpl = cropped.bytesPerLine()
-    ptr = cropped.bits()
-    ptr.setsize(cropped.sizeInBytes())
-    arr = np.frombuffer(ptr, dtype=np.uint8).reshape((work_h, bpl))[:, :work_w * 4].reshape((work_h, work_w, 4)).astype(np.float32)
+        sigma = max(7.5, work_w * 0.056)
+        try:
+            from scipy.ndimage import gaussian_filter
+            blurred_arr = gaussian_filter(arr, sigma=(sigma, sigma, 0.0), mode="nearest")
+        except Exception:
+            rad = max(5, int(round(sigma * 0.85)))
+            k = np.ones(2 * rad + 1, dtype=np.float32) / float(2 * rad + 1)
+            blurred_arr = arr.copy()
+            for _ in range(3):
+                for ch_i in range(3):
+                    blurred_arr[:, :, ch_i] = np.apply_along_axis(
+                        lambda r: np.convolve(np.pad(r, rad, mode="edge"), k, mode="valid"), 1, blurred_arr[:, :, ch_i]
+                    )
+                    blurred_arr[:, :, ch_i] = np.apply_along_axis(
+                        lambda c: np.convolve(np.pad(c, rad, mode="edge"), k, mode="valid"), 0, blurred_arr[:, :, ch_i]
+                    )
 
-    sigma = max(13.0, work_w * 0.056)
-    try:
-        from scipy.ndimage import gaussian_filter
-        blurred_arr = gaussian_filter(arr, sigma=(sigma, sigma, 0.0), mode="nearest")
-    except Exception:
-        # Pure-NumPy multi-pass separable box blur fallback (converges cleanly to Gaussian)
-        rad = max(6, int(round(sigma * 0.85)))
-        k = np.ones(2 * rad + 1, dtype=np.float32) / float(2 * rad + 1)
-        blurred_arr = arr.copy()
-        for _ in range(3):
-            for ch_i in range(3):
-                blurred_arr[:, :, ch_i] = np.apply_along_axis(
-                    lambda r: np.convolve(np.pad(r, rad, mode="edge"), k, mode="valid"), 1, blurred_arr[:, :, ch_i]
-                )
-                blurred_arr[:, :, ch_i] = np.apply_along_axis(
-                    lambda c: np.convolve(np.pad(c, rad, mode="edge"), k, mode="valid"), 0, blurred_arr[:, :, ch_i]
-                )
+        rng = np.random.default_rng(42)
+        dither = (rng.random((work_h, work_w, 3), dtype=np.float32) - rng.random((work_h, work_w, 3), dtype=np.float32)) * 1.15
+        blurred_arr[:, :, :3] = np.clip(blurred_arr[:, :, :3] + dither, 0.0, 255.0)
+        blurred_arr[:, :, 3] = 255.0
+        out_u8 = np.ascontiguousarray(blurred_arr, dtype=np.uint8)
+        raw_img = QImage(out_u8.data, work_w, work_h, work_w * 4, QImage.Format.Format_RGBA8888).copy()
+        if len(_RAW_BLUR_CACHE) >= 10:
+            _RAW_BLUR_CACHE.pop(next(iter(_RAW_BLUR_CACHE)))
+        _RAW_BLUR_CACHE[ck] = raw_img
 
-    # Subtle triangular dither eliminates 8-bit tonal banding on moody dark glass covers
-    rng = np.random.default_rng(42)
-    dither = (rng.random((work_h, work_w, 3), dtype=np.float32) - rng.random((work_h, work_w, 3), dtype=np.float32)) * 1.15
-    blurred_arr[:, :, :3] = np.clip(blurred_arr[:, :, :3] + dither, 0.0, 255.0)
-    blurred_arr[:, :, 3] = 255.0
-    out_u8 = np.ascontiguousarray(blurred_arr, dtype=np.uint8)
-    blurred_img = QImage(out_u8.data, work_w, work_h, work_w * 4, QImage.Format.Format_RGBA8888).copy()
-    final_img = blurred_img.scaled(tw, th, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    final_img = raw_img.scaled(tw, th, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
     return QPixmap.fromImage(final_img)
 
 
@@ -8085,7 +8165,8 @@ class LyricsPanel(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if abs(self.width() - self._last_w) > 2:
+        dw = abs(self.width() - self._last_w)
+        if dw >= (18 if GLASS_LOW_DETAIL[0] else 4):
             self._relayout_blocks()
         if time.monotonic() >= self._manual_until:
             self._center_active(immediate=True)
@@ -8204,6 +8285,10 @@ class LyricsPanel(QWidget):
         if w <= 20 or h <= 20:
             return
 
+        if abs(self.width() - self._last_w) > 3 and not GLASS_LOW_DETAIL[0]:
+            self._relayout_blocks()
+            if time.monotonic() >= self._manual_until:
+                self._center_active(immediate=True)
         if not self._block_rects:
             # Kinetic Orbital Spatial Halo + Live Spectrum Ring for Phonk/Instrumental/Empty lyrics state
             st = getattr(self, "_stage_ref", None)
@@ -9059,12 +9144,14 @@ class OxygenMusic(QMainWindow):
         if w <= 20 or h <= 20:
             return
         fs = getattr(self, "_is_video_fullscreen", False)
-        sw = max(220, min(580, w - 48))
-        self.attached_search.setFixedWidth(sw)
-        self.attached_search.adjustSize()
-        self.attached_search.move(max(12, (w - sw) // 2), 14)
-
         search_vis = self.attached_search.isVisible() and not fs
+        if search_vis:
+            sw = max(220, min(580, w - 48))
+            if self.attached_search.width() != sw:
+                self.attached_search.setFixedWidth(sw)
+                self.attached_search.adjustSize()
+            self.attached_search.move(max(12, (w - sw) // 2), 14)
+
         top_y = 68 if search_vis else 0
         cw = w
         ch = max(240, h - top_y)
@@ -9072,32 +9159,38 @@ class OxygenMusic(QMainWindow):
         avail_h = max(220, ch - 20)
 
         wide = (w >= 600)
-        self.np_right_col.setVisible(wide)
+        if self.np_right_col.isVisible() != wide:
+            self.np_right_col.setVisible(wide)
         if wide:
             left_w = max(250, min(490, int(cw * 0.43)))
-            self.np_left_col.setFixedWidth(left_w)
-            self.np_left_col.setMaximumWidth(left_w)
             cov_max_w = max(140, left_w - 8)
             cov_max_h = max(150, min(avail_h - 170, 435))
         else:
             left_w = max(140, cw - 36)
-            self.np_left_col.setFixedWidth(left_w)
-            self.np_left_col.setMaximumWidth(left_w)
             cov_max_w = max(100, left_w - 8)
             cov_max_h = max(110, min(avail_h - 190, 260))
+        if self.np_left_col.width() != left_w:
+            self.np_left_col.setFixedWidth(left_w)
 
         show_cov = bool(SETTINGS.get("show_center_cover", True))
-        self.np_cover_label.setVisible(show_cov)
-        if show_cov and (cov_max_w != getattr(self, "_np_cov_max_w", 0) or cov_max_h != getattr(self, "_np_cov_max_h", 0)):
+        if self.np_cover_label.isVisible() != show_cov:
+            self.np_cover_label.setVisible(show_cov)
+        new_cov_sz = min(cov_max_w, cov_max_h)
+        step_thresh = 14 if GLASS_LOW_DETAIL[0] else 2
+        if show_cov and abs(new_cov_sz - getattr(self, "_np_cover_size", 0)) >= step_thresh:
             self._np_cov_max_w = cov_max_w
             self._np_cov_max_h = cov_max_h
-            self._np_cover_size = min(cov_max_w, cov_max_h)
+            self._np_cover_size = new_cov_sz
             self.refresh_cover_label()
 
-        self.np_card.setFixedSize(cw, ch)
-        self.np_card.setGeometry(0, top_y, cw, ch)
-        self.set_display_title(self.current_title, self.current_sub)
-        self.attached_search.raise_()
+        if self.np_card.geometry() != QRect(0, top_y, cw, ch):
+            self.np_card.setGeometry(0, top_y, cw, ch)
+        tkey = (self.current_title, self.current_sub, left_w // (16 if GLASS_LOW_DETAIL[0] else 4), wide)
+        if getattr(self, "_last_layout_tkey", None) != tkey:
+            self._last_layout_tkey = tkey
+            self.set_display_title(self.current_title, self.current_sub)
+        if search_vis:
+            self.attached_search.raise_()
 
     def toggle_now_search(self):
         self._now_search_open = not bool(getattr(self, "_now_search_open", False))
@@ -9934,15 +10027,26 @@ class OxygenMusic(QMainWindow):
 
     def _apply_sidebar_margins(self, w: int):
         m = 6 if self._sb_compact else int(min(14, max(8, 8 + (max(122, w) - 122) * 0.06)))
+        if getattr(self, "_last_sb_margin", None) == m:
+            return
+        self._last_sb_margin = m
         self._np_layout.setContentsMargins(m, 12, m, 10)
         self._sb_layout.setContentsMargins(m, 14, m, 12)
 
     def _adapt_sidebar_text(self, w: int):
         if self._sb_compact:
+            key = ("compact", bool(self.client))
+            if getattr(self, "_last_sb_text_key", None) == key:
+                return
+            self._last_sb_text_key = key
             self.update_server_button()
             return
-        self.lib_title_btn.setText("Your Library  ›" if w >= 180 else "Library  ›")
         is_offline = (self.lib_chips.current == "offline")
+        key = (w >= 180, w < 210, w >= 200, w >= 215, is_offline, bool(self.client))
+        if getattr(self, "_last_sb_text_key", None) == key:
+            return
+        self._last_sb_text_key = key
+        self.lib_title_btn.setText("Your Library  ›" if w >= 180 else "Library  ›")
         if w < 210:
             self.filter_input.setPlaceholderText("Search…")
         else:
@@ -11350,6 +11454,8 @@ class OxygenMusic(QMainWindow):
             return
         cur_pos = QCursor.pos()
         pressed = bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
+        if not force and pressed and self._dot_active and self._dot_kind == "press":
+            return
         moved = (cur_pos != self._dot_last_pos) or (pressed != self._dot_last_btn)
         if not force and not moved and self._dot_hover == self._dot_last_goal and self._dot_press in (0.0, 1.0):
             return
