@@ -143,6 +143,8 @@ EQ_BAND_LABELS = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"
 EQ_PRESETS = {
     "Flat":         [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     "Bass Boost":   [6, 5, 4, 2, 0, 0, 0, 0, 0, 0],
+    "Phonk / 808":  [7, 6, 4, 1, -1, 0, 2, 3, 2, 1],
+    "Late Night":   [3, 2, 1, 0, 0, 1, 1, 0, -2, -3],
     "Treble Boost": [0, 0, 0, 0, 0, 1, 2, 4, 5, 6],
     "Vocal":        [-2, -2, -1, 1, 3, 4, 3, 1, 0, -1],
     "Rock":         [4, 3, 2, -1, -2, -1, 2, 3, 4, 4],
@@ -160,14 +162,14 @@ DEFAULT_SETTINGS = {
     "font": "",                    # "" = default
     "animated_backdrop": True,     # legacy (replaced by glass_fx)
     "glass_fx": "full",            # full (60 fps) / balanced (30 fps) / off
-    "settings_version": 4,
+    "settings_version": 6,
     "bg_video": False,             # disabled: song-synced backdrop replaces background video
     "bg_video_file": "",
     "bg_dim": 62,
     "bg_video_offset": 0,
     "show_center_cover": True,     # album cover in the middle of the visualizer
     "dot_cursor": True,            # glowing accent-colored dot as the mouse pointer
-    "viz_style": "peaks",          # bars / wave / dots / peaks
+    "viz_style": "aurora",         # aurora / wave / peaks / bars / dots
     "viz_color": "sync",           # sync / accent / rainbow / mono
     "viz_gain": 1.0,
     "eq_on": False,
@@ -203,8 +205,8 @@ def load_settings():
     g = SETTINGS.get("eq_gains")
     if not (isinstance(g, list) and len(g) == 10 and all(isinstance(x, (int, float)) for x in g)):
         SETTINGS["eq_gains"] = [0] * 10
-    if SETTINGS["viz_style"] not in ("bars", "wave", "dots", "peaks"):
-        SETTINGS["viz_style"] = "peaks"
+    if SETTINGS["viz_style"] not in ("aurora", "bars", "wave", "dots", "peaks"):
+        SETTINGS["viz_style"] = "aurora"
     if SETTINGS["viz_color"] not in ("sync", "accent", "rainbow", "mono"):
         SETTINGS["viz_color"] = "sync"
     migrated = False
@@ -217,13 +219,17 @@ def load_settings():
         if ver < 5:
             SETTINGS["show_center_cover"] = True
             migrated = True
+        if ver < 6:
+            if SETTINGS["viz_style"] in ("peaks", "wave"):
+                SETTINGS["viz_style"] = "aurora"
+            migrated = True
     SETTINGS["bg_video"] = False
     if SETTINGS["repeat"] not in ("off", "all", "one"):
         SETTINGS["repeat"] = "off"
     if SETTINGS["glass_fx"] not in ("full", "balanced", "off"):
         SETTINGS["glass_fx"] = "full"
     SETTINGS["bg_dim"] = max(0, min(95, int(SETTINGS["bg_dim"])))
-    SETTINGS["settings_version"] = 5
+    SETTINGS["settings_version"] = 6
     if migrated:
         save_settings()
 
@@ -2100,9 +2106,11 @@ class _LiveSpectrumAnalyzer:
         self._fft_scale = float(2.0 / max(1e-6, float(np.sum(self._window))))
         self._ring = np.zeros(self.fft_size, dtype=np.float32)
         self._band_cache = {}
+        self.last_sr = 0
 
     def reset(self):
         self._ring.fill(0.0)
+        self.last_sr = 0
 
     def _band_edges(self, sample_rate: int):
         sr = max(8000, int(sample_rate))
@@ -2172,6 +2180,7 @@ class _LiveSpectrumAnalyzer:
         pcm, start_ms, sr = self._decode_mono(buf)
         if pcm is None or len(pcm) == 0:
             return []
+        self.last_sr = int(sr)
         base_ms = start_ms if start_ms >= 0.0 else float(fallback_pos_ms)
         pairs = self._band_edges(sr)
         frames = []
@@ -2227,7 +2236,7 @@ class PureVisualizerStage(QWidget):
         self._band_xp_cache = {}
         self.spatial_phase = 0.0
         # customization (set from the Customize dialog)
-        self.viz_style = "peaks"     # bars / wave / dots / peaks
+        self.viz_style = "aurora"    # aurora / wave / peaks / bars / dots
         self.viz_color = "sync"      # sync / accent / rainbow / mono
         self.viz_gain = 1.0
         self.show_bars = True
@@ -2263,6 +2272,9 @@ class PureVisualizerStage(QWidget):
         self._e_energy = 0.0
         self._e_centroid = 0.4
         self._music_hue_phase = 0.0
+        self._onset_times = deque(maxlen=12)
+        self._last_onset_ts = 0.0
+        self.live_bpm = 0
 
         self.anim_timer = QTimer(self)
         self.anim_timer.timeout.connect(self.physics_tick)
@@ -2291,10 +2303,14 @@ class PureVisualizerStage(QWidget):
             self.target_heights.fill(0.0)
         self._wake_anim()
 
-    def clear_live_spectrum(self):
+    def clear_live_spectrum(self, reset_bpm: bool = False):
         self._live_frames.clear()
         self._live_rx_ts = 0.0
         self._live_agc = 0.24
+        if reset_bpm:
+            self._onset_times.clear()
+            self._last_onset_ts = 0.0
+            self.live_bpm = 0
 
     def push_live_spectrum(self, pos_ms: float, mag_48: np.ndarray, rms: float = 0.0):
         now = time.monotonic()
@@ -2450,6 +2466,30 @@ class PureVisualizerStage(QWidget):
         self._prev_bass = bass
         instant_pulse = min(1.0, beat_flux * 7.5 + max(0.0, bass - 0.42) * 0.95)
         self._beat_pulse = max(self._beat_pulse * math.exp(-dt * 8.0), instant_pulse)
+        if (self.playing and bass > 0.055
+                and (beat_flux > 0.042 or (bass > 0.34 and beat_flux > 0.022))
+                and (now - self._last_onset_ts) >= 0.25):
+            if self._last_onset_ts > 0.0 and (now - self._last_onset_ts) > 2.4:
+                self._onset_times.clear()
+            self._last_onset_ts = now
+            self._onset_times.append(now)
+            if len(self._onset_times) >= 4:
+                intervals = []
+                ts_list = list(self._onset_times)
+                for k_i in range(1, len(ts_list)):
+                    iv = ts_list[k_i] - ts_list[k_i - 1]
+                    while iv < 0.34:
+                        iv *= 2.0
+                    while iv > 0.92:
+                        iv *= 0.5
+                    if 0.34 <= iv <= 0.92:
+                        intervals.append(iv)
+                if len(intervals) >= 3:
+                    intervals.sort()
+                    med_iv = intervals[len(intervals) // 2]
+                    bpm_est = int(round(60.0 / med_iv))
+                    if self.live_bpm == 0 or abs(bpm_est - self.live_bpm) >= 2:
+                        self.live_bpm = bpm_est
 
         ek = 1.0 - math.exp(-dt * 7.5)
         self._e_bass += (bass - self._e_bass) * ek
@@ -2634,19 +2674,16 @@ class PureVisualizerStage(QWidget):
             v_arr = np.convolve(np.pad(v_arr, 1, mode='edge'), k_sm, mode='valid')
             p_arr = np.convolve(np.pad(p_arr, 1, mode='edge'), k_sm, mode='valid')
 
-        if style == "wave":
-            # Organic real-frequency atmospheric wave silhouettes (Screenshot 2 + old Cava curve aesthetic, zero white wireframes)
+        if style in ("wave", "aurora"):
+            # Organic layered Gaussian atmospheric wave silhouettes; "aurora" fuses translucent mist + fine luminous needles
             n_w = min(48, max(28, int(round(float(w) / 30.0))))
             u_w = np.linspace(0.0, 1.0, n_w, dtype=np.float32)
-            # Blend clean mirrored frequency layout with subtle asymmetric directional flow so shapes look organic
             nf_a = np.clip(np.abs(2.0 * u_w - 1.0), 0.0, 1.0)
             nf_b = np.clip(np.abs(1.75 * u_w - 0.85), 0.0, 1.0)
             grid_x = np.linspace(0.0, 1.0, len(self.current_heights), dtype=np.float32)
-            # Use balanced un-crushed gain for atmospheric silhouette while still honoring slider feel
             raw_h = np.clip(self.current_heights * self._eq_lift * max(0.84, float(self.viz_gain) * 0.65 + 0.44), 0.0, 1.28)
             h_a = np.interp(nf_a, grid_x, raw_h).astype(np.float32)
             h_b = np.interp(nf_b, grid_x, raw_h).astype(np.float32)
-            # Zero-allocation 2-pass 3-tap blur turns sharp FFT bins into medium-broad creamy organic hills
             for _ in range(3):
                 ha_l = np.empty_like(h_a); ha_l[0] = h_a[0]; ha_l[1:] = h_a[:-1]
                 ha_r = np.empty_like(h_a); ha_r[-1] = h_a[-1]; ha_r[:-1] = h_a[1:]
@@ -2656,7 +2693,6 @@ class PureVisualizerStage(QWidget):
                 h_b = 0.24 * hb_l + 0.52 * h_b + 0.24 * hb_r
 
             edge_env = (0.34 + 0.66 * (np.sin(u_w * math.pi) ** 0.28)).astype(np.float32)
-            # Gentle flowing motion modulated strictly by active song energy + beat pulse
             motion_drive = min(1.0, self._e_energy * 1.45 + self._beat_pulse * 0.45)
             sway_f = (0.86 + 0.14 * np.sin(u_w * math.pi * 2.2 - self.spatial_phase * 0.55))
             sway_b = (0.84 + 0.16 * np.cos(u_w * math.pi * 1.9 + self.spatial_phase * 0.42))
@@ -2669,14 +2705,15 @@ class PureVisualizerStage(QWidget):
             max_wave_h = min(float(h) * 0.54, max(145.0, float(h) * 0.48))
             tint_col = self._bg_tint if self._bg_tint is not None else self._active_tint()
             atmo_col = _atmosphere_highlight(tint_col, dark=dark_mode)
+            mist_scale = 0.78 if style == "aurora" else 1.0
 
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.setPen(Qt.PenStyle.NoPen)
 
             wave_layers = (
-                (back_v, 1.06, 36 if dark_mode else 26, 18 if dark_mode else 12, 4),
-                (front_v, 1.00, 74 if dark_mode else 48, 38 if dark_mode else 24, 10),
+                (back_v, 1.06, int((36 if dark_mode else 26) * mist_scale), int((18 if dark_mode else 12) * mist_scale), 4),
+                (front_v, 1.00, int((74 if dark_mode else 48) * mist_scale), int((38 if dark_mode else 24) * mist_scale), 10),
             )
             for arr_v, sc_y, a_top, a_mid, a_bot in wave_layers:
                 pts = [
@@ -2707,6 +2744,38 @@ class PureVisualizerStage(QWidget):
                 wg.setColorAt(1.0, c_lo)
                 painter.setBrush(QBrush(wg))
                 painter.drawPath(fill)
+
+            if style == "aurora":
+                # Ultra-fine crisp luminous frequency needles rising smoothly through the mist (LUT-cached per frame)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+                n_needles = min(98, max(48, int(round(span_w / 11.5))))
+                nd_w = 1.9
+                step_nd = (span_w - nd_w) / float(max(1, n_needles - 1))
+                n_lut = 12
+                lut_base = [self._sync_band_color(bi / float(n_lut - 1), 0.52, 225) for bi in range(n_lut)]
+                lut_tip = [(c.lighter(134) if dark_mode else c.darker(118)) for c in lut_base]
+                for kn in range(n_needles):
+                    idx = min(m - 1, int(round(kn * (m - 1) / float(max(1, n_needles - 1)))))
+                    val = float(v_arr[idx])
+                    peak_v = float(p_arr[idx])
+                    nf = float(nf_arr[idx])
+                    li = min(n_lut - 1, int(nf * (n_lut - 1) + 0.5))
+                    nh = max(2.0, val * max_bot_h * 0.84)
+                    nx = pad_x + kn * step_nd
+                    ny = bot_y - nh
+                    rest_a = 0.22 if (val < 0.015 and peak_v < 0.015) else (0.34 + 0.66 * min(1.0, max(val, peak_v) / 0.045))
+                    na = int((212 if dark_mode else 198) * rest_a)
+                    ncol = QColor(lut_base[li]); ncol.setAlpha(na)
+                    painter.fillRect(QRectF(nx, ny, nd_w, nh), ncol)
+                    if nh > 6.0:
+                        tip = QColor(lut_tip[li]); tip.setAlpha(min(255, na + 42))
+                        painter.fillRect(QRectF(nx, ny, nd_w, 2.0), tip)
+                    if peak_v > max(0.016, val + 0.012):
+                        ph = max(nh, peak_v * max_bot_h * 0.84) + 5.0
+                        py = bot_y - min(ph, max_bot_h * 0.90)
+                        if py < ny - 2.0:
+                            pc = QColor(lut_tip[li]); pc.setAlpha(int((226 if dark_mode else 208) * min(1.0, peak_v / 0.032)))
+                            painter.fillRect(QRectF(nx, py, nd_w, 2.0), pc)
 
             painter.restore()
             return
@@ -3112,15 +3181,25 @@ class WavyProgressBar(Fluid120HzProgressBar):
             else:
                 played_col = QColor(255, 255, 255, 212) if dark else accent(230)
             painter.setBrush(Qt.BrushStyle.NoBrush)
+            if dark:
+                glow_col = QColor(played_col)
+                glow_col.setAlpha(int(58 + 26 * ht))
+                painter.setPen(QPen(glow_col, 5.4 + 1.0 * ht, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                painter.drawPath(path)
             painter.setPen(QPen(played_col, 2.25 + 0.4 * ht, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             painter.drawPath(path)
 
-        # Vertical needle playhead
-        bar_w = 2.4 + 0.8 * ht
-        bar_h = 13.0 + 3.5 * ht
+        # Vertical needle playhead with soft ambient bloom
+        bar_w = 2.5 + 0.8 * ht
+        bar_h = 13.5 + 3.5 * ht
         needle_col = QColor(played_col if played_w > 2.0 else (QColor(255, 255, 255, 240) if dark else QColor(20, 22, 28, 240)))
-        needle_col.setAlpha(242)
+        needle_col.setAlpha(246)
         painter.setPen(Qt.PenStyle.NoPen)
+        if dark:
+            nhalo = QColor(needle_col)
+            nhalo.setAlpha(int(64 + 34 * ht))
+            painter.setBrush(nhalo)
+            painter.drawRoundedRect(QRectF(cur_x - bar_w * 1.15, cy - bar_h * 0.58, bar_w * 2.3, bar_h * 1.16), bar_w, bar_w)
         painter.setBrush(needle_col)
         painter.drawRoundedRect(QRectF(cur_x - bar_w / 2.0, cy - bar_h / 2.0, bar_w, bar_h), bar_w / 2.0, bar_w / 2.0)
 
@@ -3328,18 +3407,45 @@ class AnimatedPlayPauseButton(QAbstractButton):
             pr = QRectF(center.x() - pw / 2.0, center.y() - ph / 2.0, pw, ph)
             st = getattr(self, "_stage_ref", None)
             t_col = getattr(st, "_bg_tint", None) if st is not None else None
-            if t_col is not None and SETTINGS.get("dynamic_color", True) and dark_ui:
+            use_atmo = (t_col is not None and SETTINGS.get("dynamic_color", True) and dark_ui)
+            if use_atmo:
                 at = _atmosphere_highlight(t_col, dark=True)
-                fa = 118 if self.underMouse() else 92
-                fill = QColor(int(at.red() * 0.62), int(at.green() * 0.62), int(at.blue() * 0.62), fa)
-                rim = QColor(at.red(), at.green(), at.blue(), 96)
-                glyph = QColor(248, 246, 244, 240)
+                fa_top = 148 if self.underMouse() else 120
+                fa_bot = 112 if self.underMouse() else 88
+                fill_g = QLinearGradient(pr.topLeft(), pr.bottomLeft())
+                fill_g.setColorAt(0.0, QColor(min(255, int(at.red() * 0.72 + 26)), min(255, int(at.green() * 0.72 + 26)), min(255, int(at.blue() * 0.72 + 26)), fa_top))
+                fill_g.setColorAt(1.0, QColor(int(at.red() * 0.56), int(at.green() * 0.56), int(at.blue() * 0.56), fa_bot))
+                rim_col = QColor(min(255, at.red() + 45), min(255, at.green() + 45), min(255, at.blue() + 45), 118)
+                halo_col = at
+                glyph = QColor(250, 248, 246, 246)
             else:
-                fill = QColor(255, 255, 255, 48 if self.underMouse() else 36) if dark_ui else QColor(0, 0, 0, 26 if self.underMouse() else 18)
-                rim = QColor(255, 255, 255, 72) if dark_ui else QColor(0, 0, 0, 28)
-                glyph = QColor(255, 255, 255, 240) if dark_ui else QColor(20, 22, 28, 240)
-            painter.setBrush(fill)
-            painter.setPen(QPen(rim, 1.0))
+                fill_g = QLinearGradient(pr.topLeft(), pr.bottomLeft())
+                if dark_ui:
+                    fa = 64 if self.underMouse() else 46
+                    fill_g.setColorAt(0.0, QColor(255, 255, 255, fa))
+                    fill_g.setColorAt(1.0, QColor(255, 255, 255, max(20, fa - 18)))
+                    rim_col = QColor(255, 255, 255, 86)
+                    halo_col = QColor(255, 255, 255)
+                    glyph = QColor(255, 255, 255, 244)
+                else:
+                    fa = 34 if self.underMouse() else 22
+                    fill_g.setColorAt(0.0, QColor(0, 0, 0, fa))
+                    fill_g.setColorAt(1.0, QColor(0, 0, 0, max(12, fa - 8)))
+                    rim_col = QColor(0, 0, 0, 34)
+                    halo_col = QColor(0, 0, 0)
+                    glyph = QColor(20, 22, 28, 242)
+            # Soft warm bloom halo behind floating squircle button
+            bloom_a = int((38 if dark_ui else 18) + 28 * self.morph_ratio + (self.hover_scale - 1.0) * 180)
+            if bloom_a > 0:
+                rg = QRadialGradient(center, 34.0 * self.hover_scale)
+                hc = QColor(halo_col); hc.setAlpha(max(0, min(140, bloom_a)))
+                rg.setColorAt(0.35, hc)
+                rg.setColorAt(1.0, QColor(halo_col.red(), halo_col.green(), halo_col.blue(), 0))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QBrush(rg))
+                painter.drawEllipse(center, 34.0 * self.hover_scale, 30.0 * self.hover_scale)
+            painter.setBrush(QBrush(fill_g))
+            painter.setPen(QPen(rim_col, 1.05))
             painter.drawRoundedRect(pr, 16.5, 16.5)
         else:
             radius = 23.0 * self.hover_scale
@@ -3791,14 +3897,15 @@ class SkipButton(QAbstractButton):
         painter.drawPath(tri)
 
 class EqRenderWorker(QThread):
-    """Renders the song through a 10-band ffmpeg equalizer into a temporary WAV the player then loads."""
+    """Renders the song through a 10-band ffmpeg equalizer (and optional hall reverb) into a temporary WAV."""
     done = pyqtSignal(str, int)
 
-    def __init__(self, source: str, gains, token: int):
+    def __init__(self, source: str, gains, token: int, reverb: bool = False):
         super().__init__()
         self.source = source
         self.gains = [float(g) for g in gains]
         self.token = token
+        self.reverb = bool(reverb)
         self.proc = None
         self._stopped = False
 
@@ -3807,13 +3914,14 @@ class EqRenderWorker(QThread):
         _kill_proc(self.proc)
 
     @staticmethod
-    def build_filter(gains, safe: bool = False) -> str:
-        """10 band EQ. Boosts get a light level trim + limiter (keeps loudness, no clipping);
-        `safe` = heavier trim without the limiter, used only if this ffmpeg lacks it."""
+    def build_filter(gains, safe: bool = False, reverb: bool = False) -> str:
+        """10 band EQ (+ optional warm room reverb). Boosts get a light level trim + limiter."""
         parts = []
         for f, g in zip(EQ_BANDS, gains):
             if abs(g) > 0.05:
                 parts.append(f"equalizer=f={f}:width_type=q:width=1.2:g={g:.1f}")
+        if reverb:
+            parts.append("aecho=0.8:0.86:55:0.30" if safe else "aecho=0.8:0.86:48|76:0.32|0.20")
         peak = max([g for g in gains] + [0.0])
         if peak > 0.05:
             if safe:
@@ -3830,7 +3938,7 @@ class EqRenderWorker(QThread):
             out = EQ_CACHE_DIR / f"eq_{self.token}_{int(time.time() * 1000)}.wav"
             for safe in (False, True):          # second pass only if the first ffmpeg run fails
                 cmd = ['ffmpeg', '-y', '-nostats', '-loglevel', 'error', '-i', self.source, '-vn',
-                       '-af', self.build_filter(self.gains, safe), '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', str(out)]
+                       '-af', self.build_filter(self.gains, safe, self.reverb), '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', str(out)]
                 self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                              stdin=subprocess.DEVNULL, **_subproc_popen_kwargs())
                 self.proc.wait()
@@ -3901,7 +4009,13 @@ class GearButton(QAbstractButton):
 
 class CustomizeDialog(QDialog):
     """Live-applying settings: Appearance, Visualizer, Equalizer, Layout."""
-    VIZ_STYLES = [("Bars", "bars"), ("Wave", "wave"), ("Dots", "dots"), ("Peaks (falling caps)", "peaks")]
+    VIZ_STYLES = [
+        ("Mist + Needles (Modern)", "aurora"),
+        ("Waves", "wave"),
+        ("Peaks (falling caps)", "peaks"),
+        ("Bars", "bars"),
+        ("Dots", "dots"),
+    ]
     VIZ_COLORS = [("Music sync (beats & art)", "sync"), ("Theme accent", "accent"), ("Rainbow", "rainbow"), ("White / mono", "mono")]
     LAYOUT_ITEMS = [
         ("show_sidebar", "Offline library sidebar"),
@@ -4393,27 +4507,43 @@ def rounded_pixmap(pm, size: int, radius: float, circle: bool = False) -> QPixma
 
 
 def rounded_pixmap_fit(pm, max_w: int, max_h: int, radius: float = 20.0) -> QPixmap:
-    """Render artwork at its true natural aspect ratio without compression or cropping."""
+    """Render artwork at its natural aspect ratio with soft ambient shadow & glass bevel rim."""
     max_w = max(80, int(max_w))
     max_h = max(80, int(max_h))
     if pm is None or pm.isNull():
         side = min(max_w, max_h)
         return rounded_pixmap(None, side, radius)
-    scaled = pm.scaled(max_w, max_h, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    pad_x, pad_top, pad_bot = 10, 4, 14
+    scaled = pm.scaled(
+        max(60, max_w - pad_x * 2),
+        max(60, max_h - pad_top - pad_bot),
+        Qt.AspectRatioMode.KeepAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    )
     w, h = max(1, scaled.width()), max(1, scaled.height())
-    out = QPixmap(w, h)
+    out = QPixmap(w + pad_x * 2, h + pad_top + pad_bot)
     out.fill(Qt.GlobalColor.transparent)
     p = QPainter(out)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-    r = QRectF(0, 0, w, h)
+    r = QRectF(pad_x, pad_top, w, h)
+    # Feathered ambient drop shadow directly beneath the cover
+    p.setPen(Qt.PenStyle.NoPen)
+    for dy, spread, alpha in ((10.0, 5.0, 26), (6.0, 2.5, 42), (3.0, 0.8, 54)):
+        p.setBrush(QColor(0, 0, 0, alpha))
+        p.drawRoundedRect(r.adjusted(-spread, dy - spread * 0.4, spread, dy + spread), radius + spread * 0.6, radius + spread * 0.6)
     path = QPainterPath()
     path.addRoundedRect(r, radius, radius)
     p.setClipPath(path)
-    p.drawPixmap(QRect(0, 0, w, h), scaled)
+    p.drawPixmap(r.toRect(), scaled)
     p.setClipping(False)
+    # Subtle glass specular edge around the cover
+    edge_grad = QLinearGradient(r.topLeft(), r.bottomRight())
+    edge_grad.setColorAt(0.0, QColor(255, 255, 255, 86))
+    edge_grad.setColorAt(0.45, QColor(255, 255, 255, 26))
+    edge_grad.setColorAt(1.0, QColor(255, 255, 255, 42))
     p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(QPen(QColor(255, 255, 255, 52), 1.0))
+    p.setPen(QPen(QBrush(edge_grad), 1.15))
     p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
     p.end()
     return out
@@ -8023,6 +8153,7 @@ class LyricsPanel(QWidget):
     nudge_offset_requested = pyqtSignal(int)
     reset_offset_requested = pyqtSignal()
     search_lyrics_requested = pyqtSignal()
+    copy_line_requested = pyqtSignal(str)
 
     def __init__(self, is_dark=True, parent=None):
         super().__init__(parent)
@@ -8244,28 +8375,38 @@ class LyricsPanel(QWidget):
             self.update()
 
     def mousePressEvent(self, event):
-        if self.synced and self._block_rects:
+        if self._block_rects:
             pt = event.position() + QPointF(0.0, self.scroll_y)
             hit_ts = None
-            for r, ts, _t in self._block_rects:
-                if ts >= 0 and r.adjusted(0, -8, 0, 8).contains(pt):
-                    hit_ts = ts
+            hit_txt = ""
+            for r, ts, txt in self._block_rects:
+                if r.adjusted(0, -8, 0, 8).contains(pt):
+                    hit_ts = ts if ts >= 0 else None
+                    hit_txt = str(txt or "").strip()
                     break
-            if event.button() == Qt.MouseButton.LeftButton and hit_ts is not None:
+            if self.synced and event.button() == Qt.MouseButton.LeftButton and hit_ts is not None:
                 self._manual_until = 0.0
                 self.seek_requested.emit(max(0, hit_ts + int(self.offset_ms)))
                 event.accept()
                 return
             if event.button() == Qt.MouseButton.RightButton:
                 menu = QMenu(self)
-                if hit_ts is not None:
-                    menu.addAction("Sync this line to current time", lambda t=hit_ts: self.sync_line_requested.emit(t))
+                if hit_txt:
+                    menu.addAction("Copy Lyric Line", lambda t=hit_txt: self.copy_line_requested.emit(t))
+                if self.synced:
+                    if hit_ts is not None:
+                        menu.addAction("Sync this line to current time", lambda t=hit_ts: self.sync_line_requested.emit(t))
+                    if hit_txt or hit_ts is not None:
+                        menu.addSeparator()
+                    menu.addAction("Earlier (-0.5s)", lambda: self.nudge_offset_requested.emit(-500))
+                    menu.addAction("Later (+0.5s)", lambda: self.nudge_offset_requested.emit(500))
+                    menu.addAction("Reset offset (0.0s)", self.reset_offset_requested.emit)
                     menu.addSeparator()
-                menu.addAction("Earlier (-0.5s)", lambda: self.nudge_offset_requested.emit(-500))
-                menu.addAction("Later (+0.5s)", lambda: self.nudge_offset_requested.emit(500))
-                menu.addAction("Reset offset (0.0s)", self.reset_offset_requested.emit)
-                menu.addSeparator()
-                menu.addAction("Search Online Lyrics / Versions…", self.search_lyrics_requested.emit)
+                    menu.addAction("Search Online Lyrics / Versions…", self.search_lyrics_requested.emit)
+                else:
+                    if hit_txt:
+                        menu.addSeparator()
+                    menu.addAction("Search Online Lyrics…", self.search_lyrics_requested.emit)
                 menu.exec(self.mapToGlobal(event.position().toPoint()))
                 event.accept()
                 return
@@ -8441,16 +8582,29 @@ class NowPlayingPlayBar(QFrame):
             if t_col is not None and SETTINGS.get("dynamic_color", True):
                 surf = _atmosphere_surface(t_col, dark=True)
                 hi = _atmosphere_highlight(t_col, dark=True)
-                fill = QColor(surf.red(), surf.green(), surf.blue(), 112)
-                rim = QColor(hi.red(), hi.green(), hi.blue(), 42)
+                bg_g = QLinearGradient(r.topLeft(), r.bottomLeft())
+                bg_g.setColorAt(0.0, QColor(min(255, surf.red() + 8), min(255, surf.green() + 8), min(255, surf.blue() + 8), 124))
+                bg_g.setColorAt(1.0, QColor(surf.red(), surf.green(), surf.blue(), 102))
+                rim_g = QLinearGradient(r.topLeft(), r.bottomLeft())
+                rim_g.setColorAt(0.0, QColor(hi.red(), hi.green(), hi.blue(), 68))
+                rim_g.setColorAt(0.45, QColor(hi.red(), hi.green(), hi.blue(), 26))
+                rim_g.setColorAt(1.0, QColor(255, 255, 255, 18))
             else:
-                fill = QColor(20, 20, 26, 96)
-                rim = QColor(255, 255, 255, 42)
+                bg_g = QLinearGradient(r.topLeft(), r.bottomLeft())
+                bg_g.setColorAt(0.0, QColor(28, 28, 36, 114))
+                bg_g.setColorAt(1.0, QColor(18, 18, 24, 92))
+                rim_g = QLinearGradient(r.topLeft(), r.bottomLeft())
+                rim_g.setColorAt(0.0, QColor(255, 255, 255, 62))
+                rim_g.setColorAt(1.0, QColor(255, 255, 255, 22))
         else:
-            fill = QColor(255, 255, 255, 144)
-            rim = QColor(0, 0, 0, 24)
-        painter.setBrush(fill)
-        painter.setPen(QPen(rim, 1.0))
+            bg_g = QLinearGradient(r.topLeft(), r.bottomLeft())
+            bg_g.setColorAt(0.0, QColor(255, 255, 255, 158))
+            bg_g.setColorAt(1.0, QColor(246, 247, 252, 134))
+            rim_g = QLinearGradient(r.topLeft(), r.bottomLeft())
+            rim_g.setColorAt(0.0, QColor(255, 255, 255, 200))
+            rim_g.setColorAt(1.0, QColor(0, 0, 0, 24))
+        painter.setBrush(QBrush(bg_g))
+        painter.setPen(QPen(QBrush(rim_g), 1.05))
         painter.drawPath(path)
 
 
@@ -8519,6 +8673,17 @@ class OxygenMusic(QMainWindow):
         self.current_sub = ""
         self.current_source_name = "OxygenMusic"
         self._current_dur_ms = 0
+        self._live_sr = 0
+        self._live_codec = ""
+        self._shown_bpm = 0
+        self._last_audio_badge_txt = ""
+        self._vibe_speed = 1.0
+        self._vibe_reverb = False
+        self._sleep_mode = "off"
+        self._sleep_deadline = 0.0
+        self._sleep_pre_vol = None
+        self._sleep_timer = QTimer(self)
+        self._sleep_timer.timeout.connect(self._sleep_tick)
         self._workers = set()
         self._stream_token = 0
         self._mpris_art_uri = ""
@@ -8765,8 +8930,19 @@ class OxygenMusic(QMainWindow):
         self.np_artist_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.np_artist_lbl.setStyleSheet("font-size: 10.5pt; font-weight: 500; color: rgba(232, 238, 248, 0.80); background: transparent;")
         self.np_artist_lbl.hide()
+        self.np_audio_badge = QLabel("")
+        self.np_audio_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.np_audio_badge.setFixedHeight(20)
+        self.np_audio_badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.np_audio_badge.setStyleSheet(
+            "font-size: 7.7pt; font-weight: 700; letter-spacing: 0.4px; color: rgba(232, 238, 248, 0.78); "
+            "background: rgba(255, 255, 255, 0.09); border: 1px solid rgba(255, 255, 255, 0.12); "
+            "border-radius: 10px; padding: 1px 9px;"
+        )
+        self.np_audio_badge.hide()
         tb_l.addWidget(self.np_title_lbl)
         tb_l.addWidget(self.np_artist_lbl)
+        tb_l.addWidget(self.np_audio_badge, 0, Qt.AlignmentFlag.AlignHCenter)
         npc_l.addWidget(self.np_title_box)
 
         # Frosted rounded playbar container directly beneath cover & title
@@ -8837,6 +9013,7 @@ class OxygenMusic(QMainWindow):
         self.lyrics_panel.nudge_offset_requested.connect(self._nudge_lyrics_offset)
         self.lyrics_panel.reset_offset_requested.connect(lambda: self.set_lyrics_offset(0, persist=True))
         self.lyrics_panel.search_lyrics_requested.connect(self.open_lyrics_search_dialog)
+        self.lyrics_panel.copy_line_requested.connect(self._copy_lyric_line)
         npr_l.addWidget(self.lyrics_panel, 1)
 
         np_bot_row = QHBoxLayout()
@@ -8855,6 +9032,18 @@ class OxygenMusic(QMainWindow):
         )
         self.np_sync_pill.clicked.connect(self.open_lyrics_sync_menu)
         np_bot_row.addWidget(self.np_sync_pill)
+
+        self.np_vibe_pill = QPushButton("✨ Vibe ▾")
+        self.np_vibe_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.np_vibe_pill.setToolTip("Audio Vibe (Slowed / Sped Up / Reverb / Bass) & Sleep Timer")
+        self.np_vibe_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.np_vibe_pill.setStyleSheet(
+            "QPushButton { background: rgba(255, 255, 255, 0.12); border: 1px solid rgba(255, 255, 255, 0.16); "
+            "border-radius: 15px; padding: 6px 11px; font-size: 8.6pt; font-weight: 600; color: rgba(242, 245, 252, 0.92); } "
+            "QPushButton:hover { background: rgba(255, 255, 255, 0.22); border-color: rgba(255, 255, 255, 0.30); }"
+        )
+        self.np_vibe_pill.clicked.connect(self.open_vibe_menu)
+        np_bot_row.addWidget(self.np_vibe_pill)
 
         self.np_source_pill = QPushButton("♫  OxygenMusic  ▾")
         self.np_source_pill.setMinimumWidth(0)
@@ -9164,11 +9353,11 @@ class OxygenMusic(QMainWindow):
         if wide:
             left_w = max(250, min(490, int(cw * 0.43)))
             cov_max_w = max(140, left_w - 8)
-            cov_max_h = max(150, min(avail_h - 170, 435))
+            cov_max_h = max(150, min(avail_h - 188, 430))
         else:
             left_w = max(140, cw - 36)
             cov_max_w = max(100, left_w - 8)
-            cov_max_h = max(110, min(avail_h - 190, 260))
+            cov_max_h = max(110, min(avail_h - 205, 250))
         if self.np_left_col.width() != left_w:
             self.np_left_col.setFixedWidth(left_w)
 
@@ -9233,6 +9422,9 @@ class OxygenMusic(QMainWindow):
         if hasattr(self, "lyrics_panel"):
             self.lyrics_panel.sync_pos(pos)
         self.stage.sync_to_timestamp(pos)
+        cur_bpm = int(getattr(self.stage, "live_bpm", 0) or 0)
+        if cur_bpm != getattr(self, "_shown_bpm", 0):
+            self._update_audio_badge()
         if hasattr(self, "mpris_bridge") and self.mpris_bridge is not None:
             self.mpris_bridge.set_position_us(int(max(0, pos)) * 1000)
 
@@ -9257,6 +9449,10 @@ class OxygenMusic(QMainWindow):
         pos_fallback = float(self.player.position()) if hasattr(self, "player") else 0.0
         for frame_ms, bands_48, rms in analyzer.process(buf, pos_fallback):
             stage.push_live_spectrum(frame_ms, bands_48, rms)
+        sr = int(getattr(analyzer, "last_sr", 0) or 0)
+        if sr > 0 and sr != getattr(self, "_live_sr", 0):
+            self._live_sr = sr
+            self._update_audio_badge()
 
     def seek_to(self, pos: int):
         if hasattr(self, "stage"):
@@ -9270,9 +9466,13 @@ class OxygenMusic(QMainWindow):
 
     def _reset_track_progress(self):
         self._current_dur_ms = 0
-        self.stage.clear_live_spectrum()
+        self._live_sr = 0
+        self._live_codec = ""
+        self._shown_bpm = 0
+        self.stage.clear_live_spectrum(reset_bpm=True)
         if getattr(self, "_live_analyzer", None) is not None:
             self._live_analyzer.reset()
+        self._update_audio_badge()
         self.stage.set_spectrum(None)
         self.stage.sync_to_timestamp(0)
         for sl in (self.slider_progress, getattr(self, "np_slider_progress", None)):
@@ -9615,7 +9815,10 @@ class OxygenMusic(QMainWindow):
             f"QPushButton:hover {{ background: {pill_hov}; border-color: {pill_bd}; }}"
         )
         self.np_sync_pill.setStyleSheet(pill_style)
+        if hasattr(self, "np_vibe_pill"):
+            self.np_vibe_pill.setStyleSheet(pill_style)
         self.np_source_pill.setStyleSheet(pill_style)
+        self.update_server_button()
         self.np_util_pill.setStyleSheet(
             f"QFrame {{ background: {pill_bg}; border: 1px solid {pill_bd}; border-radius: 15px; }}"
         )
@@ -9635,6 +9838,14 @@ class OxygenMusic(QMainWindow):
         self.logo_label.update()
         sub_c = "rgba(232, 238, 248, 0.80)" if self.is_dark_mode else "rgba(45, 50, 62, 0.78)"
         self.np_artist_lbl.setStyleSheet(f"font-size: 10.5pt; font-weight: 500; color: {sub_c}; background: transparent;")
+        if hasattr(self, "np_audio_badge"):
+            badge_bg = "rgba(255, 255, 255, 0.09)" if self.is_dark_mode else "rgba(0, 0, 0, 0.06)"
+            badge_bd = "rgba(255, 255, 255, 0.13)" if self.is_dark_mode else "rgba(0, 0, 0, 0.10)"
+            badge_fg = "rgba(235, 240, 250, 0.82)" if self.is_dark_mode else "rgba(35, 38, 48, 0.82)"
+            self.np_audio_badge.setStyleSheet(
+                f"font-size: 7.7pt; font-weight: 700; letter-spacing: 0.4px; color: {badge_fg}; "
+                f"background: {badge_bg}; border: 1px solid {badge_bd}; border-radius: 10px; padding: 1px 9px;"
+            )
         tm_c = "rgba(215, 222, 234, 0.85)" if self.is_dark_mode else "rgba(55, 60, 72, 0.85)"
         self.np_lbl_curr.setStyleSheet(f"color: {tm_c}; font-size: 8.5pt; font-weight: 500; background: transparent;")
         self.np_lbl_total.setStyleSheet(f"color: {tm_c}; font-size: 8.5pt; font-weight: 500; background: transparent;")
@@ -9727,8 +9938,183 @@ class OxygenMusic(QMainWindow):
             act.setCheckable(True)
             act.setChecked(SETTINGS["viz_style"] == key)
             act.triggered.connect(lambda _=False, k=key: self.quick_viz_style(k))
+        vibe_menu = menu.addMenu("✨ Vibe & speed")
+        self._populate_vibe_actions(vibe_menu)
+        sleep_menu = menu.addMenu("🌙 Sleep timer")
+        self._populate_sleep_actions(sleep_menu)
         menu.addAction("Toggle dark / light   Ctrl+T", self.toggle_theme)
         menu.exec(global_pos)
+
+    def _copy_lyric_line(self, line_text: str):
+        line = str(line_text or "").strip()
+        if not line:
+            return
+        title = (self.current_title or "").strip()
+        sub = (self.current_sub or "").strip()
+        if title and title != "No track loaded":
+            attr = f"— {title}" + (f", {sub}" if sub else "")
+            payload = f'"{line}"\n{attr}'
+        else:
+            payload = line
+        QApplication.clipboard().setText(payload)
+        self.toast("Copied lyric line to clipboard", 1800)
+
+    def _update_vibe_pill(self):
+        pill = getattr(self, "np_vibe_pill", None)
+        if pill is None:
+            return
+        bits = []
+        spd = float(getattr(self, "_vibe_speed", 1.0) or 1.0)
+        if abs(spd - 1.0) > 0.01:
+            icon = "🌙" if spd < 1.0 else "⚡"
+            bits.append(f"{icon} {spd:.2f}×".rstrip("0").rstrip(".") if spd != 0.85 else "🌙 0.85×")
+            if getattr(self, "_vibe_reverb", False):
+                bits[-1] += " + Verb"
+        elif getattr(self, "_vibe_reverb", False):
+            bits.append("✨ Reverb")
+        mode = getattr(self, "_sleep_mode", "off")
+        if mode == "track":
+            bits.append("🌙 End")
+        elif mode == "minutes":
+            rem_s = max(0.0, self._sleep_deadline - time.monotonic())
+            rem_m = max(1, int(math.ceil(rem_s / 60.0)))
+            bits.append(f"🌙 {rem_m}m")
+        txt = (" · ".join(bits) + " ▾") if bits else "✨ Vibe ▾"
+        if pill.text() != txt:
+            pill.setText(txt)
+            self.set_display_title(self.current_title, self.current_sub)
+
+    def set_vibe_mode(self, speed: float = 1.0, reverb: bool = False, eq_preset: str = None, label: str = None):
+        speed = max(0.5, min(1.5, float(speed)))
+        reverb = bool(reverb)
+        prev_reverb = bool(getattr(self, "_vibe_reverb", False))
+        self._vibe_speed = speed
+        self._vibe_reverb = reverb
+        if hasattr(self, "player"):
+            try:
+                self.player.setPlaybackRate(speed)
+            except Exception:
+                pass
+        if hasattr(self, "stage"):
+            self.stage._onset_times.clear()
+            self.stage._last_onset_ts = 0.0
+        eq_changed = False
+        if eq_preset and eq_preset in EQ_PRESETS:
+            if eq_preset == "Flat" and not reverb:
+                SETTINGS["eq_gains"] = list(EQ_PRESETS["Flat"])
+                SETTINGS["eq_preset"] = "Flat"
+                SETTINGS["eq_on"] = False
+            else:
+                SETTINGS["eq_gains"] = list(EQ_PRESETS[eq_preset])
+                SETTINGS["eq_preset"] = eq_preset
+                SETTINGS["eq_on"] = True
+            save_settings()
+            eq_changed = True
+            dlg = getattr(self, "_customize", None)
+            if dlg is not None:
+                try:
+                    dlg._sync_sliders()
+                    dlg.combo_preset.blockSignals(True)
+                    dlg.combo_preset.setCurrentText(SETTINGS["eq_preset"])
+                    dlg.combo_preset.blockSignals(False)
+                    dlg.cb_eq.setChecked(SETTINGS["eq_on"])
+                except Exception:
+                    pass
+        self._update_vibe_pill()
+        if eq_changed or reverb != prev_reverb:
+            self.request_eq_apply(40)
+        if label:
+            self.toast(f"Vibe: {label}", 1800)
+
+    def _populate_vibe_actions(self, menu):
+        spd = float(getattr(self, "_vibe_speed", 1.0) or 1.0)
+        rvb = bool(getattr(self, "_vibe_reverb", False))
+        eq_on = bool(SETTINGS.get("eq_on", False))
+        preset = SETTINGS.get("eq_preset", "Flat")
+
+        presets = [
+            ("Normal (1.00×)", 1.0, False, "Flat", abs(spd - 1.0) < 0.01 and not rvb and not eq_on),
+            ("🌙 Slowed Mood (0.85×, Instant)", 0.85, False, None, abs(spd - 0.85) < 0.02 and not rvb),
+            ("🌊 Slowed + Reverb (0.85× + Hall)", 0.85, True, "Late Night", abs(spd - 0.85) < 0.02 and rvb),
+            ("⚡ Sped Up / Nightcore (1.16×, Instant)", 1.16, False, None, abs(spd - 1.16) < 0.02 and not rvb),
+            ("🔥 Deep Phonk / 808 Bass", 1.0, False, "Phonk / 808", abs(spd - 1.0) < 0.01 and eq_on and preset == "Phonk / 808"),
+            ("🎤 Studio Vocal Focus", 1.0, False, "Vocal", abs(spd - 1.0) < 0.01 and eq_on and preset == "Vocal"),
+        ]
+        for lbl, sp, rv, eqp, chk in presets:
+            act = menu.addAction(lbl)
+            act.setCheckable(True)
+            act.setChecked(chk)
+            act.triggered.connect(lambda _=False, s=sp, r=rv, e=eqp, l=lbl: self.set_vibe_mode(s, r, e, l))
+
+    def _populate_sleep_actions(self, menu):
+        mode = getattr(self, "_sleep_mode", "off")
+        for mins in (15, 30, 45, 60):
+            act = menu.addAction(f"{mins} minutes")
+            act.triggered.connect(lambda _=False, m=mins: self.set_sleep_timer("minutes", m))
+        act_tr = menu.addAction("End of current track")
+        act_tr.setCheckable(True)
+        act_tr.setChecked(mode == "track")
+        act_tr.triggered.connect(lambda: self.set_sleep_timer("track"))
+        if mode != "off":
+            menu.addSeparator()
+            menu.addAction("Turn off sleep timer", lambda: self.set_sleep_timer("off"))
+
+    def open_vibe_menu(self):
+        menu = QMenu(self)
+        self._populate_vibe_actions(menu)
+        menu.addSeparator()
+        sub = menu.addMenu("🌙 Sleep timer")
+        self._populate_sleep_actions(sub)
+        menu.exec(self.np_vibe_pill.mapToGlobal(QPoint(0, -menu.sizeHint().height())))
+
+    def set_sleep_timer(self, mode: str, minutes: int = 0):
+        self._cancel_sleep_volume_restore()
+        if mode == "off" or (mode == "minutes" and minutes <= 0):
+            self._sleep_mode = "off"
+            self._sleep_deadline = 0.0
+            self._sleep_timer.stop()
+            self._update_vibe_pill()
+            self.toast("Sleep timer off", 1500)
+            return
+        if mode == "track":
+            self._sleep_mode = "track"
+            self._sleep_deadline = 0.0
+            self._sleep_timer.stop()
+            self._update_vibe_pill()
+            self.toast("Sleep timer: pausing after current track", 2000)
+            return
+        self._sleep_mode = "minutes"
+        self._sleep_deadline = time.monotonic() + float(minutes) * 60.0
+        self._sleep_pre_vol = self.vol_slider.value() if hasattr(self, "vol_slider") else 85
+        if not self._sleep_timer.isActive():
+            self._sleep_timer.start(500)
+        self._update_vibe_pill()
+        self.toast(f"Sleep timer set for {minutes} min", 1800)
+
+    def _cancel_sleep_volume_restore(self):
+        pre = getattr(self, "_sleep_pre_vol", None)
+        if pre is not None and hasattr(self, "audio_output"):
+            self.audio_output.setVolume(max(0, min(100, int(pre))) / 100.0)
+        self._sleep_pre_vol = None
+
+    def _sleep_tick(self):
+        if getattr(self, "_sleep_mode", "off") != "minutes":
+            self._sleep_timer.stop()
+            return
+        rem = self._sleep_deadline - time.monotonic()
+        if rem <= 0.0:
+            if hasattr(self, "player"):
+                self.player.pause()
+            self._sleep_timer.stop()
+            self._sleep_mode = "off"
+            self._cancel_sleep_volume_restore()
+            self._update_vibe_pill()
+            self.toast("Sleep timer finished — playback paused", 2600)
+            return
+        if rem <= 5.0 and hasattr(self, "audio_output"):
+            pre = self._sleep_pre_vol if self._sleep_pre_vol is not None else (self.vol_slider.value() if hasattr(self, "vol_slider") else 85)
+            self.audio_output.setVolume((max(0, min(100, int(pre))) / 100.0) * max(0.0, rem / 5.0))
+        self._update_vibe_pill()
 
     def quick_viz_style(self, key: str):
         SETTINGS["viz_style"] = key
@@ -9765,23 +10151,81 @@ class OxygenMusic(QMainWindow):
     def request_eq_apply(self, delay_ms: int = 700):
         self.eq_timer.start(delay_ms)     # debounce slider drags
 
+    @staticmethod
+    def _detect_audio_codec(source: str) -> str:
+        s = str(source or "").strip()
+        if not s:
+            return ""
+        low = s.split("?", 1)[0].lower()
+        for ext, label in (
+            (".flac", "FLAC"), (".wav", "WAV"), (".alac", "ALAC"),
+            (".m4a", "AAC"), (".aac", "AAC"), (".opus", "OPUS"),
+            (".ogg", "OGG"), (".mp3", "MP3"), (".webm", "WEB"),
+        ):
+            if low.endswith(ext):
+                return label
+        return "STREAM" if "://" in s else "AUDIO"
+
+    def _update_audio_badge(self):
+        badge = getattr(self, "np_audio_badge", None)
+        if badge is None:
+            return
+        if not getattr(self, "current_source", "") or self.current_title in ("", "No track loaded"):
+            self._shown_bpm = 0
+            if self._last_audio_badge_txt:
+                self._last_audio_badge_txt = ""
+                badge.clear()
+                badge.hide()
+            return
+        parts = []
+        codec = getattr(self, "_live_codec", "")
+        if codec:
+            parts.append(codec)
+        sr = int(getattr(self, "_live_sr", 0) or 0)
+        if sr > 0:
+            sr_khz = sr / 1000.0
+            parts.append(f"{sr_khz:.1f} kHz" if abs(sr_khz - round(sr_khz)) > 0.05 else f"{int(round(sr_khz))} kHz")
+        bpm = int(getattr(self.stage, "live_bpm", 0) or 0)
+        self._shown_bpm = bpm
+        if bpm > 0:
+            parts.append(f"♩ {bpm} BPM")
+        txt = " · ".join(parts)
+        if txt != self._last_audio_badge_txt:
+            self._last_audio_badge_txt = txt
+            if txt:
+                badge.setText(txt)
+                badge.show()
+            else:
+                badge.clear()
+                badge.hide()
+
     def on_new_source(self, source: str):
         """A new song just started playing from `source` (original file or stream URL)."""
         self.current_source = source
+        self._live_codec = self._detect_audio_codec(source)
+        self._update_audio_badge()
         self.eq_active_file = ""
         self._eq_swap = None
         self.eq_token += 1
         if self.eq_worker and self.eq_worker.isRunning():
             self.eq_worker.stop()
         gains = [float(g) for g in SETTINGS["eq_gains"]]
-        if SETTINGS["eq_on"] and any(abs(g) > 0.05 for g in gains):
+        rvb = bool(getattr(self, "_vibe_reverb", False))
+        spd = float(getattr(self, "_vibe_speed", 1.0) or 1.0)
+        if hasattr(self, "player"):
+            try:
+                self.player.setPlaybackRate(spd)
+            except Exception:
+                pass
+        if (SETTINGS["eq_on"] and any(abs(g) > 0.05 for g in gains)) or rvb:
             self.apply_equalizer()
 
     def apply_equalizer(self):
         if not self.current_source:
             return
         gains = [float(g) for g in SETTINGS["eq_gains"]]
-        active = SETTINGS["eq_on"] and any(abs(g) > 0.05 for g in gains)
+        rvb = bool(getattr(self, "_vibe_reverb", False))
+        active = (SETTINGS["eq_on"] and any(abs(g) > 0.05 for g in gains)) or rvb
         self.eq_token += 1
         token = self.eq_token
         if self.eq_worker and self.eq_worker.isRunning():
@@ -9792,7 +10236,7 @@ class OxygenMusic(QMainWindow):
             self.set_eq_status("Equalizer off" if not SETTINGS["eq_on"] else "Flat - nothing to apply")
             return
         self.set_eq_status("Applying equalizer…")
-        worker = EqRenderWorker(self.current_source, gains, token)
+        worker = EqRenderWorker(self.current_source, gains, token, reverb=rvb)
         worker.done.connect(self.on_eq_rendered)
         self._eq_workers = [w for w in self._eq_workers if w.isRunning()] + [worker]
         self.eq_worker = worker
@@ -10103,6 +10547,21 @@ class OxygenMusic(QMainWindow):
     def update_server_button(self, w: int = None):
         if w is None:
             w = self.sidebar_container.width() if hasattr(self, "sidebar_container") else 280
+        dark = bool(getattr(self, "is_dark_mode", True))
+        if self.client:
+            self.server_btn.setStyleSheet(
+                "QPushButton { background: rgba(22, 196, 127, 0.14); border: 1px solid rgba(22, 196, 127, 0.45); "
+                "border-radius: 16px; padding: 6px 12px; font-weight: 600; color: " + ("#8ef3c5" if dark else "#0f7a4e") + "; } "
+                "QPushButton:hover { background: rgba(22, 196, 127, 0.24); border-color: rgba(22, 196, 127, 0.65); }"
+            )
+        else:
+            bg = "rgba(255, 255, 255, 0.07)" if dark else "rgba(0, 0, 0, 0.05)"
+            bd = "rgba(255, 255, 255, 0.14)" if dark else "rgba(0, 0, 0, 0.12)"
+            fg = "rgba(232, 236, 246, 0.88)" if dark else "rgba(32, 36, 46, 0.88)"
+            self.server_btn.setStyleSheet(
+                f"QPushButton {{ background: {bg}; border: 1px solid {bd}; border-radius: 16px; padding: 6px 12px; color: {fg}; }} "
+                f"QPushButton:hover {{ background: {'rgba(255, 255, 255, 0.14)' if dark else 'rgba(0, 0, 0, 0.09)'}; }}"
+            )
         if self._sb_compact:
             self.server_btn.setText("●" if self.client else "＋")
             self.server_btn.setToolTip("Connected to " + self.client.url if self.client else "Connect to a server")
@@ -10265,7 +10724,15 @@ class OxygenMusic(QMainWindow):
         self._lib_cache.pop("playlists", None)
 
     def on_track_finished(self):
-        """The song ended: honour repeat / shuffle, otherwise just go to the next one."""
+        """The song ended: honour sleep timer / repeat / shuffle, otherwise advance."""
+        if getattr(self, "_sleep_mode", "off") == "track":
+            if hasattr(self, "player"):
+                self.player.pause()
+            self._sleep_mode = "off"
+            self._sleep_deadline = 0.0
+            self._update_vibe_pill()
+            self.toast("Sleep timer: paused after track", 2400)
+            return
         if self.playback_mode == "queue" and self.queue:
             j = next_queue_position(self.queue_index(), len(self.queue), SETTINGS["shuffle"], SETTINGS["repeat"])
             if j is not None:
@@ -11607,10 +12074,12 @@ class OxygenMusic(QMainWindow):
                 pill_txt = f"♫  {src_lbl} · {text}  ▾" if text and text != "No track loaded" else "♫  OxygenMusic  ▾"
                 rw = self.np_right_col.width() if hasattr(self, "np_right_col") and self.np_right_col.width() > 100 else 440
                 sw = self.np_sync_pill.sizeHint().width() if hasattr(self, "np_sync_pill") else 74
+                vw = self.np_vibe_pill.sizeHint().width() if hasattr(self, "np_vibe_pill") else 84
                 uw = self.np_util_pill.sizeHint().width() if hasattr(self, "np_util_pill") else 210
-                pill_max = max(120, min(260, rw - uw - sw - 28))
+                pill_max = max(84, min(220, rw - uw - sw - vw - 68))
                 pfm = QFontMetrics(self.np_source_pill.font())
                 self.np_source_pill.setText(pfm.elidedText(pill_txt, Qt.TextElideMode.ElideRight, pill_max))
+                self.np_source_pill.setMaximumWidth(max(114, pill_max + 32))
         if getattr(self, "mpris_bridge", None) is not None:
             self.mpris_bridge.push_state(
                 title=text or "No track loaded",
@@ -11791,6 +12260,13 @@ class OxygenMusic(QMainWindow):
                 QMessageBox.critical(self, "Error", f"Could not delete track:\n{e}")
 
     def on_media_status_changed(self, status):
+        if status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
+            spd = float(getattr(self, "_vibe_speed", 1.0) or 1.0)
+            if abs(self.player.playbackRate() - spd) > 0.01:
+                try:
+                    self.player.setPlaybackRate(spd)
+                except Exception:
+                    pass
         if self._eq_swap and status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
             pos, was_playing = self._eq_swap       # equalizer source swap finished: resume exactly where we were
             self._eq_swap = None
