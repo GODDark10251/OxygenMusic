@@ -2212,7 +2212,7 @@ class PureVisualizerStage(QWidget):
         self.corner_radius = 22.0
         self.num_bars_half = 96
         self._bar_x = np.linspace(0.0, 1.0, self.num_bars_half, dtype=np.float32)
-        self._eq_lift = np.linspace(0.86, 1.52, self.num_bars_half, dtype=np.float32)
+        self._eq_lift = np.linspace(1.04, 1.32, self.num_bars_half, dtype=np.float32)
         self._sync_pos_ms = 0.0
         self._sync_ts = time.monotonic()
         self.current_heights = np.zeros(self.num_bars_half, dtype=np.float32)
@@ -2251,6 +2251,7 @@ class PureVisualizerStage(QWidget):
         self._video_tint_target = None
         self._video_tint = None
         self._bg_tint = None
+        self._had_cover = False
         self._emitted_vid_tint = None
         self._vid_tint_sample_ts = 0.0
         self._vid_tint_emit_ts = 0.0
@@ -2481,11 +2482,17 @@ class PureVisualizerStage(QWidget):
                 self._bg_tint = QColor(goal_tint)
 
         self.update()
-        if self.playing and getattr(self, "_sync_widgets", None):
+        if getattr(self, "_sync_widgets", None) and self.playing:
             for sw in list(self._sync_widgets):
                 try:
                     if not getattr(sw, "_block_rects", None):
                         sw.update()
+                except Exception:
+                    pass
+        if getattr(self, "_theme_widgets", None) and bg_settling:
+            for tw in list(self._theme_widgets):
+                try:
+                    tw.update()
                 except Exception:
                     pass
         if (not self.playing and not bg_settling and self.cover_in >= 1.0
@@ -2521,26 +2528,34 @@ class PureVisualizerStage(QWidget):
                 c = c.lighter(int(100 + 25 * (intensity - 0.6)))
             c.setAlpha(a)
             return c
-        # Default "sync": rich harmonic music-sync colors reactive to bass, centroid, treble & beats
+        # Default "sync": authentic atmospheric song-sync colors aligned smoothly with the album art
         ah, asat, aval, _ = base.getHsvF()
-        if ah < 0.0 or asat < 0.15:
+        if ah < 0.0 or asat < 0.08:
             fh, fs, _, _ = accent().getHsvF()
             ah = max(0.0, fh)
-            asat = max(0.76, fs)
+            asat = max(0.32, fs * 0.72)
         hue_shift = (
-            -0.022 * self._e_bass
-            + 0.045 * (self._e_centroid - 0.35)
-            + 0.018 * math.sin(self._music_hue_phase)
-            + norm_f * (0.045 + 0.025 * self._e_high)
+            -0.016 * self._e_bass
+            + 0.032 * (self._e_centroid - 0.35)
+            + 0.012 * math.sin(self._music_hue_phase)
+            + norm_f * (0.032 + 0.018 * self._e_high)
         )
         hue = (ah + hue_shift) % 1.0
-        sat = max(0.74 if self.is_dark else 0.78, min(1.0, asat + 0.12 * self._beat_pulse))
-        val = min(1.0, (0.82 + 0.18 * min(1.0, intensity + 0.45 * self._beat_pulse)) if self.is_dark else (0.64 + 0.24 * min(1.0, intensity + 0.3 * self._beat_pulse)))
+        sat = max(0.24 if self.is_dark else 0.34, min(0.92, asat * 0.96 + 0.10 * self._beat_pulse))
+        val = min(1.0, (0.78 + 0.22 * min(1.0, intensity + 0.40 * self._beat_pulse)) if self.is_dark else (0.58 + 0.24 * min(1.0, intensity + 0.3 * self._beat_pulse)))
         return QColor.fromHsvF(hue, sat, val, a / 255.0)
 
     def set_cover(self, pm):
         if pm is not None and pm is not self.cover_pm:
             self.cover_in = 0.0
+            if not self._had_cover and self.tint is not None:
+                self._had_cover = True
+                self._bg_tint = QColor(self.tint)
+                for tw in getattr(self, "_theme_widgets", ()) or ():
+                    try:
+                        tw.update()
+                    except Exception:
+                        pass
         self.cover_pm = pm
         self._wake_anim()
         self.update()
@@ -2616,46 +2631,54 @@ class PureVisualizerStage(QWidget):
             p_arr = np.convolve(np.pad(p_arr, 1, mode='edge'), k_sm, mode='valid')
 
         if style == "wave":
-            # Silky organic layered silk waves synced directly to live song frequency bands & beats
-            bins = np.array_split(v_arr, 9)
-            bands = [
-                (0.45 * float(np.mean(b)) + 0.55 * float(np.max(b))) if len(b) else 0.0
-                for b in bins
-            ]
-            sm = []
-            for bi in range(len(bands)):
-                prev_b = bands[max(0, bi - 1)]
-                next_b = bands[min(len(bands) - 1, bi + 1)]
-                sm.append(prev_b * 0.16 + bands[bi] * 0.68 + next_b * 0.16)
-            bands = sm
+            # Organic real-frequency atmospheric wave silhouettes (Screenshot 2 + old Cava curve aesthetic, zero white wireframes)
+            n_w = min(48, max(28, int(round(float(w) / 30.0))))
+            u_w = np.linspace(0.0, 1.0, n_w, dtype=np.float32)
+            # Blend clean mirrored frequency layout with subtle asymmetric directional flow so shapes look organic
+            nf_a = np.clip(np.abs(2.0 * u_w - 1.0), 0.0, 1.0)
+            nf_b = np.clip(np.abs(1.75 * u_w - 0.85), 0.0, 1.0)
+            grid_x = np.linspace(0.0, 1.0, len(self.current_heights), dtype=np.float32)
+            # Use balanced un-crushed gain for atmospheric silhouette while still honoring slider feel
+            raw_h = np.clip(self.current_heights * self._eq_lift * max(0.84, float(self.viz_gain) * 0.65 + 0.44), 0.0, 1.28)
+            h_a = np.interp(nf_a, grid_x, raw_h).astype(np.float32)
+            h_b = np.interp(nf_b, grid_x, raw_h).astype(np.float32)
+            # Two-pass Gaussian smoothing creates medium-broad creamy organic hills matching Screenshot 2
+            gk = np.array([0.08, 0.22, 0.40, 0.22, 0.08], dtype=np.float32)
+            for _ in range(2):
+                h_a = np.convolve(np.pad(h_a, 2, mode='edge'), gk, mode='valid')
+                h_b = np.convolve(np.pad(h_b, 2, mode='edge'), gk, mode='valid')
+
+            edge_env = (0.34 + 0.66 * (np.sin(u_w * math.pi) ** 0.28)).astype(np.float32)
+            # Gentle flowing motion modulated strictly by active song energy + beat pulse
+            motion_drive = min(1.0, self._e_energy * 1.45 + self._beat_pulse * 0.45)
+            sway_f = (0.86 + 0.14 * np.sin(u_w * math.pi * 2.2 - self.spatial_phase * 0.55))
+            sway_b = (0.84 + 0.16 * np.cos(u_w * math.pi * 1.9 + self.spatial_phase * 0.42))
+
+            base_floor = (0.024 + 0.065 * motion_drive) if self.playing else 0.008
+            front_v = (base_floor + h_a * sway_f * (0.98 + 0.26 * self._beat_pulse)) * edge_env
+            back_v = (base_floor * 1.2 + h_b[::-1] * sway_b * (1.10 + 0.28 * self._beat_pulse)) * edge_env
 
             w_span = float(w)
-            n_knots = 13
+            max_wave_h = min(float(h) * 0.54, max(145.0, float(h) * 0.48))
             tint_col = self._bg_tint if self._bg_tint is not None else self._active_tint()
-            base_acc = _boost_vivid_color(tint_col, 0.45, 0.58)
-            layers = (
-                (1.08, 0.0,   0.56, 0.24, 2.0, 0.18 if dark_mode else 0.12, 0.32 if dark_mode else 0.20, 0.05),
-                (0.86, 1.75,  0.44, 0.18, 1.6, 0.24 if dark_mode else 0.16, 0.40 if dark_mode else 0.25, 0.18),
-                (0.64, 3.25,  0.34, 0.14, 1.3, 0.30 if dark_mode else 0.20, 0.48 if dark_mode else 0.30, 0.28),
-            )
+            atmo_col = _atmosphere_highlight(tint_col, dark=dark_mode)
+
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            for scale_h, ph_off, speed, crest_lift, freq_mul, a_top, a_rim, tint_mix in layers:
-                pts = []
-                for ki in range(n_knots):
-                    u = ki / float(n_knots - 1)
-                    b_f = u * (len(bands) - 1)
-                    b0 = int(b_f)
-                    bf = b_f - b0
-                    b_val = bands[b0] * (1.0 - bf) + bands[min(len(bands) - 1, b0 + 1)] * bf
-                    energy_drive = min(1.0, b_val * 1.15 + self._e_energy * 0.35 + self._beat_pulse * 0.35)
-                    wave_mod = 0.50 + 0.50 * math.sin(u * math.pi * freq_mul + self.spatial_phase * speed + ph_off)
-                    hill_env = 0.34 + 0.66 * (math.sin(u * math.pi) ** 0.38)
-                    layer_gap = crest_lift * (0.10 + 0.90 * max(energy_drive, self._e_energy))
-                    rel_h = (0.04 + b_val * (1.22 + 0.44 * wave_mod) + self._beat_pulse * 0.34 * (0.35 + 0.65 * wave_mod)) * hill_env + layer_gap
-                    bh_px = min(float(h) * 0.72, max(8.0, rel_h * max_bot_h * scale_h))
-                    pts.append(QPointF(u * w_span, float(h) - bh_px))
+            painter.setPen(Qt.PenStyle.NoPen)
 
+            wave_layers = (
+                (back_v, 1.06, 36 if dark_mode else 26, 18 if dark_mode else 12, 4),
+                (front_v, 1.00, 74 if dark_mode else 48, 38 if dark_mode else 24, 10),
+            )
+            for arr_v, sc_y, a_top, a_mid, a_bot in wave_layers:
+                pts = [
+                    QPointF(
+                        float(u_w[ki]) * w_span,
+                        float(h) - min(float(h) * 0.54, max(4.0, float(arr_v[ki]) * max_wave_h * sc_y)),
+                    )
+                    for ki in range(n_w)
+                ]
                 outline = QPainterPath()
                 outline.moveTo(pts[0])
                 for k in range(1, len(pts)):
@@ -2668,31 +2691,15 @@ class PureVisualizerStage(QWidget):
                 fill.lineTo(QPointF(0.0, float(h)))
                 fill.closeSubpath()
 
-                if dark_mode:
-                    c_hi = QColor(
-                        int(255 * (1.0 - tint_mix) + base_acc.red() * tint_mix),
-                        int(255 * (1.0 - tint_mix) + base_acc.green() * tint_mix),
-                        int(255 * (1.0 - tint_mix) + base_acc.blue() * tint_mix),
-                        int(a_rim * 255),
-                    )
-                    c_lo = QColor(c_hi.red(), c_hi.green(), c_hi.blue(), int(a_top * 95))
-                else:
-                    c_hi = QColor(base_acc.red(), base_acc.green(), base_acc.blue(), int(a_rim * 255))
-                    c_lo = QColor(base_acc.red(), base_acc.green(), base_acc.blue(), int(a_top * 95))
-
-                wg = QLinearGradient(0.0, float(h) - max_bot_h * scale_h, 0.0, float(h))
+                wg = QLinearGradient(0.0, float(h) - max_wave_h * sc_y, 0.0, float(h))
+                c_hi = QColor(atmo_col); c_hi.setAlpha(a_top)
+                c_mi = QColor(atmo_col); c_mi.setAlpha(a_mid)
+                c_lo = QColor(atmo_col); c_lo.setAlpha(a_bot)
                 wg.setColorAt(0.0, c_hi)
-                wg.setColorAt(0.65, c_lo)
-                wg.setColorAt(1.0, QColor(c_lo.red(), c_lo.green(), c_lo.blue(), 8))
-                painter.setPen(Qt.PenStyle.NoPen)
+                wg.setColorAt(0.55, c_mi)
+                wg.setColorAt(1.0, c_lo)
                 painter.setBrush(QBrush(wg))
                 painter.drawPath(fill)
-
-                # Soft subtle silk rim along the crest (never harsh neon spikes)
-                rim_c = QColor(255, 255, 255, 58 if dark_mode else 0) if dark_mode else QColor(base_acc.red(), base_acc.green(), base_acc.blue(), 72)
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.setPen(QPen(rim_c, 1.15, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-                painter.drawPath(outline)
 
             painter.restore()
             return
@@ -2747,15 +2754,18 @@ class PureVisualizerStage(QWidget):
                 halo.setAlpha(int(26 * min(1.0, val * 1.6)))
                 painter.fillRect(QRectF(bar_x - 1.2, bot_y - halo_h, bar_w + 2.4, halo_h), halo)
 
-            # Main crisp bar
-            painter.fillRect(QRectF(bar_x, bar_top_y, bar_w, bar_h), col)
+            # Main crisp rounded-top bar matching recording Cava clarity
+            painter.setBrush(col)
+            cap_r = min(bar_w * 0.45, bar_h * 0.35)
+            painter.drawRoundedRect(QRectF(bar_x, bar_top_y, bar_w, bar_h), cap_r, cap_r)
 
-            # Bright top tip highlight
-            if bar_h > 5.0:
-                tip_h = min(2.4, bar_h * 0.16)
-                tip_col = col.lighter(132) if dark_mode else col.darker(118)
-                tip_col.setAlpha(min(255, body_a + 36))
-                painter.fillRect(QRectF(bar_x, bar_top_y, bar_w, tip_h), tip_col)
+            # Subtle luminous top tip highlight
+            if bar_h > 6.0:
+                tip_h = min(2.2, bar_h * 0.14)
+                tip_col = col.lighter(128) if dark_mode else col.darker(118)
+                tip_col.setAlpha(min(255, body_a + 32))
+                painter.setBrush(tip_col)
+                painter.drawRoundedRect(QRectF(bar_x, bar_top_y, bar_w, tip_h), cap_r, cap_r)
 
             # Floating peak cap dot hovering cleanly above the bar
             if is_peaks and peak_v > 0.008:
@@ -2812,27 +2822,29 @@ class PureVisualizerStage(QWidget):
             if has_cov:
                 blurred = blur_pixmap(self.cover_pm, w, h)
                 if not blurred.isNull():
-                    bp.setOpacity((0.76 if is_windowed_card else 0.78) if self.is_dark else (0.20 if is_windowed_card else 0.28))
+                    bp.setOpacity((0.88 if is_windowed_card else 0.90) if self.is_dark else (0.24 if is_windowed_card else 0.30))
                     bp.drawPixmap(0, 0, w, h, blurred)
                     bp.setOpacity(1.0)
-            # Bake static directional contrast scrim & subtle ambient glow once so 120Hz paintEvent does zero extra full-screen gradients
+            # Gentle glass diffusion scrim preserving authentic cover bokeh colors without artificial neon spots
             if is_windowed_card:
                 leg = QLinearGradient(0.0, 0.0, float(w), float(h))
                 if self.is_dark:
-                    leg.setColorAt(0.0, QColor(8, 10, 18, 84))
-                    leg.setColorAt(0.50, QColor(9, 11, 20, 112))
-                    leg.setColorAt(1.0, QColor(6, 8, 15, 134))
+                    leg.setColorAt(0.0, QColor(12, 12, 16, 68))
+                    leg.setColorAt(0.55, QColor(10, 11, 15, 84))
+                    leg.setColorAt(1.0, QColor(8, 9, 14, 102))
                 else:
                     leg.setColorAt(0.0, QColor(246, 249, 255, 148))
                     leg.setColorAt(0.55, QColor(248, 250, 255, 174))
                     leg.setColorAt(1.0, QColor(242, 246, 255, 192))
                 bp.fillRect(0, 0, w, h, QBrush(leg))
-            elif not self.is_dark:
+            elif self.is_dark:
+                bp.fillRect(0, 0, w, h, QColor(10, 11, 15, 72))
+            else:
                 bp.fillRect(0, 0, w, h, QColor(246, 249, 255, 162))
             if SETTINGS.get("dynamic_color", True):
-                bc = _boost_vivid_color(tint if self.tint is not None else self._active_tint())
-                rg = QRadialGradient(QPointF(w * 0.45, h * 0.42), max(w, h) * 0.60)
-                c0 = QColor(bc); c0.setAlpha(72 if self.is_dark else 64)
+                bc = _atmosphere_highlight(tint if self.tint is not None else self._active_tint(), dark=self.is_dark)
+                rg = QRadialGradient(QPointF(w * 0.45, h * 0.42), max(w, h) * 0.62)
+                c0 = QColor(bc); c0.setAlpha(28 if self.is_dark else 42)
                 rg.setColorAt(0.0, c0)
                 rg.setColorAt(1.0, QColor(bc.red(), bc.green(), bc.blue(), 0))
                 bp.fillRect(0, 0, w, h, QBrush(rg))
@@ -2865,10 +2877,13 @@ class Fluid120HzProgressBar(QWidget):
         self.duration_ms, self.target_pos_ms, self.render_pos_ms = 1, 0.0, 0.0
         self.is_hovered, self.is_dragging = False, False
         self.hover_t = 0.0
+        self._last_tick = time.monotonic()
+        self._stage_ref = None
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.frame_tick)
 
     def _wake(self):
+        self._last_tick = time.monotonic()
         if not self.timer.isActive():
             self.timer.start(8)
 
@@ -2882,18 +2897,23 @@ class Fluid120HzProgressBar(QWidget):
             self._wake()
 
     def frame_tick(self):
+        now = time.monotonic()
+        dt = max(0.001, min(0.05, now - self._last_tick))
+        self._last_tick = now
+        k_pos = 1.0 - math.exp(-dt * 20.0)
+        k_hov = 1.0 - math.exp(-dt * 18.0)
         dirty = False
         if not self.is_dragging:
             diff = self.target_pos_ms - self.render_pos_ms
-            if abs(diff) > 0.4:
-                self.render_pos_ms += diff * 0.16
+            if abs(diff) > 0.35:
+                self.render_pos_ms += diff * k_pos
                 dirty = True
             elif self.render_pos_ms != self.target_pos_ms:
                 self.render_pos_ms = self.target_pos_ms
                 dirty = True
         goal_h = 1.0 if (self.is_hovered or self.is_dragging) else 0.0
-        if abs(goal_h - self.hover_t) > 0.008:
-            self.hover_t += (goal_h - self.hover_t) * 0.15
+        if abs(goal_h - self.hover_t) > 0.006:
+            self.hover_t += (goal_h - self.hover_t) * k_hov
             dirty = True
         elif self.hover_t != goal_h:
             self.hover_t = goal_h
@@ -2989,24 +3009,29 @@ class WavyProgressBar(Fluid120HzProgressBar):
         self.update()
 
     def frame_tick(self):
+        now = time.monotonic()
+        dt = max(0.001, min(0.05, now - self._last_tick))
+        self._last_tick = now
+        k_pos = 1.0 - math.exp(-dt * 20.0)
+        k_hov = 1.0 - math.exp(-dt * 18.0)
         dirty = False
         if not self.is_dragging:
             diff = self.target_pos_ms - self.render_pos_ms
-            if abs(diff) > 0.4:
-                self.render_pos_ms += diff * 0.16
+            if abs(diff) > 0.35:
+                self.render_pos_ms += diff * k_pos
                 dirty = True
             elif self.render_pos_ms != self.target_pos_ms:
                 self.render_pos_ms = self.target_pos_ms
                 dirty = True
         goal_h = 1.0 if (self.is_hovered or self.is_dragging) else 0.0
-        if abs(goal_h - self.hover_t) > 0.008:
-            self.hover_t += (goal_h - self.hover_t) * 0.15
+        if abs(goal_h - self.hover_t) > 0.006:
+            self.hover_t += (goal_h - self.hover_t) * k_hov
             dirty = True
         elif self.hover_t != goal_h:
             self.hover_t = goal_h
             dirty = True
         if self.is_playing:
-            self._wave_phase = (self._wave_phase + 0.044) % (2.0 * math.pi)
+            self._wave_phase = (self._wave_phase + dt * 3.1) % (2.0 * math.pi)
             dirty = True
         if dirty:
             self.update()
@@ -3027,37 +3052,53 @@ class WavyProgressBar(Fluid120HzProgressBar):
         span = max(1.0, float(w) - 2.0 * pad)
         cur_x = pad + frac * span
 
+        st = getattr(self, "_stage_ref", None)
+        t_col = getattr(st, "_bg_tint", None) if st is not None else None
+        atmo_hi = _atmosphere_highlight(t_col, dark=dark) if (t_col is not None and SETTINGS.get("dynamic_color", True)) else None
+
         # Unplayed track right of playhead
-        unplayed_col = QColor(255, 255, 255, 88) if dark else QColor(0, 0, 0, 56)
-        painter.setPen(QPen(unplayed_col, 2.2 + 0.5 * ht, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        if atmo_hi is not None and dark:
+            unplayed_col = QColor(atmo_hi.red(), atmo_hi.green(), atmo_hi.blue(), 76)
+        else:
+            unplayed_col = QColor(255, 255, 255, 84) if dark else QColor(0, 0, 0, 56)
+        painter.setPen(QPen(unplayed_col, 2.1 + 0.5 * ht, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         if cur_x + 3.0 < w - pad:
             painter.drawLine(QPointF(cur_x + 3.0, cy), QPointF(w - pad, cy))
 
-        # Wavy played portion left of playhead
+        # Fluid wide atmospheric wave on played portion (matches Screenshot 2 smooth rhythm)
         played_w = cur_x - pad
         if played_w > 2.0:
-            amp = 2.6 + 0.7 * ht
-            freq = 0.145
-            steps = max(8, int(played_w / 2.2))
+            amp = 2.4 + 0.65 * ht
+            freq = 0.088
+            steps = max(8, int(played_w / 2.0))
             path = QPainterPath()
             for i in range(steps + 1):
                 u = i / float(steps)
                 px = pad + u * max(0.0, played_w - 2.5)
-                edge_env = min(1.0, u * 6.0, (1.0 - u) * 7.5)
+                edge_env = min(1.0, u * 5.0, (1.0 - u) * 6.5)
                 py = cy + amp * edge_env * math.sin(px * freq - self._wave_phase)
                 if i == 0:
                     path.moveTo(px, py)
                 else:
                     path.lineTo(px, py)
-            played_col = QColor(255, 255, 255, 212) if dark else accent(230)
+            if atmo_hi is not None and dark:
+                played_col = QColor(
+                    min(255, int(atmo_hi.red() * 0.72 + 255 * 0.28)),
+                    min(255, int(atmo_hi.green() * 0.72 + 255 * 0.28)),
+                    min(255, int(atmo_hi.blue() * 0.72 + 255 * 0.28)),
+                    224,
+                )
+            else:
+                played_col = QColor(255, 255, 255, 212) if dark else accent(230)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(played_col, 2.3 + 0.4 * ht, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.setPen(QPen(played_col, 2.25 + 0.4 * ht, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             painter.drawPath(path)
 
         # Vertical needle playhead
         bar_w = 2.4 + 0.8 * ht
         bar_h = 13.0 + 3.5 * ht
-        needle_col = QColor(255, 255, 255, 240) if dark else QColor(20, 22, 28, 240)
+        needle_col = QColor(played_col if played_w > 2.0 else (QColor(255, 255, 255, 240) if dark else QColor(20, 22, 28, 240)))
+        needle_col.setAlpha(242)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(needle_col)
         painter.drawRoundedRect(QRectF(cur_x - bar_w / 2.0, cy - bar_h / 2.0, bar_w, bar_h), bar_w / 2.0, bar_w / 2.0)
@@ -3196,10 +3237,13 @@ class AnimatedPlayPauseButton(QAbstractButton):
         self.setFixedSize(*( (56, 48) if self.glass_pill else (52, 52) ))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.is_playing, self.morph_ratio, self.hover_scale = False, 0.0, 1.0
+        self._last_tick = time.monotonic()
+        self._stage_ref = None
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.animate_tick)
 
     def _wake(self):
+        self._last_tick = time.monotonic()
         if not self.timer.isActive():
             self.timer.start(8)
 
@@ -3225,11 +3269,16 @@ class AnimatedPlayPauseButton(QAbstractButton):
         super().mouseReleaseEvent(event)
 
     def animate_tick(self):
+        now = time.monotonic()
+        dt = max(0.001, min(0.05, now - self._last_tick))
+        self._last_tick = now
+        km = 1.0 - math.exp(-dt * 18.0)
+        ks = 1.0 - math.exp(-dt * 20.0)
         dirty = False
         target_m = 1.0 if self.is_playing else 0.0
         dm = target_m - self.morph_ratio
         if abs(dm) > 0.004:
-            self.morph_ratio += dm * 0.15
+            self.morph_ratio += dm * km
             dirty = True
         elif self.morph_ratio != target_m:
             self.morph_ratio = target_m
@@ -3237,7 +3286,7 @@ class AnimatedPlayPauseButton(QAbstractButton):
         target_scale = 0.90 if self.isDown() else (1.08 if self.underMouse() else 1.00)
         ds = target_scale - self.hover_scale
         if abs(ds) > 0.002:
-            self.hover_scale += ds * 0.16
+            self.hover_scale += ds * ks
             dirty = True
         elif self.hover_scale != target_scale:
             self.hover_scale = target_scale
@@ -3254,14 +3303,23 @@ class AnimatedPlayPauseButton(QAbstractButton):
         center = QPointF(w / 2.0, h / 2.0)
         dark_ui = bool(SETTINGS.get("dark", True))
         if self.glass_pill:
-            pw, ph = 52.0 * self.hover_scale, 44.0 * self.hover_scale
+            pw, ph = 54.0 * self.hover_scale, 46.0 * self.hover_scale
             pr = QRectF(center.x() - pw / 2.0, center.y() - ph / 2.0, pw, ph)
-            fill = QColor(255, 255, 255, 48 if self.underMouse() else 36) if dark_ui else QColor(0, 0, 0, 26 if self.underMouse() else 18)
-            rim = QColor(255, 255, 255, 72) if dark_ui else QColor(0, 0, 0, 28)
+            st = getattr(self, "_stage_ref", None)
+            t_col = getattr(st, "_bg_tint", None) if st is not None else None
+            if t_col is not None and SETTINGS.get("dynamic_color", True) and dark_ui:
+                at = _atmosphere_highlight(t_col, dark=True)
+                fa = 118 if self.underMouse() else 92
+                fill = QColor(int(at.red() * 0.62), int(at.green() * 0.62), int(at.blue() * 0.62), fa)
+                rim = QColor(at.red(), at.green(), at.blue(), 96)
+                glyph = QColor(248, 246, 244, 240)
+            else:
+                fill = QColor(255, 255, 255, 48 if self.underMouse() else 36) if dark_ui else QColor(0, 0, 0, 26 if self.underMouse() else 18)
+                rim = QColor(255, 255, 255, 72) if dark_ui else QColor(0, 0, 0, 28)
+                glyph = QColor(255, 255, 255, 240) if dark_ui else QColor(20, 22, 28, 240)
             painter.setBrush(fill)
             painter.setPen(QPen(rim, 1.0))
-            painter.drawRoundedRect(pr, 16.0, 16.0)
-            glyph = QColor(255, 255, 255, 240) if dark_ui else QColor(20, 22, 28, 240)
+            painter.drawRoundedRect(pr, 16.5, 16.5)
         else:
             radius = 23.0 * self.hover_scale
             white = bool(SETTINGS.get("play_white", True))
@@ -6114,9 +6172,9 @@ def dominant_color_from_image(img):
         for x in range(20):
             c = QColor(small.pixel(x, y))
             s, v = c.hsvSaturationF(), c.valueF()
-            if v < 0.07:
+            if v < 0.08 or v > 0.96:
                 continue
-            wgt = 0.08 + (s * 1.45) * (v ** 1.25)
+            wgt = 0.22 + (s * 0.78) * (v ** 1.05)
             tr += c.red() * wgt
             tg += c.green() * wgt
             tb += c.blue() * wgt
@@ -6126,9 +6184,9 @@ def dominant_color_from_image(img):
     col = QColor(int(tr / tw), int(tg / tw), int(tb / tw))
     h, s, v, _ = col.getHsvF()
     h = max(h, 0.0)
-    if s > 0.08:
-        s = max(s, 0.44)
-    return QColor.fromHsvF(h, min(s, 1.0), min(max(v, 0.50), 0.96))
+    if s > 0.16:
+        s = max(s * 0.92, 0.28)
+    return QColor.fromHsvF(h, min(s, 0.92), min(max(v, 0.52), 0.92))
 
 def dominant_color(pm):
     """Vibrant average colour of a QPixmap - tints the backdrop and headers like Spotify / Apple Music."""
@@ -6144,6 +6202,26 @@ def _boost_vivid_color(c: QColor, min_sat: float = 0.56, min_val: float = 0.52, 
     s = min(1.0, max(s * 1.18, min_sat if s > 0.06 else 0.45))
     v = min(max_val, max(v, min_val))
     return QColor.fromHsvF(h, s, v)
+
+def _atmosphere_highlight(c: QColor, dark: bool = True) -> QColor:
+    """Material-You tonal highlight adapted naturally to the cover's warm/cool atmosphere."""
+    if c is None or not c.isValid():
+        return QColor(224, 218, 212) if dark else accent()
+    h, s, v, _ = c.getHsvF()
+    if h < 0.0:
+        return QColor(224, 224, 232) if dark else QColor(68, 74, 88)
+    sat = min(0.72, max(s * 0.82, 0.14 if s > 0.04 else 0.08))
+    val = min(0.92, max(0.76, v * 1.16)) if dark else min(0.68, max(0.38, v * 0.85))
+    return QColor.fromHsvF(h, sat, val)
+
+def _atmosphere_surface(c: QColor, dark: bool = True) -> QColor:
+    """Muted frosted tonal surface matching the active cover art atmosphere."""
+    if c is None or not c.isValid():
+        return QColor(28, 28, 34) if dark else QColor(246, 248, 252)
+    h, s, _v, _ = c.getHsvF()
+    if h < 0.0:
+        return QColor(28, 28, 34) if dark else QColor(246, 248, 252)
+    return QColor.fromHsvF(h, min(0.36, s * 0.72), 0.24 if dark else 0.94)
 
 def extract_cover_palette(pm) -> list:
     """Sample 4 distinct spatial regions of cover art into a rich luminous aurora palette."""
@@ -7135,7 +7213,7 @@ class AmbientBackdrop(QWidget):
     def set_cover(self, pm):
         if pm is not None and not pm.isNull():
             self.cover_pm = pm
-            self._cover_ambient = blur_pixmap(pm, 360, 225)
+            self._cover_ambient = blur_pixmap(pm, 640, 400)
             self._palette = extract_cover_palette(pm)
         else:
             self.cover_pm = None
@@ -7266,7 +7344,7 @@ class AmbientBackdrop(QWidget):
         ph_key = int(self._phase * 22.0) if SETTINGS.get("glass_fx", "full") != "off" else 0
         key = (self.is_dark, ACCENT.rgb(), t_key, cov_key, ph_key, bool(SETTINGS.get("dynamic_color", True)))
         if self._cache_pm is None or self._cache_key != key:
-            self._cache_pm = self._render_aurora(360, 225)
+            self._cache_pm = self._render_aurora(640, 400)
             self._cache_key = key
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
@@ -7409,16 +7487,53 @@ class AttachedSearchWidget(QWidget):
 
 
 def blur_pixmap(pm: QPixmap, target_w: int = 960, target_h: int = 600) -> QPixmap:
-    """Fast pure-Qt luminous multi-pass diffusion blur for rich album-art glass backdrops."""
+    """True aspect-fill Gaussian diffusion blur (zero blocky pixelation) for glass backdrops."""
     if pm is None or pm.isNull():
         return QPixmap()
-    img = pm.toImage().convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
-    # Smooth multi-pass diffusion preserving color richness (no muddy 16x12 crush)
-    s1 = img.scaled(128, 96, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-    s2 = s1.scaled(42, 30, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-    s3 = s2.scaled(140, 98, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-    out = s3.scaled(max(64, target_w), max(64, target_h), Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-    return QPixmap.fromImage(out)
+    tw = max(64, int(target_w))
+    th = max(64, int(target_h))
+    # Work at clean intermediate resolution (~320px wide) preserving true cover aspect ratio via center crop
+    work_w = min(360, max(220, tw // 3))
+    work_h = max(140, int(round(work_w * (th / float(tw)))))
+
+    src = pm.toImage()
+    scaled = src.scaled(work_w, work_h, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+    cx = max(0, (scaled.width() - work_w) // 2)
+    cy = max(0, (scaled.height() - work_h) // 2)
+    cropped = scaled.copy(cx, cy, work_w, work_h).convertToFormat(QImage.Format.Format_RGBA8888)
+
+    bpl = cropped.bytesPerLine()
+    ptr = cropped.bits()
+    ptr.setsize(cropped.sizeInBytes())
+    arr = np.frombuffer(ptr, dtype=np.uint8).reshape((work_h, bpl))[:, :work_w * 4].reshape((work_h, work_w, 4)).astype(np.float32)
+
+    sigma = max(13.0, work_w * 0.056)
+    try:
+        from scipy.ndimage import gaussian_filter
+        blurred_arr = gaussian_filter(arr, sigma=(sigma, sigma, 0.0), mode="nearest")
+    except Exception:
+        # Pure-NumPy multi-pass separable box blur fallback (converges cleanly to Gaussian)
+        rad = max(6, int(round(sigma * 0.85)))
+        k = np.ones(2 * rad + 1, dtype=np.float32) / float(2 * rad + 1)
+        blurred_arr = arr.copy()
+        for _ in range(3):
+            for ch_i in range(3):
+                blurred_arr[:, :, ch_i] = np.apply_along_axis(
+                    lambda r: np.convolve(np.pad(r, rad, mode="edge"), k, mode="valid"), 1, blurred_arr[:, :, ch_i]
+                )
+                blurred_arr[:, :, ch_i] = np.apply_along_axis(
+                    lambda c: np.convolve(np.pad(c, rad, mode="edge"), k, mode="valid"), 0, blurred_arr[:, :, ch_i]
+                )
+
+    # Subtle triangular dither eliminates 8-bit tonal banding on moody dark glass covers
+    rng = np.random.default_rng(42)
+    dither = (rng.random((work_h, work_w, 3), dtype=np.float32) - rng.random((work_h, work_w, 3), dtype=np.float32)) * 1.15
+    blurred_arr[:, :, :3] = np.clip(blurred_arr[:, :, :3] + dither, 0.0, 255.0)
+    blurred_arr[:, :, 3] = 255.0
+    out_u8 = np.ascontiguousarray(blurred_arr, dtype=np.uint8)
+    blurred_img = QImage(out_u8.data, work_w, work_h, work_w * 4, QImage.Format.Format_RGBA8888).copy()
+    final_img = blurred_img.scaled(tw, th, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    return QPixmap.fromImage(final_img)
 
 
 def parse_lrc_lyrics(text: str) -> list:
@@ -7849,6 +7964,8 @@ class LyricsPanel(QWidget):
         self._total_h = 0.0
         self._last_w = 0
         self._stage_ref = None
+        self._line_focus = {}
+        self._last_tick = time.monotonic()
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -7856,6 +7973,7 @@ class LyricsPanel(QWidget):
         self._anim.timeout.connect(self._tick)
 
     def _wake(self):
+        self._last_tick = time.monotonic()
         if not self._anim.isActive():
             self._anim.start(8)
 
@@ -7894,6 +8012,7 @@ class LyricsPanel(QWidget):
         self.plain_lines = [ln.strip() for ln in (plain or "").splitlines() if ln.strip()] if not self.synced else []
         self.active_idx = 0 if self.synced else -1
         self.hover_idx = -1
+        self._line_focus.clear()
         self.scroll_y = 0.0
         self.target_scroll_y = 0.0
         self._manual_until = 0.0
@@ -7972,14 +8091,42 @@ class LyricsPanel(QWidget):
             self._center_active(immediate=True)
 
     def _tick(self):
+        now = time.monotonic()
+        dt = max(0.001, min(0.05, now - self._last_tick))
+        self._last_tick = now
         if self._is_playing and self.synced:
             self._evaluate_active(self._effective_pos_ms())
+        dirty = False
         diff = self.target_scroll_y - self.scroll_y
+        k_scr = 1.0 - math.exp(-dt * 9.5)
         if abs(diff) > 0.25:
-            self.scroll_y += diff * 0.085
-            self.update()
+            self.scroll_y += diff * k_scr
+            dirty = True
         elif self.scroll_y != self.target_scroll_y:
             self.scroll_y = self.target_scroll_y
+            dirty = True
+
+        # Smooth per-line focus transition so size & glow ease cleanly between lines
+        k_foc = 1.0 - math.exp(-dt * 12.0)
+        act_i = self.active_idx if self.synced else -1
+        keep_keys = set()
+        if act_i >= 0:
+            keep_keys.add(act_i)
+        for idx_k in list(self._line_focus.keys()) + ([act_i] if act_i >= 0 else []):
+            if idx_k < 0:
+                continue
+            goal = 1.0 if idx_k == act_i else 0.0
+            cur = self._line_focus.get(idx_k, 0.0)
+            if abs(goal - cur) > 0.008:
+                nxt = cur + (goal - cur) * k_foc
+                self._line_focus[idx_k] = nxt
+                dirty = True
+            elif goal > 0.0:
+                self._line_focus[idx_k] = 1.0
+            else:
+                self._line_focus.pop(idx_k, None)
+
+        if dirty:
             self.update()
         elif not (self._is_playing and self.synced):
             self._anim.stop()
@@ -8064,8 +8211,8 @@ class LyricsPanel(QWidget):
             pulse = float(getattr(st, "_beat_pulse", 0.0)) if st is not None else 0.0
             energy = float(getattr(st, "_e_energy", 0.0)) if st is not None else 0.0
             phase = float(getattr(st, "spatial_phase", 0.0)) if st is not None else 0.0
-            base_col = st._active_tint() if st is not None and hasattr(st, "_active_tint") else accent_light()
-            acc_col = _boost_vivid_color(base_col)
+            base_col = getattr(st, "_bg_tint", None) or (st._active_tint() if st is not None and hasattr(st, "_active_tint") else accent_light())
+            acc_col = _atmosphere_highlight(base_col, dark=self.is_dark)
 
             ring_r = max(44.0, min(w, h) * 0.165)
             # Soft ambient halo behind center disc
@@ -8142,10 +8289,11 @@ class LyricsPanel(QWidget):
             else:
                 edge_fade = 1.0
 
-            if is_active:
-                base_alpha = 252
-                pt_sz = 18.0
-                wt = QFont.Weight.ExtraBold
+            focus_t = float(self._line_focus.get(i, 1.0 if is_active else 0.0))
+            if focus_t > 0.02 or is_active:
+                base_alpha = int(148 + (252 - 148) * max(focus_t, 1.0 if is_active else 0.0))
+                pt_sz = 15.0 + 3.1 * max(focus_t, 0.85 if is_active else 0.0)
+                wt = QFont.Weight.ExtraBold if focus_t > 0.45 or is_active else QFont.Weight.DemiBold
             elif not self.synced:
                 # Unsynced lyrics: crisp readable middle, gently faded edges
                 dist = abs(cy - center_focus) / max(1.0, h * 0.5)
@@ -8166,17 +8314,21 @@ class LyricsPanel(QWidget):
             col = QColor(255, 255, 255, alpha) if self.is_dark else QColor(18, 20, 28, alpha)
             base_f.setPointSizeF(pt_sz)
             base_f.setWeight(wt)
-            base_f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, -0.25 if is_active else 0.0)
+            base_f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, -0.25 if (is_active or focus_t > 0.5) else 0.0)
             painter.setFont(base_f)
-            if is_active and self.is_dark:
-                # Soft luminous frosted pill glow behind the active lyric line
+            if (is_active or focus_t > 0.08) and self.is_dark:
+                # Soft luminous frosted pill glow adapted subtly to song atmosphere
+                st = getattr(self, "_stage_ref", None)
+                t_col = getattr(st, "_bg_tint", None) if st is not None else None
+                atmo = _atmosphere_highlight(t_col, dark=True) if t_col is not None else QColor(255, 255, 255)
+                ga = focus_t if self._line_focus else 1.0
                 glow_r = sr.adjusted(-16, -5, 16, 5)
                 rg = QRadialGradient(glow_r.center(), max(glow_r.width() * 0.52, 80.0))
-                rg.setColorAt(0.0, QColor(255, 255, 255, int(28 * edge_fade)))
-                rg.setColorAt(1.0, QColor(255, 255, 255, 0))
+                rg.setColorAt(0.0, QColor(atmo.red(), atmo.green(), atmo.blue(), int(32 * ga * edge_fade)))
+                rg.setColorAt(1.0, QColor(atmo.red(), atmo.green(), atmo.blue(), 0))
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.fillRect(glow_r, QBrush(rg))
-                shadow = QColor(0, 0, 0, int(92 * edge_fade))
+                shadow = QColor(0, 0, 0, int(92 * ga * edge_fade))
                 painter.setPen(shadow)
                 painter.drawText(sr.translated(0.0, 1.8), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, txt)
             painter.setPen(col)
@@ -8184,11 +8336,12 @@ class LyricsPanel(QWidget):
 
 
 class NowPlayingPlayBar(QFrame):
-    """Frosted rounded playbar container directly under cover & title on the Now Playing card."""
+    """Frosted rounded playbar container adapted to active cover atmosphere."""
     def __init__(self, is_dark=True, parent=None):
         super().__init__(parent)
         self.is_dark = is_dark
         self.radius = 22.0
+        self._stage_ref = None
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
     def paintEvent(self, event):
@@ -8197,11 +8350,19 @@ class NowPlayingPlayBar(QFrame):
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         path = QPainterPath()
         path.addRoundedRect(r, self.radius, self.radius)
+        st = getattr(self, "_stage_ref", None)
+        t_col = getattr(st, "_bg_tint", None) if st is not None else None
         if self.is_dark:
-            fill = QColor(20, 20, 26, 94)
-            rim = QColor(255, 255, 255, 42)
+            if t_col is not None and SETTINGS.get("dynamic_color", True):
+                surf = _atmosphere_surface(t_col, dark=True)
+                hi = _atmosphere_highlight(t_col, dark=True)
+                fill = QColor(surf.red(), surf.green(), surf.blue(), 112)
+                rim = QColor(hi.red(), hi.green(), hi.blue(), 42)
+            else:
+                fill = QColor(20, 20, 26, 96)
+                rim = QColor(255, 255, 255, 42)
         else:
-            fill = QColor(255, 255, 255, 138)
+            fill = QColor(255, 255, 255, 144)
             rim = QColor(0, 0, 0, 24)
         painter.setBrush(fill)
         painter.setPen(QPen(rim, 1.0))
@@ -8225,7 +8386,6 @@ class NowPlayingGlassCard(QFrame):
 
     def set_cover(self, pm):
         if pm is not None and not pm.isNull():
-            self.cover_blurred = blur_pixmap(pm, 640, 420)
             self._palette = extract_cover_palette(pm)
         else:
             self.cover_blurred = QPixmap()
@@ -8580,9 +8740,13 @@ class OxygenMusic(QMainWindow):
         npr_l.setContentsMargins(0, 4, 0, 0)
         npr_l.setSpacing(10)
 
+        self.np_playbar._stage_ref = self.stage
+        self.np_btn_play._stage_ref = self.stage
+        self.np_slider_progress._stage_ref = self.stage
         self.lyrics_panel = LyricsPanel(is_dark=self.is_dark_mode)
         self.lyrics_panel._stage_ref = self.stage
         self.stage._sync_widgets = [self.lyrics_panel]
+        self.stage._theme_widgets = [self.lyrics_panel, self.np_playbar, self.np_btn_play, self.np_slider_progress]
         self.lyrics_panel.seek_requested.connect(self.seek_to)
         self.lyrics_panel.sync_line_requested.connect(self._sync_lyric_line_to_now)
         self.lyrics_panel.nudge_offset_requested.connect(self._nudge_lyrics_offset)
