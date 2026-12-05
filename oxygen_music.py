@@ -5566,15 +5566,16 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         tb.setContentsMargins(14, 10, 14, 10)
         tb.setSpacing(10)
         self.src_chips = ChipBar([
-            ("YouTube Music", "youtube"),
+            ("All", "all"),
+            ("YouTube", "youtube"),
             ("SoundCloud", "soundcloud"),
-            ("Archive FLAC", "archive"),
+            ("FLAC", "archive"),
         ])
-        self.src_chips.setFixedWidth(315)
+        self.src_chips.setFixedWidth(308)
         self.src_chips.changed.connect(lambda _k: self.search_edit.text().strip() and self.run_search())
         self.search_edit = QLineEdit()
         self.search_edit.setFixedHeight(35)
-        self.search_edit.setPlaceholderText("What do you want to play? Search Tamil songs, artists, singers…")
+        self.search_edit.setPlaceholderText("Search offline library, cloud server, or online music…")
         self.search_edit.returnPressed.connect(self.run_search)
         self.fmt_combo = QComboBox()
         for lbl, key, _ext, _q in DL_FORMATS:
@@ -5828,6 +5829,9 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         if not q:
             return
         src = self.src_chips.current
+        if src == "all":
+            self.win.navigate("search", {"q": q})
+            return
         cb = self.win.cloud_base_url() if hasattr(self.win, "cloud_base_url") else ""
         cov = f"{cb}/api/art?kind=playlist&name={quote(q)}&q={quote(q)}" if cb else ""
         self.win.navigate("collection", {
@@ -8637,7 +8641,7 @@ class NowPlayingGlassCard(QFrame):
         return
 
 
-NAV_ITEMS = [("Home", "home"), ("Search", "search"), ("Now Playing", "now")]
+NAV_ITEMS = [("Home", "home"), ("Now Playing", "now")]
 
 # -------------------------------------------------------------------------
 # OXYGENMUSIC MAIN WINDOW
@@ -9139,14 +9143,8 @@ class OxygenMusic(QMainWindow):
         self.btn_back.setStyleSheet("QPushButton { font-size: 16pt; padding: 0 0 3px 0; }")
         self.btn_back.setToolTip("Back")
         self.btn_back.clicked.connect(self.go_back)
-        self.server_search = QLineEdit()
-        self.server_search.setPlaceholderText("What do you want to play?")
-        self.server_search.setFixedWidth(360)
-        self.server_search.setStyleSheet("QLineEdit { border-radius: 18px; padding: 8px 18px; }")
-        self.server_search.returnPressed.connect(self.on_server_search)
         tb.addWidget(self.btn_back)
         tb.addStretch(1)
-        tb.addWidget(self.server_search)
         self.topbar.hide()
         mp_layout.addWidget(self.topbar)
         mp_layout.addWidget(self.pages, 1)
@@ -9890,6 +9888,8 @@ class OxygenMusic(QMainWindow):
             self.np_vol_icon.setVisible(bool(s["show_volume"]))
             self.np_vol_slider.setVisible(bool(s["show_volume"]))
             self._layout_overlay()
+        if hasattr(self, "page_home") and hasattr(self.page_home, "toolbar_card"):
+            self.page_home.toolbar_card.setVisible(bool(s["show_search"]))
         animate = self.isVisible()               # at start-up the panels snap into place instead of animating
         self.queue_panel.set_open(bool(s["show_queue"]), animate)
         for btn in (self.btn_queue_toggle, getattr(self, "np_btn_queue", None)):
@@ -10767,7 +10767,8 @@ class OxygenMusic(QMainWindow):
 
     def select_nav_row(self, key):
         self.nav.blockSignals(True)
-        row = next((i for i in range(self.nav.count()) if self.nav.item(i).data(Qt.ItemDataRole.UserRole) == key), -1)
+        nav_key = "now" if key == "now" else "home"
+        row = next((i for i in range(self.nav.count()) if self.nav.item(i).data(Qt.ItemDataRole.UserRole) == nav_key), -1)
         self.nav.setCurrentRow(row)
         self.nav.blockSignals(False)
         self.nav._animate_pill_to(row)
@@ -10797,26 +10798,22 @@ class OxygenMusic(QMainWindow):
                 QTimer.singleShot(16, self._animate_now_entrance)
             return
         if key == "home":
-            self.topbar.setVisible(bool(self.client))
-            self.server_search.setVisible(bool(self.client))
+            self.topbar.hide()
             self._sync_playbar_visibility()
             self.pages.setCurrentWidget(self.page_home)
             self.ensure_loaded("home", self.load_home)
             return
         if key == "search":
-            self.topbar.setVisible(bool(self.client))
-            self.server_search.setVisible(bool(self.client))
+            self.topbar.show()
             self._sync_playbar_visibility()
             self.open_search(payload)
             return
         if key == "collection":
             self.topbar.show()
-            self.server_search.setVisible(bool(self.client))
             self._sync_playbar_visibility()
             self.open_collection(payload or {})
             return
         self.topbar.show()
-        self.server_search.setVisible(bool(self.client))
         self._sync_playbar_visibility()
         if not self.client:
             self.pages.setCurrentWidget(self.page_prompt)
@@ -11264,7 +11261,8 @@ class OxygenMusic(QMainWindow):
 
     # ---- search ----
     def on_server_search(self):
-        q = self.server_search.text().strip()
+        srch = getattr(self, "server_search", None)
+        q = srch.text().strip() if srch is not None else self.page_home.search_edit.text().strip()
         if q:
             self.navigate("search", {"q": q})
 
@@ -11279,6 +11277,7 @@ class OxygenMusic(QMainWindow):
             return
         self._search_token += 1
         token = self._search_token
+        self._last_search_q = q
         pg.reset(q)
         pg.status.setText("Searching offline library & online catalog…")
 
@@ -11383,7 +11382,16 @@ class OxygenMusic(QMainWindow):
             pg.table.show()
             pg.table.mark_playing(self.current_song_id())
         has_off = bool(pg.offline_table.songs)
-        pg.status.setText("" if (has_off or res["artists"] or res["albums"] or res["songs"]) else "No results.")
+        has_srv = bool(has_off or res["artists"] or res["albums"] or res["songs"])
+        if not res["songs"] and getattr(self, "_last_search_q", ""):
+            pg.status.setText("Searching online catalog (YouTube Music)…")
+            w = DiscoverSearchWorker(self._last_search_q, source="youtube")
+            w.results_signal.connect(lambda ok, r, err, t=token, ho=has_srv: self._search_online_done(t, ok, r, err, ho))
+            self._keep_worker(w)
+            self._page_search_worker = w
+            w.start()
+        else:
+            pg.status.setText("" if has_srv else "No results.")
 
     # ---- cards / menus ----
     def on_card_open(self, entry, kind):
