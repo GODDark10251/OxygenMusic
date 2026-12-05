@@ -1,6 +1,6 @@
 pkgbase = oxygen-music
 	pkgdesc = Native Linux music player with ColorOS 17 Liquid Glass UI, built-in OxygenCloud server, synced lyrics, spatial visualizers, and HD MP3/FLAC streaming
-	pkgver = 2.2.0
+	pkgver = 2.2.1
 	pkgrel = 1
 	url = https://github.com/GODDark10251/OxygenMusic
 	arch = any
