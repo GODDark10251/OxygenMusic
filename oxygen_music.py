@@ -20,6 +20,7 @@ import subprocess
 import warnings
 from pathlib import Path
 from io import BytesIO
+from collections import deque
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -102,6 +103,13 @@ from PyQt6.QtWidgets import (
     QGraphicsOpacityEffect, QStylePainter, QStyleOptionButton, QSpacerItem
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
+try:
+    from PyQt6.QtMultimedia import QAudioBufferOutput, QAudioFormat
+    HAS_AUDIO_BUFFER = True
+except ImportError:
+    QAudioBufferOutput = None
+    QAudioFormat = None
+    HAS_AUDIO_BUFFER = False
 
 # MPRIS D-Bus Linux Desktop Integration (exact D-Bus types via dbus-python + Qt's GLib dispatcher)
 try:
@@ -2082,6 +2090,115 @@ class SearchResultItemWidget(QWidget):
         layout.addWidget(self.lbl_title, 1)
         layout.addWidget(self.btn_download, 0)
 
+class _LiveSpectrumAnalyzer:
+    """Zero-latency live PCM -> 48-band log FFT extractor fed by QAudioBufferOutput."""
+
+    def __init__(self, fft_size: int = 2048, num_bands: int = 48):
+        self.fft_size = int(fft_size)
+        self.num_bands = int(num_bands)
+        self._window = np.hanning(self.fft_size).astype(np.float32)
+        self._fft_scale = float(2.0 / max(1e-6, float(np.sum(self._window))))
+        self._ring = np.zeros(self.fft_size, dtype=np.float32)
+        self._band_cache = {}
+
+    def reset(self):
+        self._ring.fill(0.0)
+
+    def _band_edges(self, sample_rate: int):
+        sr = max(8000, int(sample_rate))
+        cached = self._band_cache.get(sr)
+        if cached is not None:
+            return cached
+        freqs = np.fft.rfftfreq(self.fft_size, 1.0 / float(sr))
+        hi_hz = min(7200.0, float(sr) * 0.45)
+        edges = np.geomspace(35.0, max(120.0, hi_hz), self.num_bands + 1)
+        pairs = []
+        n_bins = len(freqs)
+        for bi in range(self.num_bands):
+            lo_k = int(np.searchsorted(freqs, edges[bi], side="left"))
+            hi_k = int(np.searchsorted(freqs, edges[bi + 1], side="right"))
+            lo_k = max(1, min(n_bins - 1, lo_k))
+            hi_k = max(lo_k + 1, min(n_bins, hi_k))
+            pairs.append((lo_k, hi_k))
+        self._band_cache[sr] = pairs
+        return pairs
+
+    def _decode_mono(self, buf):
+        if not HAS_AUDIO_BUFFER or buf is None or not buf.isValid():
+            return None, -1.0, 0
+        fmt = buf.format()
+        sr = int(fmt.sampleRate())
+        ch = max(1, int(fmt.channelCount()))
+        fc = int(buf.frameCount())
+        nbytes = int(buf.byteCount())
+        if sr <= 0 or fc <= 0 or nbytes <= 0:
+            return None, -1.0, 0
+
+        sf = fmt.sampleFormat()
+        if sf == QAudioFormat.SampleFormat.Float:
+            dtype, div = np.float32, 1.0
+        elif sf == QAudioFormat.SampleFormat.Int16:
+            dtype, div = np.int16, 32768.0
+        elif sf == QAudioFormat.SampleFormat.Int32:
+            dtype, div = np.int32, 2147483648.0
+        elif sf == QAudioFormat.SampleFormat.UInt8:
+            dtype, div = np.uint8, 128.0
+        else:
+            return None, -1.0, 0
+
+        need = fc * ch * np.dtype(dtype).itemsize
+        if nbytes < need:
+            return None, -1.0, 0
+        raw = buf.data()
+        mv = memoryview(raw)
+        if mv.nbytes < need:
+            raw.setsize(nbytes)
+            mv = memoryview(raw)
+        arr = np.frombuffer(mv, dtype=dtype, count=fc * ch)
+        if sf == QAudioFormat.SampleFormat.UInt8:
+            pcm = (arr.astype(np.float32) - 128.0) / div
+        else:
+            pcm = arr.astype(np.float32)
+            if div != 1.0:
+                pcm *= (1.0 / div)
+        if ch > 1:
+            pcm = pcm.reshape(fc, ch).mean(axis=1)
+        start_us = int(buf.startTime())
+        start_ms = (start_us / 1000.0) if start_us >= 0 else -1.0
+        return pcm, start_ms, sr
+
+    def process(self, buf, fallback_pos_ms: float = 0.0):
+        """Decode one QAudioBuffer and return list of (pos_ms, bands_48, rms)."""
+        pcm, start_ms, sr = self._decode_mono(buf)
+        if pcm is None or len(pcm) == 0:
+            return []
+        base_ms = start_ms if start_ms >= 0.0 else float(fallback_pos_ms)
+        pairs = self._band_edges(sr)
+        frames = []
+        hop = 1024
+        n_total = len(pcm)
+        offset = 0
+        while offset < n_total:
+            blk = pcm[offset:offset + hop]
+            nb = len(blk)
+            if nb >= self.fft_size:
+                self._ring[:] = blk[-self.fft_size:]
+            else:
+                self._ring[:-nb] = self._ring[nb:]
+                self._ring[-nb:] = blk
+            rms = float(math.sqrt(float(np.mean(blk * blk))))
+            spec = np.abs(np.fft.rfft(self._ring * self._window)) * self._fft_scale
+            bands = np.fromiter(
+                (float(np.max(spec[lo:hi])) for lo, hi in pairs),
+                dtype=np.float32,
+                count=self.num_bands,
+            )
+            t_ms = base_ms + (offset * 1000.0 / float(sr))
+            frames.append((t_ms, bands, rms))
+            offset += hop
+        return frames
+
+
 # -------------------------------------------------------------------------
 # PURE VISUALIZER STAGE WITH WIDER GAP & HIGH-DENSITY MIRRORED BARS
 # -------------------------------------------------------------------------
@@ -2102,6 +2219,12 @@ class PureVisualizerStage(QWidget):
         self.target_heights = np.zeros(self.num_bars_half, dtype=np.float32)
         self.smooth_targets = np.zeros(self.num_bars_half, dtype=np.float32)
         self.spectrum_data = None
+        self._live_frames = deque(maxlen=96)
+        self._live_rx_ts = 0.0
+        self._live_agc = 0.24
+        self._live_pos_fn = None
+        self._smooth_kernel = np.array([0.16, 0.68, 0.16], dtype=np.float32)
+        self._band_xp_cache = {}
         self.spatial_phase = 0.0
         # customization (set from the Customize dialog)
         self.viz_style = "peaks"     # bars / wave / dots / peaks
@@ -2167,8 +2290,68 @@ class PureVisualizerStage(QWidget):
             self.target_heights.fill(0.0)
         self._wake_anim()
 
+    def clear_live_spectrum(self):
+        self._live_frames.clear()
+        self._live_rx_ts = 0.0
+        self._live_agc = 0.24
+
+    def push_live_spectrum(self, pos_ms: float, mag_48: np.ndarray, rms: float = 0.0):
+        now = time.monotonic()
+        self._live_rx_ts = now
+        if rms < 0.0022:
+            norm = np.zeros(len(mag_48), dtype=np.float32)
+        else:
+            comp = np.power(np.maximum(mag_48, 0.0), 0.58).astype(np.float32)
+            lvl = 0.72 * float(np.percentile(comp, 94)) + 0.28 * float(np.max(comp))
+            if lvl > self._live_agc:
+                self._live_agc += (lvl - self._live_agc) * 0.34
+            else:
+                self._live_agc = max(0.06, self._live_agc * 0.9965)
+            norm = np.clip(comp / max(self._live_agc, 0.06), 0.0, 1.0).astype(np.float32)
+        if self._live_frames and (
+            pos_ms < self._live_frames[-1][0] - 80.0
+            or pos_ms > self._live_frames[-1][0] + 600.0
+        ):
+            self._live_frames.clear()
+        self._live_frames.append((float(pos_ms), norm))
+        if self.playing:
+            self._update_live_targets(now)
+            self._wake_anim()
+
     def gap_width(self, w: float) -> float:
         return max(160.0, min(340.0, (w - 60.0) * 0.34))
+
+    def _current_playback_ms(self, now: float) -> float:
+        if self._live_pos_fn is not None:
+            try:
+                p = float(self._live_pos_fn())
+                if abs(p - self._sync_pos_ms) > 18.0:
+                    self._sync_pos_ms = p
+                    self._sync_ts = now
+            except Exception:
+                pass
+        return self._sync_pos_ms + min(550.0, max(0.0, (now - self._sync_ts) * 1000.0))
+
+    def _select_live_bands(self, target_ms: float):
+        frames = self._live_frames
+        if not frames:
+            return None
+        t_first = frames[0][0]
+        t_last = frames[-1][0]
+        if target_ms <= t_first:
+            return frames[-1][1] if (t_first - target_ms) > 2000.0 else frames[0][1]
+        if target_ms >= t_last:
+            return frames[-1][1]
+        for idx in range(len(frames) - 1, 0, -1):
+            t1, b1 = frames[idx]
+            t0, b0 = frames[idx - 1]
+            if t0 <= target_ms <= t1:
+                span = t1 - t0
+                if span <= 0.5:
+                    return b1
+                f = (target_ms - t0) / span
+                return b0 * (1.0 - f) + b1 * f
+        return frames[-1][1]
 
     def sync_to_timestamp(self, pos_ms: int):
         self._sync_pos_ms = float(pos_ms)
@@ -2176,42 +2359,56 @@ class PureVisualizerStage(QWidget):
         if self.playing:
             self._update_live_targets(self._sync_ts)
 
+    def _apply_raw_bands(self, raw: np.ndarray):
+        n_raw = len(raw)
+        xp = self._band_xp_cache.get(n_raw)
+        if xp is None:
+            xp = np.linspace(0.0, 1.0, n_raw, dtype=np.float32)
+            self._band_xp_cache[n_raw] = xp
+        interp = np.interp(self._bar_x, xp, raw).astype(np.float32)
+        padded = np.pad(interp, 1, mode='edge')
+        smoothed = np.convolve(padded, self._smooth_kernel, mode='valid').astype(np.float32)
+        if float(np.max(smoothed)) < 0.015:
+            self.target_heights = smoothed * 0.5
+        else:
+            self.target_heights = np.maximum(smoothed, 0.018).astype(np.float32)
+
     def _update_live_targets(self, now: float):
         if not self.playing:
             return
+        cur_ms = self._current_playback_ms(now)
+        if self._live_frames and (now - self._live_rx_ts) <= 0.45:
+            raw = self._select_live_bands(cur_ms + 14.0)
+            if raw is not None:
+                self._apply_raw_bands(raw)
+                return
+
         spec = self.spectrum_data
         if spec is not None and len(spec) > 0:
-            advance_ms = min(650.0, max(0.0, (now - self._sync_ts) * 1000.0))
-            f_idx = max(0.0, (self._sync_pos_ms + advance_ms) / 40.0)
+            f_idx = max(0.0, cur_ms / 40.0)
             i0 = int(f_idx)
             if i0 < len(spec):
                 frac = f_idx - i0
                 r0 = spec[i0]
                 r1 = spec[min(i0 + 1, len(spec) - 1)]
                 raw = r0 if frac < 1e-4 else (r0 * (1.0 - frac) + r1 * frac)
-                xp = np.linspace(0.0, 1.0, len(raw), dtype=np.float32)
-                interp = np.interp(self._bar_x, xp, raw).astype(np.float32)
-                padded = np.pad(interp, 1, mode='edge')
-                smoothed = np.convolve(padded, np.array([0.16, 0.68, 0.16], dtype=np.float32), mode='valid')
-                self.target_heights = np.maximum(smoothed, 0.025).astype(np.float32)
+                self._apply_raw_bands(raw)
             else:
                 self.target_heights *= 0.90
         else:
-            # fluid multi-harmonic motion across all bands while stream audio analyzes
-            x = self._bar_x * (math.pi * 3.0)
-            wave = (
-                0.18
-                + 0.12 * np.sin(x - self.spatial_phase * 3.4)
-                + 0.08 * np.cos(x * 1.9 + self.spatial_phase * 2.5)
-                + 0.05 * np.sin(x * 3.7 - self.spatial_phase * 4.2)
-            )
-            self.target_heights = np.clip(wave, 0.03, 0.42).astype(np.float32)
+            # Minimal low breathing only during brief startup before first decoded audio buffer arrives
+            x = self._bar_x * (math.pi * 2.4)
+            wave = 0.05 + 0.03 * np.sin(x - self.spatial_phase * 2.2)
+            self.target_heights = np.clip(wave, 0.02, 0.09).astype(np.float32)
 
     def physics_tick(self):
         now = time.monotonic()
         dt = max(0.001, min(0.05, now - self._last_tick))
         self._last_tick = now
-        self.spatial_phase += 0.95 * dt
+        if self.playing:
+            self.spatial_phase += dt * (0.28 + 1.85 * self._e_energy + 2.60 * self._beat_pulse)
+        else:
+            self.spatial_phase += dt * 0.12
         self.video_alpha = 0.0
         if self.cover_in < 1.0:
             self.cover_in = min(1.0, self.cover_in + dt * 2.8)
@@ -2221,9 +2418,9 @@ class PureVisualizerStage(QWidget):
             self.target_heights *= math.exp(-dt * 14.0)
             self.target_heights[self.target_heights < 1e-3] = 0.0
 
-        t_k = 1.0 - math.exp(-dt * 20.0)
-        up_k = 1.0 - math.exp(-dt * 26.0)
-        dn_k = 1.0 - math.exp(-dt * 8.5)
+        t_k = 1.0 - math.exp(-dt * 34.0)
+        up_k = 1.0 - math.exp(-dt * 42.0)
+        dn_k = 1.0 - math.exp(-dt * 11.5)
         self.smooth_targets += (self.target_heights - self.smooth_targets) * t_k
         rise = self.smooth_targets > self.current_heights
         self.current_heights = np.where(
@@ -2231,8 +2428,8 @@ class PureVisualizerStage(QWidget):
             self.current_heights + (self.smooth_targets - self.current_heights) * up_k,
             self.current_heights - (self.current_heights - self.smooth_targets) * dn_k,
         )
-        # Smooth graceful falling peak caps like the reference recording
-        self.peak_heights = np.maximum(self.peak_heights - dt * 0.28, self.current_heights)
+        # Smooth graceful falling peak caps synced tightly with music beats
+        self.peak_heights = np.maximum(self.peak_heights - dt * 0.34, self.current_heights)
         if not self.playing:
             self.current_heights[self.current_heights < 1e-4] = 0.0
             self.peak_heights[self.peak_heights < 1e-4] = 0.0
@@ -2251,8 +2448,8 @@ class PureVisualizerStage(QWidget):
 
         beat_flux = max(0.0, bass - self._prev_bass)
         self._prev_bass = bass
-        instant_pulse = min(1.0, beat_flux * 6.0 + max(0.0, bass - 0.48) * 0.90)
-        self._beat_pulse = max(self._beat_pulse * math.exp(-dt * 7.5), instant_pulse)
+        instant_pulse = min(1.0, beat_flux * 7.5 + max(0.0, bass - 0.42) * 0.95)
+        self._beat_pulse = max(self._beat_pulse * math.exp(-dt * 8.0), instant_pulse)
 
         ek = 1.0 - math.exp(-dt * 7.5)
         self._e_bass += (bass - self._e_bass) * ek
@@ -2419,25 +2616,27 @@ class PureVisualizerStage(QWidget):
             p_arr = np.convolve(np.pad(p_arr, 1, mode='edge'), k_sm, mode='valid')
 
         if style == "wave":
-            # Silky organic layered silk waves (inspired by CachyOS / end4 Media backdrop): wide creamy hills, zero harsh spikes
-            bins = np.array_split(v_arr, 7)
-            bands = [float(np.mean(b)) if len(b) else 0.0 for b in bins]
-            for _pass in range(3):
-                sm = []
-                for bi in range(len(bands)):
-                    prev_b = bands[max(0, bi - 1)]
-                    next_b = bands[min(len(bands) - 1, bi + 1)]
-                    sm.append(prev_b * 0.22 + bands[bi] * 0.56 + next_b * 0.22)
-                bands = sm
+            # Silky organic layered silk waves synced directly to live song frequency bands & beats
+            bins = np.array_split(v_arr, 9)
+            bands = [
+                (0.45 * float(np.mean(b)) + 0.55 * float(np.max(b))) if len(b) else 0.0
+                for b in bins
+            ]
+            sm = []
+            for bi in range(len(bands)):
+                prev_b = bands[max(0, bi - 1)]
+                next_b = bands[min(len(bands) - 1, bi + 1)]
+                sm.append(prev_b * 0.16 + bands[bi] * 0.68 + next_b * 0.16)
+            bands = sm
 
             w_span = float(w)
-            n_knots = 12
+            n_knots = 13
             tint_col = self._bg_tint if self._bg_tint is not None else self._active_tint()
             base_acc = _boost_vivid_color(tint_col, 0.45, 0.58)
             layers = (
-                (1.04, 0.0,   0.52, 0.24, 2.0, 0.16 if dark_mode else 0.12, 0.28 if dark_mode else 0.20, 0.05),
-                (0.84, 1.75,  0.42, 0.18, 1.6, 0.22 if dark_mode else 0.16, 0.35 if dark_mode else 0.25, 0.18),
-                (0.62, 3.25,  0.32, 0.14, 1.3, 0.28 if dark_mode else 0.20, 0.44 if dark_mode else 0.30, 0.28),
+                (1.08, 0.0,   0.56, 0.24, 2.0, 0.18 if dark_mode else 0.12, 0.32 if dark_mode else 0.20, 0.05),
+                (0.86, 1.75,  0.44, 0.18, 1.6, 0.24 if dark_mode else 0.16, 0.40 if dark_mode else 0.25, 0.18),
+                (0.64, 3.25,  0.34, 0.14, 1.3, 0.30 if dark_mode else 0.20, 0.48 if dark_mode else 0.30, 0.28),
             )
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -2449,10 +2648,12 @@ class PureVisualizerStage(QWidget):
                     b0 = int(b_f)
                     bf = b_f - b0
                     b_val = bands[b0] * (1.0 - bf) + bands[min(len(bands) - 1, b0 + 1)] * bf
+                    energy_drive = min(1.0, b_val * 1.15 + self._e_energy * 0.35 + self._beat_pulse * 0.35)
                     wave_mod = 0.50 + 0.50 * math.sin(u * math.pi * freq_mul + self.spatial_phase * speed + ph_off)
-                    hill_env = math.sin(u * math.pi) ** 0.38
-                    rel_h = (0.34 + 0.44 * wave_mod * (0.55 + b_val * 1.15) + b_val * 0.65) * (0.38 + 0.62 * hill_env) + crest_lift
-                    bh_px = min(float(h) * 0.66, max(24.0, rel_h * max_bot_h * scale_h))
+                    hill_env = 0.34 + 0.66 * (math.sin(u * math.pi) ** 0.38)
+                    layer_gap = crest_lift * (0.10 + 0.90 * max(energy_drive, self._e_energy))
+                    rel_h = (0.04 + b_val * (1.22 + 0.44 * wave_mod) + self._beat_pulse * 0.34 * (0.35 + 0.65 * wave_mod)) * hill_env + layer_gap
+                    bh_px = min(float(h) * 0.72, max(8.0, rel_h * max_bot_h * scale_h))
                     pts.append(QPointF(u * w_span, float(h) - bh_px))
 
                 outline = QPainterPath()
@@ -8058,6 +8259,15 @@ class OxygenMusic(QMainWindow):
         self.audio_output = QAudioOutput()
         self.player.setAudioOutput(self.audio_output)
         self.audio_output.setVolume(0.85)
+        self._live_analyzer = _LiveSpectrumAnalyzer()
+        self.audio_buffer_output = None
+        if HAS_AUDIO_BUFFER and QAudioBufferOutput is not None and hasattr(self.player, "setAudioBufferOutput"):
+            try:
+                self.audio_buffer_output = QAudioBufferOutput()
+                self.player.setAudioBufferOutput(self.audio_buffer_output)
+                self.audio_buffer_output.audioBufferReceived.connect(self._on_live_audio_buffer)
+            except Exception:
+                self.audio_buffer_output = None
 
         self.current_filepath = ""
         self.current_title = "No track loaded"
@@ -8086,6 +8296,8 @@ class OxygenMusic(QMainWindow):
         self.init_server_state()
 
         self.init_ui()
+        if hasattr(self, "stage") and hasattr(self, "player"):
+            self.stage._live_pos_fn = self.player.position
         self.init_bg_video()
         self.init_dot_cursor()
         self.init_tray()
@@ -8780,7 +8992,20 @@ class OxygenMusic(QMainWindow):
         if hasattr(self, "mpris_bridge") and self.mpris_bridge is not None:
             self.mpris_bridge.push_state(length_us=int(self._current_dur_ms) * 1000)
 
+    def _on_live_audio_buffer(self, buf):
+        stage = getattr(self, "stage", None)
+        analyzer = getattr(self, "_live_analyzer", None)
+        if stage is None or analyzer is None:
+            return
+        pos_fallback = float(self.player.position()) if hasattr(self, "player") else 0.0
+        for frame_ms, bands_48, rms in analyzer.process(buf, pos_fallback):
+            stage.push_live_spectrum(frame_ms, bands_48, rms)
+
     def seek_to(self, pos: int):
+        if hasattr(self, "stage"):
+            self.stage.clear_live_spectrum()
+        if getattr(self, "_live_analyzer", None) is not None:
+            self._live_analyzer.reset()
         self.player.setPosition(pos)
         self._sync_pos_ui(pos)
         if hasattr(self, "mpris_bridge") and self.mpris_bridge is not None:
@@ -8788,6 +9013,9 @@ class OxygenMusic(QMainWindow):
 
     def _reset_track_progress(self):
         self._current_dur_ms = 0
+        self.stage.clear_live_spectrum()
+        if getattr(self, "_live_analyzer", None) is not None:
+            self._live_analyzer.reset()
         self.stage.set_spectrum(None)
         self.stage.sync_to_timestamp(0)
         for sl in (self.slider_progress, getattr(self, "np_slider_progress", None)):
@@ -9333,6 +9561,10 @@ class OxygenMusic(QMainWindow):
         was_playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         self._eq_swap = (pos, was_playing)
         self.eq_active_file = processed_file
+        if hasattr(self, "stage"):
+            self.stage.clear_live_spectrum()
+        if getattr(self, "_live_analyzer", None) is not None:
+            self._live_analyzer.reset()
         url = QUrl(target) if "://" in target else QUrl.fromLocalFile(target)
         self.player.setSource(url)
 
@@ -11341,6 +11573,8 @@ class OxygenMusic(QMainWindow):
         self.current_spectrum = None
         if self.audio_worker and self.audio_worker.isRunning():
             self.audio_worker.stop()
+        if HAS_AUDIO_BUFFER and getattr(self, "audio_buffer_output", None) is not None and str(source).startswith(("http://", "https://")):
+            return
         worker = AudioAnalysisWorker(source)
         worker.analysis_ready.connect(lambda spec, t=token: self.on_spectrum_ready(spec, t))
         self._keep_worker(worker)
