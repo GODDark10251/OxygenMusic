@@ -950,7 +950,7 @@ def _glass_noise_pixmap() -> QPixmap:
 
 def draw_apple_liquid_glass(painter: QPainter, rect: QRectF, radius: float = 24.0, is_dark: bool = True, fx=None,
                             veil: float = 1.0):
-    """ColorOS 17 Luminous Liquid Glass: multi-layer frosted obsidian/pearl body, micro-grain glass texture & refractive rim."""
+    """ColorOS 17 Luminous Liquid Glass: translucent smoked/pearl glass letting aurora depth breathe through."""
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
@@ -960,27 +960,29 @@ def draw_apple_liquid_glass(painter: QPainter, rect: QRectF, radius: float = 24.
     else:
         path.addRect(rect)
 
-    # 1. Silky frosted glass body (deep neutral obsidian / luminous pearl)
+    # 1. Translucent frosted glass body (lets ambient aurora + album diffusion glow through)
     body = QLinearGradient(rect.topLeft(), rect.bottomRight())
     if is_dark:
-        body.setColorAt(0.0, QColor(36, 40, 52, int(134 * veil)))
-        body.setColorAt(0.45, QColor(20, 22, 30, int(158 * veil)))
-        body.setColorAt(1.0, QColor(12, 14, 20, int(178 * veil)))
+        body.setColorAt(0.0, QColor(22, 27, 42, int(92 * veil)))
+        body.setColorAt(0.45, QColor(14, 17, 28, int(112 * veil)))
+        body.setColorAt(1.0, QColor(9, 11, 20, int(128 * veil)))
     else:
-        body.setColorAt(0.0, QColor(255, 255, 255, int(206 * veil)))
-        body.setColorAt(1.0, QColor(240, 244, 252, int(174 * veil)))
+        body.setColorAt(0.0, QColor(255, 255, 255, int(182 * veil)))
+        body.setColorAt(0.55, QColor(246, 249, 255, int(162 * veil)))
+        body.setColorAt(1.0, QColor(236, 241, 252, int(146 * veil)))
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(QBrush(body))
     painter.drawPath(path)
 
-    # 2. ColorOS 17 frosted glass micro-grain & soft diagonal top-edge sheen
+    # 2. ColorOS 17 frosted glass micro-grain & luminous top-edge specular sheen
     painter.save()
     painter.setClipPath(path)
-    sheen = QLinearGradient(rect.topLeft(), QPointF(rect.left() + rect.width() * 0.55, rect.top() + rect.height() * 0.42))
-    sheen.setColorAt(0.0, QColor(255, 255, 255, int(24 * veil) if is_dark else int(85 * veil)))
+    sheen = QLinearGradient(rect.topLeft(), QPointF(rect.left() + rect.width() * 0.62, rect.top() + rect.height() * 0.45))
+    sheen.setColorAt(0.0, QColor(255, 255, 255, int(36 * veil) if is_dark else int(115 * veil)))
+    sheen.setColorAt(0.45, QColor(255, 255, 255, int(10 * veil) if is_dark else int(35 * veil)))
     sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
     painter.fillRect(rect, QBrush(sheen))
-    painter.setOpacity(min(1.0, 0.72 * veil))
+    painter.setOpacity(min(1.0, 0.56 * veil))
     painter.drawTiledPixmap(rect, _glass_noise_pixmap())
     painter.restore()
 
@@ -989,14 +991,14 @@ def draw_apple_liquid_glass(painter: QPainter, rect: QRectF, radius: float = 24.
         painter.setBrush(Qt.BrushStyle.NoBrush)
         rim = QLinearGradient(rect.topLeft(), rect.bottomRight())
         if is_dark:
-            rim.setColorAt(0.0, QColor(255, 255, 255, 132))
-            rim.setColorAt(0.30, QColor(255, 255, 255, 38))
+            rim.setColorAt(0.0, QColor(255, 255, 255, 145))
+            rim.setColorAt(0.28, QColor(255, 255, 255, 44))
             rim.setColorAt(0.75, QColor(255, 255, 255, 18))
-            rim.setColorAt(1.0, QColor(255, 255, 255, 62))
+            rim.setColorAt(1.0, QColor(255, 255, 255, 72))
         else:
-            rim.setColorAt(0.0, QColor(255, 255, 255, 240))
-            rim.setColorAt(0.5, QColor(255, 255, 255, 95))
-            rim.setColorAt(1.0, QColor(0, 0, 0, 28))
+            rim.setColorAt(0.0, QColor(255, 255, 255, 245))
+            rim.setColorAt(0.5, QColor(255, 255, 255, 120))
+            rim.setColorAt(1.0, QColor(120, 135, 175, 42))
         painter.setPen(QPen(QBrush(rim), 1.2))
         painter.drawRoundedRect(rect.adjusted(0.6, 0.6, -0.6, -0.6), radius, radius)
     painter.restore()
@@ -2330,13 +2332,13 @@ class PureVisualizerStage(QWidget):
         painter.drawPath(clip)
         painter.restore()
 
-    def _draw_bottom_bars(self, painter, w, h, heights_l, peaks_l, style: str, cap_col: QColor):
-        """Draw crisp full-width mirrored bottom bars + floating peak dots like the second recording."""
+    def _draw_bottom_bars(self, painter, w, h, heights_l, peaks_l, style: str, cap_col: QColor, max_h_px: float = 0.0):
+        """Draw crisp full-width mirrored bottom bars + floating peak dots."""
         is_fs = float(self.corner_radius) <= 0.5
-        pad_x = 6.0 if is_fs else 18.0
+        pad_x = 6.0 if is_fs else 22.0
         span_w = max(40.0, float(w) - pad_x * 2.0)
-        bot_y = float(h) - (6.0 if is_fs else 12.0)
-        max_bot_h = float(h) * 0.48
+        bot_y = float(h) - (6.0 if is_fs else 10.0)
+        max_bot_h = float(max_h_px) if max_h_px > 8.0 else (float(h) * 0.48)
         dark_mode = self.is_dark
 
         m = max(45, min(205, int(round(span_w / 6.6))))
@@ -2481,7 +2483,8 @@ class PureVisualizerStage(QWidget):
         heights_l = np.clip(self.current_heights * (self.viz_gain * self._eq_lift), 0.0, 1.38)
         peaks_l = np.clip(self.peak_heights * (self.viz_gain * self._eq_lift), 0.0, 1.38)
         cap_col = QColor(255, 255, 255, 235) if self.is_dark else QColor(28, 30, 38, 235)
-        self._draw_bottom_bars(painter, w, h, heights_l, peaks_l, self.viz_style, cap_col)
+        max_h_px = max(24.0, min(42.0, float(h) * 0.056)) if self.cover_in_card else 0.0
+        self._draw_bottom_bars(painter, w, h, heights_l, peaks_l, self.viz_style, cap_col, max_h_px=max_h_px)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -2491,6 +2494,7 @@ class PureVisualizerStage(QWidget):
             return
         r = float(self.corner_radius)
         dst = QRectF(0.0, 0.0, float(w), float(h))
+        is_windowed_card = self.cover_in_card and r > 0.5
 
         painter.save()
         if r > 0.5:
@@ -2498,65 +2502,69 @@ class PureVisualizerStage(QWidget):
             clip.addRoundedRect(dst, r, r)
             painter.setClipPath(clip)
 
-        # Base deep canvas
-        bg_base = QColor("#08090e") if self.is_dark else QColor("#eff1f6")
-        painter.fillRect(dst, bg_base)
+        if not is_windowed_card:
+            # Fullscreen stage: rich deep cosmic canvas + song-synced atmospheric bloom
+            bg_base = QColor("#060812") if self.is_dark else QColor("#eef2fa")
+            painter.fillRect(dst, bg_base)
+            if self.cover_pm is not None and not self.cover_pm.isNull():
+                blurred = blur_pixmap(self.cover_pm, max(120, w // 3), max(120, h // 3))
+                if not blurred.isNull():
+                    painter.save()
+                    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                    painter.setOpacity(0.54 if self.is_dark else 0.30)
+                    painter.drawPixmap(dst.toRect(), blurred)
+                    painter.restore()
 
-        # Song-synced & visualizer-reactive atmospheric glow (replaces background video)
-        tint = self._bg_tint if self._bg_tint is not None else self._active_tint()
-        if SETTINGS.get("dynamic_color", True) or self.playing:
-            th, ts, tv, _ = tint.getHsvF()
-            th = max(0.0, th)
-            ts = max(0.50, ts)
+            tint = self._bg_tint if self._bg_tint is not None else self._active_tint()
+            if SETTINGS.get("dynamic_color", True) or self.playing:
+                th, ts, tv, _ = tint.getHsvF()
+                th = max(0.0, th)
+                ts = max(0.55, ts)
+                pulse = self._beat_pulse
+                energy = self._e_energy
+                active_boost = 1.0 if self.playing else 0.78
+
+                if self.is_dark:
+                    cx = w * (0.5 + 0.05 * math.sin(self._music_hue_phase * 0.7))
+                    cy = h * 0.42
+                    rad = max(w, h) * (0.56 + 0.08 * energy + 0.09 * pulse)
+                    rg = QRadialGradient(QPointF(cx, cy), rad)
+                    bloom = QColor.fromHsvF((th + 0.03 * math.sin(self._music_hue_phase)) % 1.0, min(1.0, ts + 0.14), 0.92)
+                    bloom.setAlpha(int(min(175, (72 + 56 * energy + 48 * pulse) * active_boost)))
+                    rg.setColorAt(0.0, bloom)
+                    bloom_out = QColor(bloom); bloom_out.setAlpha(0)
+                    rg.setColorAt(1.0, bloom_out)
+                    painter.fillRect(dst, QBrush(rg))
+
+                    floor_g = QLinearGradient(0.0, h * 0.58, 0.0, float(h))
+                    floor_g.setColorAt(0.0, QColor(5, 7, 14, 0))
+                    floor_g.setColorAt(1.0, QColor(4, 6, 12, 215))
+                    painter.fillRect(QRectF(0.0, h * 0.58, float(w), h * 0.42), QBrush(floor_g))
+                else:
+                    rg = QRadialGradient(QPointF(w * 0.5, h * 0.42), max(w, h) * 0.58)
+                    bloom = QColor(tint)
+                    bloom.setAlpha(int(min(125, 52 + 34 * energy + 30 * pulse)))
+                    rg.setColorAt(0.0, bloom)
+                    rg.setColorAt(1.0, QColor(tint.red(), tint.green(), tint.blue(), 0))
+                    painter.fillRect(dst, QBrush(rg))
+        else:
+            # Windowed Now Playing: blend seamlessly over AmbientBackdrop + MainPanel with subtle beat aura behind the card
+            tint = self._bg_tint if self._bg_tint is not None else self._active_tint()
             pulse = self._beat_pulse
             energy = self._e_energy
-            active_boost = 1.0 if self.playing else 0.72
-
-            if self.is_dark:
-                # Warm saturated primary glow behind the player card
-                c_main = QColor.fromHsvF(th, min(1.0, ts + 0.10 * pulse), min(0.95, max(0.55, tv)))
-                grad_top = QLinearGradient(0.0, 0.0, 0.0, float(h))
-                top_a = int((92 + 52 * energy + 44 * pulse) * active_boost)
-                mid_a = int((118 + 56 * energy + 52 * pulse) * active_boost)
-                bot_a = int(28 * active_boost)
-                c_t = QColor(c_main); c_t.setAlpha(min(210, top_a))
-                c_m = QColor(c_main); c_m.setAlpha(min(220, mid_a))
-                c_b = QColor(c_main); c_b.setAlpha(bot_a)
-                grad_top.setColorAt(0.0, c_t)
-                grad_top.setColorAt(0.45, c_m)
-                grad_top.setColorAt(0.84, c_b)
-                grad_top.setColorAt(1.0, QColor(6, 7, 11, 215))
-                painter.fillRect(dst, QBrush(grad_top))
-
-                # Radial beat-reactive bloom behind center player block
-                cx = w * (0.5 + 0.05 * math.sin(self._music_hue_phase * 0.7))
-                cy = h * 0.42
-                rad = max(w, h) * (0.48 + 0.08 * energy + 0.09 * pulse)
-                rg = QRadialGradient(QPointF(cx, cy), rad)
-                bloom = QColor.fromHsvF((th + 0.03 * math.sin(self._music_hue_phase)) % 1.0, min(1.0, ts + 0.14), 0.92)
-                bloom.setAlpha(int(min(185, (70 + 60 * energy + 55 * pulse) * active_boost)))
-                rg.setColorAt(0.0, bloom)
-                bloom_out = QColor(bloom); bloom_out.setAlpha(0)
-                rg.setColorAt(1.0, bloom_out)
-                painter.fillRect(dst, QBrush(rg))
-
-                # Bottom darkening floor scrim so the visualizer bars stand out sharply
-                floor_g = QLinearGradient(0.0, h * 0.62, 0.0, float(h))
-                floor_g.setColorAt(0.0, QColor(6, 7, 11, 0))
-                floor_g.setColorAt(1.0, QColor(5, 6, 10, 220))
-                painter.fillRect(QRectF(0.0, h * 0.62, float(w), h * 0.38), QBrush(floor_g))
-            else:
-                rg = QRadialGradient(QPointF(w * 0.5, h * 0.42), max(w, h) * 0.56)
-                bloom = QColor(tint)
-                bloom.setAlpha(int(min(130, 58 + 38 * energy + 34 * pulse)))
-                rg.setColorAt(0.0, bloom)
-                rg.setColorAt(1.0, QColor(tint.red(), tint.green(), tint.blue(), 0))
+            if SETTINGS.get("dynamic_color", True) or self.playing:
+                rad = max(w, h) * (0.56 + 0.06 * energy + 0.08 * pulse)
+                rg = QRadialGradient(QPointF(w * 0.5, h * 0.46), rad)
+                bc = _boost_vivid_color(tint)
+                bc.setAlpha(int(min(115, 42 + 36 * energy + 32 * pulse)) if self.is_dark else int(min(80, 28 + 24 * energy)))
+                rg.setColorAt(0.0, bc)
+                rg.setColorAt(1.0, QColor(bc.red(), bc.green(), bc.blue(), 0))
                 painter.fillRect(dst, QBrush(rg))
 
         # Crisp subtle glass rim in windowed mode
         if r > 0.5:
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            rim_col = QColor(255, 255, 255, 58) if self.is_dark else QColor(0, 0, 0, 24)
+            rim_col = QColor(255, 255, 255, 68) if self.is_dark else QColor(255, 255, 255, 195)
             painter.setPen(QPen(rim_col, 1.15))
             painter.drawRoundedRect(dst.adjusted(0.6, 0.6, -0.6, -0.6), r, r)
 
@@ -4512,8 +4520,17 @@ def section_label(text: str) -> QLabel:
     lbl.setStyleSheet("font-size: 13.5pt; font-weight: 700; letter-spacing: -0.25px; margin-top: 10px; background: transparent;")
     return lbl
 
-SCROLL_QSS = ("QScrollArea { background: transparent; border: none; }"
-              "QScrollArea > QWidget > QWidget { background: transparent; }")
+SCROLL_QSS = (
+    "QScrollArea { background: transparent; border: none; }"
+    "QScrollArea > QWidget > QWidget { background: transparent; }"
+    "QScrollBar:vertical { background: transparent; width: 6px; margin: 6px 2px 6px 0; }"
+    "QScrollBar::handle:vertical { background: rgba(155, 165, 185, 0.34); border-radius: 3px; min-height: 28px; }"
+    "QScrollBar::handle:vertical:hover { background: rgba(185, 195, 215, 0.56); }"
+    "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical, QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { height: 0; background: none; border: none; }"
+    "QScrollBar:horizontal { background: transparent; height: 6px; margin: 0 6px 2px 6px; }"
+    "QScrollBar::handle:horizontal { background: rgba(155, 165, 185, 0.34); border-radius: 3px; min-width: 28px; }"
+    "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal, QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { width: 0; background: none; border: none; }"
+)
 
 class BrowsePage(QWidget):
     """Title row (+ optional sort / filter) and a card grid."""
@@ -5773,6 +5790,47 @@ def dominant_color(pm):
         return None
     return dominant_color_from_image(pm.toImage())
 
+def _boost_vivid_color(c: QColor, min_sat: float = 0.56, min_val: float = 0.52, max_val: float = 0.94) -> QColor:
+    """Lift muted/dark sampled pixels into jewel-toned luminous aurora colors (never muddy grey-brown)."""
+    h, s, v, _ = c.getHsvF()
+    if h < 0.0:
+        return accent_light()
+    s = min(1.0, max(s * 1.18, min_sat if s > 0.06 else 0.45))
+    v = min(max_val, max(v, min_val))
+    return QColor.fromHsvF(h, s, v)
+
+def extract_cover_palette(pm) -> list:
+    """Sample 4 distinct spatial regions of cover art into a rich luminous aurora palette."""
+    if pm is None or pm.isNull():
+        return [
+            QColor("#3b82f6"),
+            QColor("#8b5cf6"),
+            QColor("#06b6d4"),
+            QColor("#e11d48"),
+        ]
+    small = pm.toImage().scaled(24, 24, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                Qt.TransformationMode.SmoothTransformation).convertToFormat(QImage.Format.Format_RGB32)
+    regions = ((0, 12, 0, 12), (12, 24, 0, 12), (0, 12, 12, 24), (12, 24, 12, 24))
+    out = []
+    for x0, x1, y0, y1 in regions:
+        tr = tg = tb = tw = 0.0
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                c = QColor(small.pixel(x, y))
+                s, v = c.hsvSaturationF(), c.valueF()
+                if v < 0.06:
+                    continue
+                wgt = 0.08 + (s * 1.65) * (v ** 1.15)
+                tr += c.red() * wgt
+                tg += c.green() * wgt
+                tb += c.blue() * wgt
+                tw += wgt
+        if tw > 0.0:
+            out.append(_boost_vivid_color(QColor(int(tr / tw), int(tg / tw), int(tb / tw))))
+        else:
+            out.append(accent())
+    return out
+
 class ToggleIconButton(QAbstractButton):
     """Shuffle / repeat / fullscreen icon with active accent state and indicator dot."""
     def __init__(self, kind: str, parent=None):
@@ -6698,12 +6756,16 @@ class QuickTiles(QWidget):
             self._relayout()
 
 class AmbientBackdrop(QWidget):
-    """Cached window backdrop (zero per-frame gradient recompute and zero mouse-tracking glow)."""
+    """Spatial Aurora Mesh + soft Album-Art diffusion backdrop with zero gradient banding."""
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.is_dark = True
-        self.tint_now = None            # current (animated) tint, None = accent colour
+        self.tint_now = None
+        self.cover_pm = None
+        self._cover_ambient = QPixmap()
+        self._palette = extract_cover_palette(None)
+        self._phase = 0.0
         self._tint_from = QColor()
         self._tint_to = QColor()
         self._revert = False
@@ -6716,8 +6778,24 @@ class AmbientBackdrop(QWidget):
         self._tint_anim.setEndValue(1.0)
         self._tint_anim.valueChanged.connect(self._tint_step)
 
+    def advance_phase(self, dt: float):
+        self._phase = (self._phase + dt * 0.42) % (math.tau * 10.0)
+        self.update()
+
+    def set_cover(self, pm):
+        if pm is not None and not pm.isNull():
+            self.cover_pm = pm
+            self._cover_ambient = blur_pixmap(pm, 360, 225)
+            self._palette = extract_cover_palette(pm)
+        else:
+            self.cover_pm = None
+            self._cover_ambient = QPixmap()
+            self._palette = extract_cover_palette(None)
+        self._cache_key = None
+        self.update()
+
     def set_tint(self, color):
-        """Fade the backdrop colour towards `color` (None = back to the accent)."""
+        """Fade the backdrop colour towards `color` (None = back to default aurora)."""
         self._tint_from = QColor(self.tint_now) if self.tint_now is not None else accent()
         self._revert = color is None
         self._tint_to = accent() if color is None else QColor(color)
@@ -6734,36 +6812,117 @@ class AmbientBackdrop(QWidget):
         self._cache_key = None
         self.update()
 
-    def _blob_colors(self):
-        t = self.tint_now
-        if t is None:
-            return [accent(), accent_light(), accent_shift(-24), accent()]
+    def _orb_colors(self):
+        if not SETTINGS.get("dynamic_color", True) or (self.cover_pm is None and self.tint_now is None):
+            base = accent()
+            h, s, v, _ = base.getHsvF()
+            return [
+                _boost_vivid_color(base, 0.65, 0.56),
+                QColor.fromHsvF((max(h, 0.0) + 0.14) % 1.0, 0.72, 0.86),
+                QColor.fromHsvF((max(h, 0.0) + 0.52) % 1.0, 0.68, 0.78),
+                _boost_vivid_color(accent_shift(-28), 0.64, 0.62),
+            ]
+        if self.cover_pm is not None and not self.cover_pm.isNull():
+            return list(self._palette)
+        t = self.tint_now or accent()
         h, s, v, _ = t.getHsvF()
-        return [QColor(t), t.lighter(130), QColor.fromHsvF((max(h, 0.0) + 0.12) % 1.0, s, v), QColor(t)]
+        h = max(0.0, h)
+        return [
+            _boost_vivid_color(t, 0.62, 0.56),
+            QColor.fromHsvF((h + 0.09) % 1.0, min(1.0, s + 0.12), 0.88),
+            QColor.fromHsvF((h + 0.88) % 1.0, min(1.0, s + 0.08), 0.74),
+            _boost_vivid_color(t.lighter(128), 0.58, 0.64),
+        ]
+
+    def _render_aurora(self, bw: int, bh: int):
+        pm = QPixmap(bw, bh)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+
+        # 1. Deep nocturnal cosmic gradient / crisp pearlescent silk base
+        base_grad = QLinearGradient(0.0, 0.0, float(bw), float(bh))
+        if self.is_dark:
+            base_grad.setColorAt(0.0, QColor("#060914"))
+            base_grad.setColorAt(0.50, QColor("#0b1020"))
+            base_grad.setColorAt(1.0, QColor("#05070f"))
+        else:
+            base_grad.setColorAt(0.0, QColor("#ebf1fc"))
+            base_grad.setColorAt(0.55, QColor("#f6f8fe"))
+            base_grad.setColorAt(1.0, QColor("#e8eef9"))
+        p.fillRect(0, 0, bw, bh, QBrush(base_grad))
+
+        # 2. Ultra-soft ambient cover diffusion across the entire window backdrop
+        if not self._cover_ambient.isNull() and SETTINGS.get("dynamic_color", True):
+            p.save()
+            p.setOpacity(0.48 if self.is_dark else 0.16)
+            p.drawPixmap(0, 0, bw, bh, self._cover_ambient)
+            p.restore()
+            # Scrim so blurred cover becomes clean atmospheric silk (bright porcelain in light mode)
+            scrim = QColor(6, 9, 18, 124) if self.is_dark else QColor(246, 249, 255, 196)
+            p.fillRect(0, 0, bw, bh, scrim)
+
+        # 3. Four overlapping spatial aurora nebulae drifting smoothly
+        ph = self._phase if SETTINGS.get("glass_fx", "full") != "off" else 0.0
+        cols = self._orb_colors()
+        if not self.is_dark:
+            # Lift dark-cover colors into crisp luminous pastel hues so light mode never looks muddy grey
+            pastel_cols = []
+            for c in cols:
+                ch, cs, _cv, _ = c.getHsvF()
+                pastel_cols.append(QColor.fromHsvF(max(0.0, ch), min(0.75, max(0.38, cs)), 0.98))
+            cols = pastel_cols
+        orbs = (
+            (0.14 + 0.06 * math.sin(ph * 0.55), 0.20 + 0.07 * math.cos(ph * 0.42), 0.58, cols[0], 136 if self.is_dark else 118),
+            (0.84 + 0.06 * math.cos(ph * 0.48), 0.24 + 0.06 * math.sin(ph * 0.62), 0.54, cols[1], 122 if self.is_dark else 104),
+            (0.24 + 0.07 * math.cos(ph * 0.37), 0.84 + 0.05 * math.sin(ph * 0.51), 0.56, cols[2], 126 if self.is_dark else 108),
+            (0.76 + 0.05 * math.sin(ph * 0.44), 0.78 + 0.06 * math.cos(ph * 0.39), 0.60, cols[3], 116 if self.is_dark else 96),
+        )
+        if self.is_dark:
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Screen)
+        for bx, by, r_frac, col, alpha in orbs:
+            rad = max(bw, bh) * r_frac
+            g = QRadialGradient(bw * bx, bh * by, rad)
+            c0 = QColor(col); c0.setAlpha(alpha)
+            c1 = QColor(col); c1.setAlpha(int(alpha * 0.42))
+            c2 = QColor(col); c2.setAlpha(0)
+            g.setColorAt(0.0, c0)
+            g.setColorAt(0.46, c1)
+            g.setColorAt(1.0, c2)
+            p.fillRect(0, 0, bw, bh, QBrush(g))
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+
+        # 4. Subtle diagonal ColorOS 17 prismatic silk light beam + clean vignette
+        ribbon = QLinearGradient(0.0, bh * 0.12, bw * 0.92, bh * 0.88)
+        ribbon.setColorAt(0.0, QColor(255, 255, 255, 0))
+        ribbon.setColorAt(0.45, QColor(255, 255, 255, 16 if self.is_dark else 42))
+        ribbon.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.fillRect(0, 0, bw, bh, QBrush(ribbon))
+
+        vig = QRadialGradient(bw * 0.5, bh * 0.48, max(bw, bh) * 0.78)
+        vig.setColorAt(0.0, QColor(0, 0, 0, 0))
+        vig.setColorAt(1.0, QColor(3, 5, 10, 120 if self.is_dark else 26))
+        p.fillRect(0, 0, bw, bh, QBrush(vig))
+
+        p.end()
+        return pm
 
     def paintEvent(self, event):
         w, h = self.width(), self.height()
         if w <= 0 or h <= 0:
             return
         t_key = self.tint_now.rgb() if self.tint_now is not None else None
-        key = (w, h, self.is_dark, ACCENT.rgb(), t_key)
+        cov_key = self.cover_pm.cacheKey() if (self.cover_pm is not None and not self.cover_pm.isNull()) else 0
+        ph_key = int(self._phase * 22.0) if SETTINGS.get("glass_fx", "full") != "off" else 0
+        key = (self.is_dark, ACCENT.rgb(), t_key, cov_key, ph_key, bool(SETTINGS.get("dynamic_color", True)))
         if self._cache_pm is None or self._cache_key != key:
-            pm = QPixmap(w, h)
-            p = QPainter(pm)
-            p.fillRect(0, 0, w, h, QColor("#07080d") if self.is_dark else QColor("#f2f4f8"))
-            radius = max(w, h) * 0.44
-            cols = self._blob_colors()
-            for bx, by, col in ((0.12, 0.28, cols[0]), (0.48, 0.92, cols[1]), (0.06, 0.82, cols[2]), (0.88, 0.86, cols[3])):
-                g = QRadialGradient(w * bx, h * by, radius)
-                col.setAlpha(60 if self.is_dark else 34)
-                g.setColorAt(0.0, col)
-                col.setAlpha(0)
-                g.setColorAt(1.0, col)
-                p.fillRect(0, 0, w, h, QBrush(g))
-            p.end()
-            self._cache_pm = pm
+            self._cache_pm = self._render_aurora(360, 225)
             self._cache_key = key
-        QPainter(self).drawPixmap(0, 0, self._cache_pm)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        p.drawPixmap(0, 0, w, h, self._cache_pm)
+        p.setOpacity(0.32 if self.is_dark else 0.18)
+        p.drawTiledPixmap(self.rect(), _glass_noise_pixmap())
 
 class FrostedGlassFrame(QFrame):
     def __init__(self, radius=0.0, is_dark=True, parent=None):
@@ -6900,14 +7059,14 @@ class AttachedSearchWidget(QWidget):
 
 
 def blur_pixmap(pm: QPixmap, target_w: int = 960, target_h: int = 600) -> QPixmap:
-    """Fast pure-Qt smooth multi-pass blur for dreamy frosted album-art glass backdrops."""
+    """Fast pure-Qt luminous multi-pass diffusion blur for rich album-art glass backdrops."""
     if pm is None or pm.isNull():
         return QPixmap()
-    img = pm.toImage()
-    # Two-stage smooth downsample then smooth upscale creates rich Gaussian-like diffusion
-    s1 = img.scaled(48, 32, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-    s2 = s1.scaled(16, 12, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-    s3 = s2.scaled(96, 64, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    img = pm.toImage().convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+    # Smooth multi-pass diffusion preserving color richness (no muddy 16x12 crush)
+    s1 = img.scaled(128, 96, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    s2 = s1.scaled(42, 30, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    s3 = s2.scaled(140, 98, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
     out = s3.scaled(max(64, target_w), max(64, target_h), Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
     return QPixmap.fromImage(out)
 
@@ -7642,12 +7801,13 @@ class NowPlayingPlayBar(QFrame):
 
 
 class NowPlayingGlassCard(QFrame):
-    """Full Apple Music-style Now Playing frosted card (cover + playbar left, synced lyrics right)."""
+    """Full Apple Music / ColorOS 17 Now Playing frosted card (vivid artwork mesh + lyrics contrast scrim)."""
     def __init__(self, is_dark=True, parent=None):
         super().__init__(parent)
         self.is_dark = is_dark
         self.tint = None
         self.cover_blurred = QPixmap()
+        self._palette = extract_cover_palette(None)
         self.radius = 24.0
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
@@ -7656,7 +7816,12 @@ class NowPlayingGlassCard(QFrame):
         self.update()
 
     def set_cover(self, pm):
-        self.cover_blurred = blur_pixmap(pm, 960, 620) if (pm is not None and not pm.isNull()) else QPixmap()
+        if pm is not None and not pm.isNull():
+            self.cover_blurred = blur_pixmap(pm, 640, 420)
+            self._palette = extract_cover_palette(pm)
+        else:
+            self.cover_blurred = QPixmap()
+            self._palette = extract_cover_palette(None)
         self.update()
 
     def paintEvent(self, event):
@@ -7669,29 +7834,58 @@ class NowPlayingGlassCard(QFrame):
         if not self.cover_blurred.isNull():
             painter.save()
             painter.setClipPath(path)
+            # 1. Deep nocturnal or pearlescent anchor
+            painter.fillRect(r, QColor("#080a14") if self.is_dark else QColor("#f7f9ff"))
+            # 2. Vivid softly-diffused cover artwork (pastel-airy in light mode so dark covers stay luminous)
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            painter.setOpacity(0.82 if self.is_dark else 0.50)
+            painter.setOpacity(0.88 if self.is_dark else 0.22)
             painter.drawPixmap(r.toRect(), self.cover_blurred)
             painter.setOpacity(1.0)
-            # Soft frosted veil on top of blurred artwork silhouette
-            veil = QColor(42, 44, 52, 118) if self.is_dark else QColor(246, 248, 252, 174)
-            painter.fillRect(r, veil)
+            # 3. Vibrant spatial palette glow orbs for deep Apple Music / ColorOS color harmony
+            cols = self._palette
+            if not self.is_dark:
+                cols = [
+                    QColor.fromHsvF(max(0.0, c.hueF()), min(0.76, max(0.40, c.hsvSaturationF())), 0.98)
+                    for c in cols
+                ]
+            for ox, oy, rad_f, c, alpha in (
+                (0.22, 0.30, 0.62, cols[0], 112 if self.is_dark else 92),
+                (0.78, 0.25, 0.58, cols[1], 102 if self.is_dark else 84),
+                (0.68, 0.80, 0.60, cols[2], 96 if self.is_dark else 76),
+            ):
+                rg = QRadialGradient(r.left() + r.width() * ox, r.top() + r.height() * oy, max(r.width(), r.height()) * rad_f)
+                c0 = QColor(c); c0.setAlpha(alpha)
+                c1 = QColor(c); c1.setAlpha(0)
+                rg.setColorAt(0.0, c0)
+                rg.setColorAt(1.0, c1)
+                painter.fillRect(r, QBrush(rg))
+            # 4. Crisp legibility scrim (deeper behind right-side lyrics without desaturating artwork)
+            leg = QLinearGradient(r.left(), r.top(), r.right(), r.bottom())
+            if self.is_dark:
+                leg.setColorAt(0.0, QColor(8, 10, 18, 86))
+                leg.setColorAt(0.48, QColor(9, 11, 20, 118))
+                leg.setColorAt(1.0, QColor(6, 8, 15, 148))
+            else:
+                leg.setColorAt(0.0, QColor(252, 253, 255, 108))
+                leg.setColorAt(0.55, QColor(250, 252, 255, 134))
+                leg.setColorAt(1.0, QColor(246, 249, 255, 152))
+            painter.fillRect(r, QBrush(leg))
             painter.restore()
-            draw_apple_liquid_glass(painter, r, radius=self.radius, is_dark=self.is_dark, fx=None, veil=0.38)
+            draw_apple_liquid_glass(painter, r, radius=self.radius, is_dark=self.is_dark, fx=None, veil=0.14)
         else:
-            draw_apple_liquid_glass(painter, r, radius=self.radius, is_dark=self.is_dark, fx=None, veil=0.72)
+            draw_apple_liquid_glass(painter, r, radius=self.radius, is_dark=self.is_dark, fx=None, veil=0.58)
 
         if self.tint is not None and SETTINGS.get("dynamic_color", True):
             painter.save()
             painter.setClipPath(path)
-            t = QColor(self.tint)
+            t = _boost_vivid_color(self.tint)
             g = QLinearGradient(r.topLeft(), r.bottomRight())
             if self.is_dark:
-                c1 = QColor(t); c1.setAlpha(44)
-                c2 = QColor(t.darker(150)); c2.setAlpha(30)
+                c1 = QColor(t); c1.setAlpha(32)
+                c2 = QColor(t.darker(145)); c2.setAlpha(20)
             else:
-                c1 = QColor(t.lighter(130)); c1.setAlpha(38)
-                c2 = QColor(t); c2.setAlpha(16)
+                c1 = QColor(t.lighter(135)); c1.setAlpha(34)
+                c2 = QColor(t); c2.setAlpha(14)
             g.setColorAt(0.0, c1)
             g.setColorAt(1.0, c2)
             painter.fillRect(r, QBrush(g))
@@ -8664,7 +8858,11 @@ class OxygenMusic(QMainWindow):
         GLASS_LIGHT[2] = False
         if GLASS_RIPPLES:
             GLASS_RIPPLES.clear()
-        self.backdrop.update()
+        now = time.monotonic()
+        dt = max(0.01, min(0.15, now - getattr(self, "_glass_last", now)))
+        self._glass_last = now
+        if self.isVisible() and not self.isMinimized() and SETTINGS.get("glass_fx", "full") != "off":
+            self.backdrop.advance_phase(dt)
 
     def update_library_list_style(self):
         if not hasattr(self, "track_list"):
@@ -8713,11 +8911,18 @@ class OxygenMusic(QMainWindow):
                 QSlider::handle:horizontal {{ background: #ffffff; width: 16px; height: 16px; margin: -6px 0; border-radius: 8px; border: none; }}
                 QSlider::groove:vertical {{ width: 5px; background: rgba(255, 255, 255, 0.18); border-radius: 2px; }}
                 QSlider::handle:vertical {{ background: #ffffff; width: 16px; height: 16px; margin: 0 -6px; border-radius: 8px; border: none; }}
+                QScrollBar:vertical {{ background: transparent; width: 6px; margin: 6px 2px 6px 0; }}
+                QScrollBar::handle:vertical {{ background: rgba(255, 255, 255, 0.22); border-radius: 3px; min-height: 28px; }}
+                QScrollBar::handle:vertical:hover {{ background: rgba(255, 255, 255, 0.42); }}
+                QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical, QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ height: 0; background: none; border: none; }}
+                QScrollBar:horizontal {{ background: transparent; height: 6px; margin: 0 6px 2px 6px; }}
+                QScrollBar::handle:horizontal {{ background: rgba(255, 255, 255, 0.22); border-radius: 3px; min-width: 28px; }}
+                QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal, QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ width: 0; background: none; border: none; }}
             """)
         else:
             self.setStyleSheet(f"""
-                QMainWindow {{ background-color: #f2f4f8; }}
-                QWidget#rootCanvas {{ background-color: #f2f4f8; }}
+                QMainWindow {{ background-color: #ecf1fa; }}
+                QWidget#rootCanvas {{ background-color: #ecf1fa; }}
                 QWidget {{ color: #1d1d1f; font-family: '{fam}', 'SF Pro Text', sans-serif; }}
                 QDialog {{ background-color: #f5f5f7; border-radius: 20px; }}
                 QLineEdit {{ background: rgba(255, 255, 255, 0.85); border: 1px solid rgba(0, 0, 0, 0.08); border-radius: 16px; padding: 8px 14px; color: #1d1d1f; }}
@@ -8741,6 +8946,13 @@ class OxygenMusic(QMainWindow):
                 QSlider::handle:horizontal {{ background: #ffffff; border: 1px solid rgba(0, 0, 0, 0.20); width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; }}
                 QSlider::groove:vertical {{ width: 4px; background: rgba(0, 0, 0, 0.14); border-radius: 2px; }}
                 QSlider::handle:vertical {{ background: #ffffff; border: 1px solid rgba(0, 0, 0, 0.20); width: 14px; height: 14px; margin: 0 -5px; border-radius: 7px; }}
+                QScrollBar:vertical {{ background: transparent; width: 6px; margin: 6px 2px 6px 0; }}
+                QScrollBar::handle:vertical {{ background: rgba(30, 36, 52, 0.22); border-radius: 3px; min-height: 28px; }}
+                QScrollBar::handle:vertical:hover {{ background: rgba(30, 36, 52, 0.42); }}
+                QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical, QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ height: 0; background: none; border: none; }}
+                QScrollBar:horizontal {{ background: transparent; height: 6px; margin: 0 6px 2px 6px; }}
+                QScrollBar::handle:horizontal {{ background: rgba(30, 36, 52, 0.22); border-radius: 3px; min-width: 28px; }}
+                QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal, QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ width: 0; background: none; border: none; }}
             """)
 
     def toggle_theme(self):
@@ -8845,9 +9057,17 @@ class OxygenMusic(QMainWindow):
         self.stage.update()
 
     def apply_backdrop_animation(self):
-        self.glass_timer.stop()
         GLASS_LIGHT[2] = False
         GLASS_RIPPLES.clear()
+        fx = SETTINGS.get("glass_fx", "full")
+        self._glass_last = time.monotonic()
+        if fx == "off":
+            self.glass_timer.stop()
+        elif fx == "balanced":
+            self.glass_timer.start(80)
+        else:
+            self.glass_timer.start(45)
+        self.backdrop._cache_key = None
         self.backdrop.update()
 
     def apply_everything(self):
@@ -10395,6 +10615,7 @@ class OxygenMusic(QMainWindow):
             self._animate_cover_fade()
         tint = dominant_color(clean_pm) if (clean_pm is not None and SETTINGS.get("dynamic_color", True)) else None
         backdrop_tint = tint
+        self.backdrop.set_cover(clean_pm)
         self.backdrop.set_tint(backdrop_tint)
         if hasattr(self, "np_card"):
             self.np_card.set_tint(backdrop_tint)
