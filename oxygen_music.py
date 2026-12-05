@@ -1400,102 +1400,146 @@ class VideoUrlWorker(QThread):
 _DOT_CURSORS = {}
 
 def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0) -> QCursor:
-    """Aesthetic Liquid Glass pointer: sleek frosted pearl precision cursor without loud red dot."""
+    """2x HiDPI Luminous Glass Cursor: sculpted iridescent crystal chevron & spatial hover reticle."""
     dark = bool(SETTINGS.get("dark", True))
-    key = (kind, int(hover_q), int(press_q), dark)
+    key = (kind, int(hover_q), int(press_q), dark, ACCENT.rgb())
     if key in _DOT_CURSORS:
         return _DOT_CURSORS[key]
-    size = 34
-    pm = QPixmap(size, size)
+    logical = 36
+    dpr = 2.0
+    pm = QPixmap(int(logical * dpr), int(logical * dpr))
+    pm.setDevicePixelRatio(dpr)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     hv, pr = hover_q / 4.0, press_q / 4.0
+    acc = accent()
+    acc_hi = accent_light()
 
     if kind == "text":
-        cx, cy = size / 2.0, size / 2.0
-        p.setPen(QPen(QColor(0, 0, 0, 70), 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawLine(QPointF(cx, cy - 8.5), QPointF(cx, cy + 8.5))
-        p.setPen(QPen(QColor(255, 255, 255, 240), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawLine(QPointF(cx, cy - 8.5), QPointF(cx, cy + 8.5))
-        p.drawLine(QPointF(cx - 2.6, cy - 8.5), QPointF(cx + 2.6, cy - 8.5))
-        p.drawLine(QPointF(cx - 2.6, cy + 8.5), QPointF(cx + 2.6, cy + 8.5))
+        cx, cy = logical / 2.0, logical / 2.0
+        p.setPen(QPen(QColor(acc.red(), acc.green(), acc.blue(), 85), 4.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(cx, cy - 9.0), QPointF(cx, cy + 9.0))
+        fg = QColor(246, 248, 255, 245) if dark else QColor(24, 28, 38, 240)
+        p.setPen(QPen(fg, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(cx, cy - 9.0), QPointF(cx, cy + 9.0))
+        p.drawLine(QPointF(cx - 2.8, cy - 9.0), QPointF(cx + 2.8, cy - 9.0))
+        p.drawLine(QPointF(cx - 2.8, cy + 9.0), QPointF(cx + 2.8, cy + 9.0))
         p.end()
-        cur = QCursor(pm, size // 2, size // 2)
+        cur = QCursor(pm, logical // 2, logical // 2)
         _DOT_CURSORS[key] = cur
         return cur
 
     if kind == "resize":
-        cx, cy = size / 2.0, size / 2.0
-        p.setPen(QPen(QColor(0, 0, 0, 75), 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        p.drawLine(QPointF(cx - 8.0, cy), QPointF(cx + 8.0, cy))
-        p.setPen(QPen(QColor(255, 255, 255, 240), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        p.drawLine(QPointF(cx - 8.0, cy), QPointF(cx + 8.0, cy))
+        cx, cy = logical / 2.0, logical / 2.0
+        glow = QRadialGradient(QPointF(cx, cy), 13.0)
+        g0 = QColor(acc_hi); g0.setAlpha(68)
+        glow.setColorAt(0.0, g0)
+        glow.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(glow))
+        p.drawEllipse(QPointF(cx, cy), 13.0, 13.0)
+        p.setPen(QPen(QColor(0, 0, 0, 95), 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawLine(QPointF(cx - 8.5, cy), QPointF(cx + 8.5, cy))
+        p.setPen(QPen(QColor(255, 255, 255, 245), 1.65, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawLine(QPointF(cx - 8.5, cy), QPointF(cx + 8.5, cy))
         for sgn in (-1, 1):
-            tip = cx + sgn * 9.0
-            p.drawLine(QPointF(tip, cy), QPointF(tip - sgn * 3.5, cy - 3.2))
-            p.drawLine(QPointF(tip, cy), QPointF(tip - sgn * 3.5, cy + 3.2))
+            tip = cx + sgn * 9.5
+            p.drawLine(QPointF(tip, cy), QPointF(tip - sgn * 3.8, cy - 3.4))
+            p.drawLine(QPointF(tip, cy), QPointF(tip - sgn * 3.8, cy + 3.4))
         p.end()
-        cur = QCursor(pm, size // 2, size // 2)
+        cur = QCursor(pm, logical // 2, logical // 2)
         _DOT_CURSORS[key] = cur
         return cur
 
     if hv > 0.05:
-        # Soft frosted glass aura halo on interactive elements
-        c = QPointF(size / 2.0, size / 2.0)
-        ring_r = 8.5 + 3.0 * hv - 2.0 * pr
-        core_r = 3.2 + 0.4 * hv - 0.8 * pr
-        for i, a in enumerate((24, 13, 6)):
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(0, 0, 0, a))
-            p.drawEllipse(QPointF(c.x(), c.y() + 1.0), ring_r + 1.4 + i * 1.2, ring_r + 1.4 + i * 1.2)
-        rg = QRadialGradient(c, ring_r)
-        rg.setColorAt(0.0, QColor(255, 255, 255, int(44 * hv)))
-        rg.setColorAt(1.0, QColor(255, 255, 255, int(14 * hv)))
-        p.setBrush(QBrush(rg))
-        p.setPen(QPen(QColor(255, 255, 255, 210), 1.35))
+        # ColorOS 17 Luminous Glass Lens Reticle with vibrant accent halo
+        c = QPointF(logical / 2.0, logical / 2.0)
+        ring_r = 9.0 + 3.4 * hv - 2.4 * pr
+        core_r = 3.0 + 0.6 * hv - 0.9 * pr
+
+        aura = QRadialGradient(c, ring_r + 6.5)
+        a0 = QColor(acc_hi); a0.setAlpha(int(95 * hv))
+        a1 = QColor(acc); a1.setAlpha(int(36 * hv))
+        aura.setColorAt(0.0, a0)
+        aura.setColorAt(0.65, a1)
+        aura.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(aura))
+        p.drawEllipse(c, ring_r + 6.5, ring_r + 6.5)
+
+        fill_g = QRadialGradient(QPointF(c.x() - ring_r * 0.3, c.y() - ring_r * 0.3), ring_r * 1.4)
+        fill_g.setColorAt(0.0, QColor(255, 255, 255, int(64 * hv)))
+        fill_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), int(32 * hv)))
+        rim_g = QLinearGradient(QPointF(c.x() - ring_r, c.y() - ring_r), QPointF(c.x() + ring_r, c.y() + ring_r))
+        rim_g.setColorAt(0.0, QColor(255, 255, 255, 240))
+        rim_g.setColorAt(0.55, acc_hi)
+        rim_g.setColorAt(1.0, QColor(255, 255, 255, 175))
+        p.setBrush(QBrush(fill_g))
+        p.setPen(QPen(QBrush(rim_g), 1.45))
         p.drawEllipse(c, ring_r, ring_r)
-        p.setPen(QPen(QColor(255, 255, 255, 245), 0.9))
-        p.setBrush(QColor(255, 255, 255, 235))
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255, 248))
         p.drawEllipse(c, core_r, core_r)
         p.end()
-        cur = QCursor(pm, size // 2, size // 2)
+        cur = QCursor(pm, logical // 2, logical // 2)
         _DOT_CURSORS[key] = cur
         return cur
 
-    # Default: sleek translucent frosted glass arrow pointer (macOS / iPadOS silhouette)
-    ox, oy = 7.0, 5.0
+    # Sculpted aerodynamic crystal pointer with subtle luminous accent rim & stem orb
+    ox, oy = 8.0, 5.5
     arrow = QPainterPath()
     arrow.moveTo(ox, oy)
-    arrow.lineTo(ox, oy + 17.0)
-    arrow.lineTo(ox + 4.4, oy + 12.8)
-    arrow.lineTo(ox + 7.6, oy + 19.2)
-    arrow.lineTo(ox + 9.9, oy + 18.1)
-    arrow.lineTo(ox + 6.7, oy + 11.7)
-    arrow.lineTo(ox + 12.4, oy + 11.4)
+    arrow.lineTo(ox + 0.3, oy + 17.4)
+    arrow.lineTo(ox + 4.9, oy + 13.1)
+    arrow.lineTo(ox + 8.0, oy + 19.6)
+    arrow.lineTo(ox + 10.6, oy + 18.4)
+    arrow.lineTo(ox + 7.4, oy + 11.9)
+    arrow.lineTo(ox + 13.4, oy + 11.3)
     arrow.closeSubpath()
 
-    # Soft ambient drop shadow
-    for i, a in enumerate((26, 14, 7)):
+    # Soft accent bloom behind pointer tip
+    glow = QRadialGradient(QPointF(ox + 4.5, oy + 8.0), 14.0)
+    gc = QColor(acc_hi); gc.setAlpha(48 if dark else 34)
+    glow.setColorAt(0.0, gc)
+    glow.setColorAt(1.0, QColor(0, 0, 0, 0))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(glow))
+    p.drawEllipse(QPointF(ox + 4.5, oy + 8.0), 14.0, 14.0)
+
+    # Smooth drop shadow
+    for i, a in enumerate((30, 16, 7)):
         p.save()
-        p.translate(0.0, 0.8 + i * 0.45)
-        p.setPen(QPen(QColor(0, 0, 0, a), 1.4 + i * 0.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.translate(0.0, 0.9 + i * 0.45)
+        p.setPen(QPen(QColor(0, 0, 0, a), 1.4 + i * 0.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         p.setBrush(QColor(0, 0, 0, a))
         p.drawPath(arrow)
         p.restore()
 
     fill_g = QLinearGradient(QPointF(ox, oy), QPointF(ox + 12, oy + 18))
     if dark:
-        fill_g.setColorAt(0.0, QColor(245, 248, 255, 235))
-        fill_g.setColorAt(1.0, QColor(200, 210, 232, 215))
-        rim = QColor(20, 24, 34, 215)
+        fill_g.setColorAt(0.0, QColor(250, 252, 255, 245))
+        fill_g.setColorAt(0.65, QColor(224, 232, 248, 235))
+        fill_g.setColorAt(1.0, acc_hi.lighter(128))
+        rim_g = QLinearGradient(QPointF(ox, oy), QPointF(ox + 12, oy + 18))
+        rim_g.setColorAt(0.0, QColor(255, 255, 255, 230))
+        rim_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 220))
     else:
-        fill_g.setColorAt(0.0, QColor(36, 40, 54, 230))
-        fill_g.setColorAt(1.0, QColor(18, 20, 28, 235))
-        rim = QColor(255, 255, 255, 230)
-    p.setPen(QPen(rim, 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        fill_g.setColorAt(0.0, QColor(28, 32, 46, 242))
+        fill_g.setColorAt(0.70, QColor(18, 22, 34, 242))
+        fill_g.setColorAt(1.0, acc.darker(115))
+        rim_g = QLinearGradient(QPointF(ox, oy), QPointF(ox + 12, oy + 18))
+        rim_g.setColorAt(0.0, QColor(255, 255, 255, 242))
+        rim_g.setColorAt(1.0, QColor(acc_hi.red(), acc_hi.green(), acc_hi.blue(), 225))
+    p.setPen(QPen(QBrush(rim_g), 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
     p.setBrush(QBrush(fill_g))
     p.drawPath(arrow)
+
+    # Subtle glowing dot accent inside stem
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(acc_hi)
+    p.drawEllipse(QPointF(ox + 4.4, oy + 9.2), 1.55, 1.55)
     p.end()
     cur = QCursor(pm, int(ox), int(oy))
     _DOT_CURSORS[key] = cur
@@ -2238,6 +2282,12 @@ class PureVisualizerStage(QWidget):
                 self._bg_tint = QColor(goal_tint)
 
         self.update()
+        if getattr(self, "_sync_widgets", None):
+            for sw in list(self._sync_widgets):
+                try:
+                    sw.update()
+                except Exception:
+                    pass
         if (not self.playing and not bg_settling and self.cover_in >= 1.0
                 and self._beat_pulse < 1e-3
                 and float(self.current_heights.max()) == 0.0
@@ -2383,8 +2433,9 @@ class PureVisualizerStage(QWidget):
 
             peak_e = float(np.max(v_arr))
             g = QLinearGradient(0.0, bot_y, 0.0, bot_y - max_bot_h)
-            g.setColorAt(0.0, self._sync_band_color(0.25, peak_e, 18))
-            g.setColorAt(1.0, self._sync_band_color(0.55, peak_e, int(135 if dark_mode else 110)))
+            g.setColorAt(0.0, self._sync_band_color(0.25, peak_e, 28 if dark_mode else 20))
+            g.setColorAt(0.45, self._sync_band_color(0.42, peak_e, 88 if dark_mode else 66))
+            g.setColorAt(1.0, self._sync_band_color(0.55, peak_e, int(170 if dark_mode else 132)))
             painter.save()
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QBrush(g))
@@ -2394,9 +2445,14 @@ class PureVisualizerStage(QWidget):
             for s in range(5):
                 t = s / 4.0
                 idx = min(m - 1, int(t * (m - 1)))
-                lg.setColorAt(t, self._sync_band_color(float(nf_arr[idx]), float(v_arr[idx]), 245))
+                lg.setColorAt(t, self._sync_band_color(float(nf_arr[idx]), float(v_arr[idx]), 250))
+            glow_pen = QPen(QBrush(lg), 5.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setOpacity(0.28)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QBrush(lg), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.setPen(glow_pen)
+            painter.drawPath(outline)
+            painter.setOpacity(1.0)
+            painter.setPen(QPen(QBrush(lg), 2.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             painter.drawPath(outline)
             painter.restore()
             return
@@ -2483,7 +2539,8 @@ class PureVisualizerStage(QWidget):
         heights_l = np.clip(self.current_heights * (self.viz_gain * self._eq_lift), 0.0, 1.38)
         peaks_l = np.clip(self.peak_heights * (self.viz_gain * self._eq_lift), 0.0, 1.38)
         cap_col = QColor(255, 255, 255, 235) if self.is_dark else QColor(28, 30, 38, 235)
-        max_h_px = max(24.0, min(42.0, float(h) * 0.056)) if self.cover_in_card else 0.0
+        # Soar past half the screen (> 58% stage height) across the full background canvas
+        max_h_px = max(140.0, float(h) * 0.62)
         self._draw_bottom_bars(painter, w, h, heights_l, peaks_l, self.viz_style, cap_col, max_h_px=max_h_px)
 
     def paintEvent(self, event):
@@ -2502,77 +2559,67 @@ class PureVisualizerStage(QWidget):
             clip.addRoundedRect(dst, r, r)
             painter.setClipPath(clip)
 
+        # Render lush song-synced atmospheric cover + aurora canvas inside stage so visualizer illuminates it
         if not is_windowed_card:
-            # Fullscreen stage: rich deep cosmic canvas + song-synced atmospheric bloom
             bg_base = QColor("#060812") if self.is_dark else QColor("#eef2fa")
             painter.fillRect(dst, bg_base)
-            if self.cover_pm is not None and not self.cover_pm.isNull():
-                blurred = blur_pixmap(self.cover_pm, max(120, w // 3), max(120, h // 3))
-                if not blurred.isNull():
-                    painter.save()
-                    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-                    painter.setOpacity(0.54 if self.is_dark else 0.30)
-                    painter.drawPixmap(dst.toRect(), blurred)
-                    painter.restore()
+        if self.cover_pm is not None and not self.cover_pm.isNull():
+            blurred = blur_pixmap(self.cover_pm, max(160, w // 3), max(140, h // 3))
+            if not blurred.isNull():
+                painter.save()
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                painter.setOpacity((0.68 if is_windowed_card else 0.72) if self.is_dark else (0.20 if is_windowed_card else 0.28))
+                painter.drawPixmap(dst.toRect(), blurred)
+                painter.restore()
+                if not self.is_dark:
+                    painter.fillRect(dst, QColor(246, 249, 255, 162))
+                elif is_windowed_card:
+                    painter.fillRect(dst, QColor(8, 10, 18, 92))
 
-            tint = self._bg_tint if self._bg_tint is not None else self._active_tint()
-            if SETTINGS.get("dynamic_color", True) or self.playing:
-                th, ts, tv, _ = tint.getHsvF()
-                th = max(0.0, th)
-                ts = max(0.55, ts)
-                pulse = self._beat_pulse
-                energy = self._e_energy
-                active_boost = 1.0 if self.playing else 0.78
-
-                if self.is_dark:
-                    cx = w * (0.5 + 0.05 * math.sin(self._music_hue_phase * 0.7))
-                    cy = h * 0.42
-                    rad = max(w, h) * (0.56 + 0.08 * energy + 0.09 * pulse)
-                    rg = QRadialGradient(QPointF(cx, cy), rad)
-                    bloom = QColor.fromHsvF((th + 0.03 * math.sin(self._music_hue_phase)) % 1.0, min(1.0, ts + 0.14), 0.92)
-                    bloom.setAlpha(int(min(175, (72 + 56 * energy + 48 * pulse) * active_boost)))
-                    rg.setColorAt(0.0, bloom)
-                    bloom_out = QColor(bloom); bloom_out.setAlpha(0)
-                    rg.setColorAt(1.0, bloom_out)
-                    painter.fillRect(dst, QBrush(rg))
-
-                    floor_g = QLinearGradient(0.0, h * 0.58, 0.0, float(h))
-                    floor_g.setColorAt(0.0, QColor(5, 7, 14, 0))
-                    floor_g.setColorAt(1.0, QColor(4, 6, 12, 215))
-                    painter.fillRect(QRectF(0.0, h * 0.58, float(w), h * 0.42), QBrush(floor_g))
-                else:
-                    rg = QRadialGradient(QPointF(w * 0.5, h * 0.42), max(w, h) * 0.58)
-                    bloom = QColor(tint)
-                    bloom.setAlpha(int(min(125, 52 + 34 * energy + 30 * pulse)))
-                    rg.setColorAt(0.0, bloom)
-                    rg.setColorAt(1.0, QColor(tint.red(), tint.green(), tint.blue(), 0))
-                    painter.fillRect(dst, QBrush(rg))
-        else:
-            # Windowed Now Playing: blend seamlessly over AmbientBackdrop + MainPanel with subtle beat aura behind the card
-            tint = self._bg_tint if self._bg_tint is not None else self._active_tint()
+        tint = self._bg_tint if self._bg_tint is not None else self._active_tint()
+        if SETTINGS.get("dynamic_color", True) or self.playing:
+            th, ts, tv, _ = tint.getHsvF()
+            th = max(0.0, th)
+            ts = max(0.55, ts)
             pulse = self._beat_pulse
             energy = self._e_energy
-            if SETTINGS.get("dynamic_color", True) or self.playing:
-                rad = max(w, h) * (0.56 + 0.06 * energy + 0.08 * pulse)
-                rg = QRadialGradient(QPointF(w * 0.5, h * 0.46), rad)
-                bc = _boost_vivid_color(tint)
-                bc.setAlpha(int(min(115, 42 + 36 * energy + 32 * pulse)) if self.is_dark else int(min(80, 28 + 24 * energy)))
-                rg.setColorAt(0.0, bc)
-                rg.setColorAt(1.0, QColor(bc.red(), bc.green(), bc.blue(), 0))
+            active_boost = 1.0 if self.playing else 0.78
+
+            if self.is_dark:
+                cx = w * (0.5 + 0.05 * math.sin(self._music_hue_phase * 0.7))
+                cy = h * 0.42
+                rad = max(w, h) * (0.58 + 0.08 * energy + 0.09 * pulse)
+                rg = QRadialGradient(QPointF(cx, cy), rad)
+                bloom = QColor.fromHsvF((th + 0.03 * math.sin(self._music_hue_phase)) % 1.0, min(1.0, ts + 0.16), 0.94)
+                bloom.setAlpha(int(min(180, (68 + 56 * energy + 52 * pulse) * active_boost)))
+                rg.setColorAt(0.0, bloom)
+                bloom_out = QColor(bloom); bloom_out.setAlpha(0)
+                rg.setColorAt(1.0, bloom_out)
                 painter.fillRect(dst, QBrush(rg))
 
-        # Crisp subtle glass rim in windowed mode
+                if not is_windowed_card:
+                    floor_g = QLinearGradient(0.0, h * 0.58, 0.0, float(h))
+                    floor_g.setColorAt(0.0, QColor(5, 7, 14, 0))
+                    floor_g.setColorAt(1.0, QColor(4, 6, 12, 200))
+                    painter.fillRect(QRectF(0.0, h * 0.58, float(w), h * 0.42), QBrush(floor_g))
+            else:
+                rg = QRadialGradient(QPointF(w * 0.5, h * 0.44), max(w, h) * 0.58)
+                bloom = QColor.fromHsvF(th, min(0.75, max(0.42, ts)), 0.96)
+                bloom.setAlpha(int(min(125, 56 + 38 * energy + 34 * pulse)))
+                rg.setColorAt(0.0, bloom)
+                rg.setColorAt(1.0, QColor(bloom.red(), bloom.green(), bloom.blue(), 0))
+                painter.fillRect(dst, QBrush(rg))
+
         if r > 0.5:
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            rim_col = QColor(255, 255, 255, 68) if self.is_dark else QColor(255, 255, 255, 195)
+            rim_col = QColor(255, 255, 255, 72) if self.is_dark else QColor(255, 255, 255, 200)
             painter.setPen(QPen(rim_col, 1.15))
             painter.drawRoundedRect(dst.adjusted(0.6, 0.6, -0.6, -0.6), r, r)
-
-        painter.restore()
 
         if not self.cover_in_card:
             self.draw_cover(painter, w, h)
         self.draw_visualizer(painter, w, h)
+        painter.restore()
 
 class Fluid120HzProgressBar(QWidget):
     position_seek = pyqtSignal(int)
@@ -3126,10 +3173,13 @@ class SlidingPanel(QWidget):
     opened_changed = pyqtSignal(bool)
     width_changed = pyqtSignal(int)
 
-    def __init__(self, content: QWidget, full_width: int = 280, parent=None, reserve=None, min_content: int = 72):
+    def __init__(self, content: QWidget, full_width: int = 280, parent=None, reserve=None, min_content: int = 72,
+                 max_cap: int = 380, min_center: int = 560):
         super().__init__(parent)
         self.last_width = full_width
         self._min_content = max(1, int(min_content))
+        self._max_cap = max(240, int(max_cap))
+        self._min_center = max(360, int(min_center))
         self.reserve = reserve              # callable -> pixels that belong to the panel on the other side
         self.content = content
         content.setParent(self)
@@ -3161,9 +3211,12 @@ class SlidingPanel(QWidget):
         return self.width() > 0
 
     def max_width(self) -> int:
-        """The panel may be dragged all the way to the right edge, minus the other side panel."""
+        """Keep center content wide and non-overlapping (capped cleanly around 380px / leaving center room)."""
+        win_w = max(480, self.window().width())
         other = int(self.reserve()) if self.reserve else 0
-        return max(0, self.window().width() - self.HANDLE_W - other)
+        keep_center = min(self._min_center, max(360, int(win_w * 0.56)))
+        avail = max(0, win_w - self.HANDLE_W - other - keep_center)
+        return min(self._max_cap, avail)
 
     def set_width(self, w):
         was_open = self.width() > 0
@@ -4459,7 +4512,7 @@ class FadeStack(QStackedWidget):
     def _slide_fade_in(self, direction: int = 1):
         self._finish_anim()
         w = self.currentWidget()
-        if w is None or w is self.widget(0) or SETTINGS.get("glass_fx", "full") == "off":
+        if w is None or SETTINGS.get("glass_fx", "full") == "off":
             return
         eff = QGraphicsOpacityEffect(w)
         eff.setOpacity(0.0)
@@ -4615,9 +4668,11 @@ class MixCard(QAbstractButton):
         self.pm = None
         self._hv = 0.0
         self._hv_goal = 0.0
+        self._pr = 0.0
+        self._pr_goal = 0.0
         self._hv_timer = QTimer(self)
         self._hv_timer.timeout.connect(self._hv_step)
-        self.setFixedSize(156, 198)
+        self.setFixedSize(156, 202)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         if request_cover and art_url:
             request_cover(art_url, 320, self._got)
@@ -4634,8 +4689,10 @@ class MixCard(QAbstractButton):
     def _hv_step(self):
         nxt = self._hv + (self._hv_goal - self._hv) * 0.28
         self._hv = self._hv_goal if abs(self._hv_goal - nxt) < 0.02 else nxt
+        pnxt = self._pr + (self._pr_goal - self._pr) * 0.35
+        self._pr = self._pr_goal if abs(self._pr_goal - pnxt) < 0.02 else pnxt
         self.update()
-        if self._hv == self._hv_goal:
+        if self._hv == self._hv_goal and self._pr == self._pr_goal:
             self._hv_timer.stop()
 
     def enterEvent(self, event):
@@ -4645,6 +4702,7 @@ class MixCard(QAbstractButton):
 
     def leaveEvent(self, event):
         self._hv_goal = 0.0
+        self._pr_goal = 0.0
         self._hv_timer.start(16)
         super().leaveEvent(event)
 
@@ -4653,32 +4711,57 @@ class MixCard(QAbstractButton):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            self._pr_goal = 1.0
+            self._hv_timer.start(16)
             on_play = self._play_rect().contains(event.position())
             self.triggered.emit(self.query, self.source, self.title, bool(on_play))
+
+    def mouseReleaseEvent(self, event):
+        self._pr_goal = 0.0
+        self._hv_timer.start(16)
+        super().mouseReleaseEvent(event)
 
     def paintEvent(self, event):
         dark = bool(SETTINGS.get("dark", True))
         hv = self._hv
+        pr = self._pr
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
-        card_r = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        p.save()
+        lift_y = -3.5 * hv + 1.8 * pr
+        p.translate(0.0, lift_y)
+
+        if hv > 0.02:
+            glow = QRadialGradient(self.width() * 0.5, self.height() * 0.45, self.width() * 0.72)
+            gc = QColor(self.accent_badge if self.accent_badge.isValid() else accent_light())
+            gc.setAlpha(int(48 * hv))
+            glow.setColorAt(0.0, gc)
+            glow.setColorAt(1.0, QColor(gc.red(), gc.green(), gc.blue(), 0))
+            p.fillRect(QRectF(0, 4, self.width(), self.height() - 4), QBrush(glow))
+
+        card_r = QRectF(0.5, 4.0, self.width() - 1.0, self.height() - 5.5)
         card_path = QPainterPath()
         card_path.addRoundedRect(card_r, 18.0, 18.0)
-        card_bg = QColor(255, 255, 255, int(14 + 18 * hv)) if dark else QColor(255, 255, 255, int(185 + 35 * hv))
-        card_bd = QColor(255, 255, 255, int(34 + 38 * hv)) if dark else QColor(0, 0, 0, int(18 + 18 * hv))
+        card_bg = QColor(255, 255, 255, int(16 + 24 * hv)) if dark else QColor(255, 255, 255, int(185 + 42 * hv))
+        bd_col = accent_light(int(90 + 115 * hv)) if hv > 0.25 else (QColor(255, 255, 255, int(36 + 44 * hv)) if dark else QColor(0, 0, 0, int(18 + 20 * hv)))
         p.setBrush(card_bg)
-        p.setPen(QPen(card_bd, 1.0))
+        p.setPen(QPen(bd_col, 1.05 + 0.35 * hv))
         p.drawPath(card_path)
 
         p.save()
         p.setClipPath(card_path)
         p.setOpacity(0.55)
         p.drawTiledPixmap(card_r, _glass_noise_pixmap())
+        if hv > 0.02:
+            sheen = QLinearGradient(card_r.topLeft(), QPointF(card_r.right() * (0.4 + 0.5 * hv), card_r.center().y()))
+            sheen.setColorAt(0.0, QColor(255, 255, 255, int(34 * hv)))
+            sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+            p.fillRect(card_r, QBrush(sheen))
         p.restore()
 
-        art_r = QRectF(10, 10, self.width() - 20, self.width() - 20)
+        art_r = QRectF(10, 13, self.width() - 20, self.width() - 20)
         art_path = QPainterPath()
         art_path.addRoundedRect(art_r, 13.0, 13.0)
         p.save()
@@ -4769,6 +4852,7 @@ class MixCard(QAbstractButton):
         p.drawText(QRectF(12, self.width() + 17, self.width() - 24, 18),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                    QFontMetrics(sf).elidedText(self.subtitle, Qt.TextElideMode.ElideRight, self.width() - 24))
+        p.restore()
 
 
 class ArtistSpotCard(QAbstractButton):
@@ -4784,9 +4868,11 @@ class ArtistSpotCard(QAbstractButton):
         self.pm = None
         self._hv = 0.0
         self._hv_goal = 0.0
+        self._pr = 0.0
+        self._pr_goal = 0.0
         self._hv_timer = QTimer(self)
         self._hv_timer.timeout.connect(self._hv_step)
-        self.setFixedSize(148, 182)
+        self.setFixedSize(148, 186)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         if request_cover and art_url:
             request_cover(art_url, 240, self._got)
@@ -4803,8 +4889,10 @@ class ArtistSpotCard(QAbstractButton):
     def _hv_step(self):
         nxt = self._hv + (self._hv_goal - self._hv) * 0.28
         self._hv = self._hv_goal if abs(self._hv_goal - nxt) < 0.02 else nxt
+        pnxt = self._pr + (self._pr_goal - self._pr) * 0.35
+        self._pr = self._pr_goal if abs(self._pr_goal - pnxt) < 0.02 else pnxt
         self.update()
-        if self._hv == self._hv_goal:
+        if self._hv == self._hv_goal and self._pr == self._pr_goal:
             self._hv_timer.stop()
 
     def enterEvent(self, event):
@@ -4814,6 +4902,7 @@ class ArtistSpotCard(QAbstractButton):
 
     def leaveEvent(self, event):
         self._hv_goal = 0.0
+        self._pr_goal = 0.0
         self._hv_timer.start(16)
         super().leaveEvent(event)
 
@@ -4822,29 +4911,47 @@ class ArtistSpotCard(QAbstractButton):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            self._pr_goal = 1.0
+            self._hv_timer.start(16)
             on_play = self._play_rect().contains(event.position())
             self.triggered.emit(self.name, self.source, bool(on_play))
+
+    def mouseReleaseEvent(self, event):
+        self._pr_goal = 0.0
+        self._hv_timer.start(16)
+        super().mouseReleaseEvent(event)
 
     def paintEvent(self, event):
         dark = bool(SETTINGS.get("dark", True))
         hv = self._hv
+        pr = self._pr
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
-        card_r = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        p.save()
+        p.translate(0.0, -3.5 * hv + 1.8 * pr)
+
+        card_r = QRectF(0.5, 4.0, self.width() - 1.0, self.height() - 5.5)
         card_path = QPainterPath()
         card_path.addRoundedRect(card_r, 18.0, 18.0)
-        p.setBrush(QColor(255, 255, 255, int(12 + 18 * hv)) if dark else QColor(255, 255, 255, int(180 + 40 * hv)))
-        p.setPen(QPen(QColor(255, 255, 255, int(30 + 36 * hv)) if dark else QColor(0, 0, 0, int(18 + 18 * hv)), 1.0))
+        p.setBrush(QColor(255, 255, 255, int(14 + 22 * hv)) if dark else QColor(255, 255, 255, int(182 + 42 * hv)))
+        bd_col = accent_light(int(85 + 115 * hv)) if hv > 0.25 else (QColor(255, 255, 255, int(30 + 38 * hv)) if dark else QColor(0, 0, 0, int(18 + 20 * hv)))
+        p.setPen(QPen(bd_col, 1.05 + 0.35 * hv))
         p.drawPath(card_path)
         p.save()
         p.setClipPath(card_path)
         p.setOpacity(0.52)
         p.drawTiledPixmap(card_r, _glass_noise_pixmap())
+        if hv > 0.02:
+            glow = QRadialGradient(self.width() * 0.5, 68.0, 74.0)
+            gc = accent_light(int(58 * hv))
+            glow.setColorAt(0.0, gc)
+            glow.setColorAt(1.0, QColor(gc.red(), gc.green(), gc.blue(), 0))
+            p.fillRect(card_r, QBrush(glow))
         p.restore()
 
-        av_r = QRectF((self.width() - 108) / 2.0, 12.0, 108.0, 108.0)
+        av_r = QRectF((self.width() - 108) / 2.0, 14.0, 108.0, 108.0)
         av_path = QPainterPath()
         av_path.addEllipse(av_r)
         p.save()
@@ -4904,6 +5011,7 @@ class ArtistSpotCard(QAbstractButton):
         p.setFont(sf)
         p.setPen(QColor(186, 194, 212, 200) if dark else QColor(90, 96, 112, 220))
         p.drawText(QRectF(10, 148, self.width() - 20, 18), Qt.AlignmentFlag.AlignCenter, self.role)
+        p.restore()
 
 
 class HomePage(SmoothWheelMixin, QScrollArea):
@@ -6654,11 +6762,14 @@ class QuickTile(QAbstractButton):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        painter.save()
+        painter.translate(0.0, -1.6 * hv)
+        rect = QRectF(0.5, 2.0, self.width() - 1.0, self.height() - 3.0)
         path = QPainterPath()
         path.addRoundedRect(rect, 13.0, 13.0)
-        painter.setPen(QPen(QColor(255, 255, 255, int(20 + 20 * hv)) if dark else QColor(0, 0, 0, 16), 1.0))
-        painter.setBrush(QColor(255, 255, 255, int(20 + 18 * hv)) if dark else QColor(0, 0, 0, int(12 + 10 * hv)))
+        bd = accent_light(int(90 + 115 * hv)) if hv > 0.25 else (QColor(255, 255, 255, int(24 + 26 * hv)) if dark else QColor(0, 0, 0, 18))
+        painter.setPen(QPen(bd, 1.0 + 0.3 * hv))
+        painter.setBrush(QColor(255, 255, 255, int(20 + 22 * hv)) if dark else QColor(255, 255, 255, int(175 + 45 * hv)))
         painter.drawPath(path)
         painter.save()
         painter.setClipPath(path)
@@ -6713,6 +6824,7 @@ class QuickTile(QAbstractButton):
             painter.setBrush(QColor(255, 255, 255))
             painter.drawPath(tri)
             painter.setOpacity(1.0)
+        painter.restore()
 
 class QuickTiles(QWidget):
     open_requested = pyqtSignal(dict, str)
@@ -7498,6 +7610,7 @@ class LyricsPanel(QWidget):
         self._block_rects = []    # [(QRectF, int_ms_or_-1, text), ...]
         self._total_h = 0.0
         self._last_w = 0
+        self._stage_ref = None
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -7707,13 +7820,70 @@ class LyricsPanel(QWidget):
             return
 
         if not self._block_rects:
+            # Kinetic Orbital Spatial Halo + Live Spectrum Ring for Phonk/Instrumental/Empty lyrics state
+            st = getattr(self, "_stage_ref", None)
+            cx, cy = w * 0.5, h * 0.44
+            pulse = float(getattr(st, "_beat_pulse", 0.0)) if st is not None else 0.0
+            energy = float(getattr(st, "_e_energy", 0.0)) if st is not None else 0.0
+            phase = float(getattr(st, "spatial_phase", 0.0)) if st is not None else 0.0
+            base_col = st._active_tint() if st is not None and hasattr(st, "_active_tint") else accent_light()
+            acc_col = _boost_vivid_color(base_col)
+
+            ring_r = max(44.0, min(w, h) * 0.165)
+            # Soft ambient halo behind center disc
+            aura_r = ring_r * (2.35 + 0.35 * energy + 0.38 * pulse)
+            aura = QRadialGradient(QPointF(cx, cy), aura_r)
+            ac0 = QColor(acc_col); ac0.setAlpha(int((85 if self.is_dark else 58) + 60 * pulse))
+            aura.setColorAt(0.0, ac0)
+            aura.setColorAt(1.0, QColor(acc_col.red(), acc_col.green(), acc_col.blue(), 0))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(aura))
+            painter.drawEllipse(QPointF(cx, cy), aura_r, aura_r)
+
+            # 44 radial soundwave needles pulsing softly around the spatial disc
+            heights = getattr(st, "current_heights", None) if st is not None else None
+            n_spokes = 44
+            for k in range(n_spokes):
+                ang = (k / float(n_spokes)) * math.tau + phase * 0.25
+                if heights is not None and len(heights) > 0 and getattr(st, "playing", False):
+                    idx = min(len(heights) - 1, int(abs(k - n_spokes * 0.5) / (n_spokes * 0.5) * (len(heights) - 1)))
+                    amp = min(1.0, float(heights[idx]) * 1.1)
+                else:
+                    amp = 0.14 + 0.09 * math.sin(phase * 1.4 + k * 0.45)
+                r0 = ring_r + 6.0
+                r1 = r0 + 8.0 + amp * ring_r * 0.72
+                col = QColor(acc_col.lighter(128) if self.is_dark else acc_col)
+                col.setAlpha(int(125 + 120 * amp))
+                painter.setPen(QPen(col, 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.drawLine(
+                    QPointF(cx + math.cos(ang) * r0, cy + math.sin(ang) * r0),
+                    QPointF(cx + math.cos(ang) * r1, cy + math.sin(ang) * r1),
+                )
+
+            # Inner frosted glass spatial ring + note glyph
+            disc_r = ring_r * (1.0 + 0.05 * pulse)
+            painter.setBrush(QColor(255, 255, 255, 22) if self.is_dark else QColor(255, 255, 255, 165))
+            painter.setPen(QPen(QColor(255, 255, 255, 115) if self.is_dark else QColor(0, 0, 0, 28), 1.3))
+            painter.drawEllipse(QPointF(cx, cy), disc_r, disc_r)
+            draw_sf_icon(
+                painter, "note", QPointF(cx, cy), disc_r * 0.58,
+                QColor(255, 255, 255, 235) if self.is_dark else QColor(28, 32, 44, 220),
+            )
+
+            # Sleek frosted caption pill neatly below orbital visualizer
             f = QFont(FONT_FAMILY)
-            f.setPointSizeF(11.5)
-            f.setWeight(QFont.Weight.Medium)
+            f.setPointSizeF(10.0)
+            f.setWeight(QFont.Weight.DemiBold)
             painter.setFont(f)
-            c = QColor(255, 255, 255, 130) if self.is_dark else QColor(30, 32, 40, 130)
-            painter.setPen(c)
-            painter.drawText(QRectF(24, 0, w - 48, h), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self.empty_text)
+            fm = QFontMetrics(f)
+            txt = fm.elidedText(self.empty_text, Qt.TextElideMode.ElideRight, int(max(120, w - 72)))
+            tw = min(w - 48, fm.horizontalAdvance(txt) + 34)
+            pill_r = QRectF(cx - tw * 0.5, cy + ring_r * 1.78, tw, 34.0)
+            painter.setBrush(QColor(255, 255, 255, 24) if self.is_dark else QColor(255, 255, 255, 172))
+            painter.setPen(QPen(QColor(255, 255, 255, 48) if self.is_dark else QColor(0, 0, 0, 22), 1.0))
+            painter.drawRoundedRect(pill_r, 17.0, 17.0)
+            painter.setPen(QColor(240, 245, 255, 220) if self.is_dark else QColor(28, 32, 44, 215))
+            painter.drawText(pill_r, Qt.AlignmentFlag.AlignCenter, txt)
             return
 
         base_f = QFont(FONT_FAMILY)
@@ -7834,14 +8004,7 @@ class NowPlayingGlassCard(QFrame):
         if not self.cover_blurred.isNull():
             painter.save()
             painter.setClipPath(path)
-            # 1. Deep nocturnal or pearlescent anchor
-            painter.fillRect(r, QColor("#080a14") if self.is_dark else QColor("#f7f9ff"))
-            # 2. Vivid softly-diffused cover artwork (pastel-airy in light mode so dark covers stay luminous)
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            painter.setOpacity(0.88 if self.is_dark else 0.22)
-            painter.drawPixmap(r.toRect(), self.cover_blurred)
-            painter.setOpacity(1.0)
-            # 3. Vibrant spatial palette glow orbs for deep Apple Music / ColorOS color harmony
+            # Keep card body translucent glass so PureVisualizerStage's towering >60%-height visualizer shines right through
             cols = self._palette
             if not self.is_dark:
                 cols = [
@@ -7849,9 +8012,8 @@ class NowPlayingGlassCard(QFrame):
                     for c in cols
                 ]
             for ox, oy, rad_f, c, alpha in (
-                (0.22, 0.30, 0.62, cols[0], 112 if self.is_dark else 92),
-                (0.78, 0.25, 0.58, cols[1], 102 if self.is_dark else 84),
-                (0.68, 0.80, 0.60, cols[2], 96 if self.is_dark else 76),
+                (0.20, 0.25, 0.56, cols[0], 54 if self.is_dark else 42),
+                (0.80, 0.28, 0.52, cols[1], 48 if self.is_dark else 36),
             ):
                 rg = QRadialGradient(r.left() + r.width() * ox, r.top() + r.height() * oy, max(r.width(), r.height()) * rad_f)
                 c0 = QColor(c); c0.setAlpha(alpha)
@@ -7859,21 +8021,21 @@ class NowPlayingGlassCard(QFrame):
                 rg.setColorAt(0.0, c0)
                 rg.setColorAt(1.0, c1)
                 painter.fillRect(r, QBrush(rg))
-            # 4. Crisp legibility scrim (deeper behind right-side lyrics without desaturating artwork)
+            # Soft directional contrast scrim while leaving bottom & center transparent enough for live visualizer
             leg = QLinearGradient(r.left(), r.top(), r.right(), r.bottom())
             if self.is_dark:
-                leg.setColorAt(0.0, QColor(8, 10, 18, 86))
-                leg.setColorAt(0.48, QColor(9, 11, 20, 118))
-                leg.setColorAt(1.0, QColor(6, 8, 15, 148))
+                leg.setColorAt(0.0, QColor(8, 10, 18, 62))
+                leg.setColorAt(0.50, QColor(9, 11, 20, 88))
+                leg.setColorAt(1.0, QColor(6, 8, 15, 112))
             else:
-                leg.setColorAt(0.0, QColor(252, 253, 255, 108))
-                leg.setColorAt(0.55, QColor(250, 252, 255, 134))
-                leg.setColorAt(1.0, QColor(246, 249, 255, 152))
+                leg.setColorAt(0.0, QColor(252, 253, 255, 92))
+                leg.setColorAt(0.55, QColor(250, 252, 255, 122))
+                leg.setColorAt(1.0, QColor(246, 249, 255, 144))
             painter.fillRect(r, QBrush(leg))
             painter.restore()
             draw_apple_liquid_glass(painter, r, radius=self.radius, is_dark=self.is_dark, fx=None, veil=0.14)
         else:
-            draw_apple_liquid_glass(painter, r, radius=self.radius, is_dark=self.is_dark, fx=None, veil=0.58)
+            draw_apple_liquid_glass(painter, r, radius=self.radius, is_dark=self.is_dark, fx=None, veil=0.42)
 
         if self.tint is not None and SETTINGS.get("dynamic_color", True):
             painter.save()
@@ -8099,7 +8261,7 @@ class OxygenMusic(QMainWindow):
         self.sidebar_container = SlidingPanel(
             self.sidebar_wrap, 280,
             reserve=lambda: self.queue_panel.width() if hasattr(self, "queue_panel") else 0,
-            min_content=72)
+            min_content=72, max_cap=380, min_center=560)
         self.sidebar_container.opened_changed.connect(self.on_sidebar_opened_changed)
         self.sidebar_container.width_changed.connect(self.on_sidebar_width)
         content_layout.addWidget(self.sidebar_container)
@@ -8224,6 +8386,8 @@ class OxygenMusic(QMainWindow):
         npr_l.setSpacing(10)
 
         self.lyrics_panel = LyricsPanel(is_dark=self.is_dark_mode)
+        self.lyrics_panel._stage_ref = self.stage
+        self.stage._sync_widgets = [self.lyrics_panel, self.np_card]
         self.lyrics_panel.seek_requested.connect(self.seek_to)
         self.lyrics_panel.sync_line_requested.connect(self._sync_lyric_line_to_now)
         self.lyrics_panel.nudge_offset_requested.connect(self._nudge_lyrics_offset)
@@ -8390,7 +8554,10 @@ class OxygenMusic(QMainWindow):
         self.queue_list.model().rowsMoved.connect(lambda *a: QTimer.singleShot(0, self.sync_queue_from_view))
         ql.addWidget(self.queue_list, 1)
         self.style_nav()
-        self.queue_panel = SlidingPanel(self.queue_wrap, 320, reserve=lambda: self.sidebar_container.width(), min_content=220)
+        self.queue_panel = SlidingPanel(
+            self.queue_wrap, 320,
+            reserve=lambda: self.sidebar_container.width(),
+            min_content=220, max_cap=380, min_center=560)
         self.queue_panel.opened_changed.connect(self.on_queue_opened_changed)
         self.queue_panel.set_open(False, animate=False)
         content_layout.addWidget(self.queue_panel)
@@ -8540,24 +8707,26 @@ class OxygenMusic(QMainWindow):
 
         search_vis = self.attached_search.isVisible() and not fs
         top_y = 74 if search_vis else (18 if fs else 16)
-        bot_pad = max(34, min(52, int(h * 0.068))) if self.stage.show_bars else 18
-        avail_h = max(260, h - top_y - bot_pad)
+        bot_pad = 16
+        avail_h = max(240, h - top_y - bot_pad)
 
-        wide = (w >= 620)
+        wide = (w >= 600)
         self.np_right_col.setVisible(wide)
         if wide:
-            margin_x = max(14, min(30, int(w * 0.02)))
-            cw = max(560, w - 2 * margin_x)
-            left_w = max(330, min(510, int(cw * 0.45)))
+            margin_x = max(14, min(28, int(w * 0.02)))
+            cw = max(320, w - 2 * margin_x)
+            left_w = max(250, min(490, int(cw * 0.44)))
             self.np_left_col.setFixedWidth(left_w)
             self.np_left_col.setMaximumWidth(left_w)
-            cov_max_w = max(180, left_w - 8)
-            cov_max_h = max(170, min(avail_h - 165, 435))
+            cov_max_w = max(140, left_w - 8)
+            cov_max_h = max(150, min(avail_h - 165, 435))
         else:
-            cw = max(290, min(420, w - 28))
-            self.np_left_col.setFixedWidth(cw - 36)
-            cov_max_w = max(140, cw - 44)
-            cov_max_h = max(130, min(avail_h - 190, 260))
+            cw = max(180, min(420, w - 20))
+            left_w = max(140, cw - 36)
+            self.np_left_col.setFixedWidth(left_w)
+            self.np_left_col.setMaximumWidth(left_w)
+            cov_max_w = max(100, left_w - 8)
+            cov_max_h = max(110, min(avail_h - 190, 260))
 
         show_cov = bool(SETTINGS.get("show_center_cover", True))
         self.np_cover_label.setVisible(show_cov)
@@ -8567,8 +8736,8 @@ class OxygenMusic(QMainWindow):
             self._np_cover_size = min(cov_max_w, cov_max_h)
             self.refresh_cover_label()
 
-        ch = avail_h if wide else min(avail_h, self.np_card.sizeHint().height())
-        cx = max(12, (w - cw) // 2)
+        ch = avail_h if wide else min(avail_h, max(240, self.np_card.sizeHint().height()))
+        cx = max(10, (w - cw) // 2)
         cy = top_y + (0 if wide else max(0, (avail_h - ch) // 2))
         self.np_card.setFixedSize(cw, ch)
         self.np_card.setGeometry(cx, cy, cw, ch)
@@ -10800,7 +10969,7 @@ class OxygenMusic(QMainWindow):
         self._dot_last_goal = 0.0
         self.dot_timer = QTimer(self)
         self.dot_timer.timeout.connect(self.update_dot_cursor)
-        self.dot_timer.start(32)
+        self.dot_timer.start(24)
         self.update_dot_cursor(force=True)
 
     def update_dot_cursor(self, force=False):
@@ -10974,7 +11143,25 @@ class OxygenMusic(QMainWindow):
                 album=getattr(self, "current_source_name", "OxygenMusic") or "OxygenMusic",
             )
 
-    def closeEvent(self, event):
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not getattr(self, "_shown_once", False):
+            self._shown_once = True
+            if SETTINGS.get("glass_fx", "full") != "off":
+                try:
+                    self.setWindowOpacity(0.0)
+                    anim = QPropertyAnimation(self, b"windowOpacity", self)
+                    anim.setDuration(340)
+                    anim.setStartValue(0.0)
+                    anim.setEndValue(1.0)
+                    anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+                    self._open_fade_anim = anim
+                    anim.start()
+                except Exception:
+                    self.setWindowOpacity(1.0)
+                QTimer.singleShot(40, self._animate_now_entrance)
+
+    def _cleanup_on_exit(self):
         try:
             self.player.stop()
             if getattr(self, "mpris_bridge", None) is not None:
@@ -10989,6 +11176,27 @@ class OxygenMusic(QMainWindow):
                     w.wait(400)
         except Exception:
             pass
+
+    def closeEvent(self, event):
+        if (not getattr(self, "_closing_anim_done", False)
+                and self.isVisible()
+                and SETTINGS.get("glass_fx", "full") != "off"
+                and os.environ.get("QT_QPA_PLATFORM", "") != "offscreen"):
+            self._closing_anim_done = True
+            event.ignore()
+            try:
+                fade = QPropertyAnimation(self, b"windowOpacity", self)
+                fade.setDuration(170)
+                fade.setStartValue(float(self.windowOpacity()))
+                fade.setEndValue(0.0)
+                fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+                self._close_fade_anim = fade
+                fade.finished.connect(self.close)
+                fade.start()
+                return
+            except Exception:
+                pass
+        self._cleanup_on_exit()
         super().closeEvent(event)
 
     def resizeEvent(self, event):
