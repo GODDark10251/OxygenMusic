@@ -1,29 +1,20 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#1a1e2a"/>
-      <stop offset="55%" stop-color="#0e1118"/>
-      <stop offset="100%" stop-color="#080a0f"/>
-    </linearGradient>
-    <radialGradient id="glow" cx="32%" cy="28%" r="70%">
-      <stop offset="0%" stop-color="#4cc9f0" stop-opacity="0.34"/>
+    <radialGradient id="pxShadow" cx="50%" cy="52%" r="54%">
+      <stop offset="75%" stop-color="#000000" stop-opacity="0.19"/>
       <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.45"/>
-      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.10"/>
-      <stop offset="100%" stop-color="#8be9fd" stop-opacity="0.45"/>
-    </linearGradient>
-    <linearGradient id="arc" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#ffffff"/>
-      <stop offset="100%" stop-color="#68d8ff"/>
+    <linearGradient id="pxCircle" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="65%" stop-color="#F5F7FB"/>
+      <stop offset="100%" stop-color="#E8EEF7"/>
     </linearGradient>
   </defs>
-  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#bg)"/>
-  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#glow)"/>
-  <rect x="8.5" y="8.5" width="111" height="111" rx="27.5" fill="none" stroke="url(#rim)" stroke-width="2.2"/>
-  <path d="M 85.4 42.6 A 30.2 30.2 0 1 1 85.4 85.4" fill="none" stroke="url(#arc)" stroke-width="6.5" stroke-linecap="round"/>
-  <rect x="50.5" y="56" width="6.2" height="16" rx="3.1" fill="#e8efff" fill-opacity="0.88"/>
-  <rect x="60.9" y="50" width="6.2" height="28" rx="3.1" fill="url(#arc)"/>
-  <rect x="71.3" y="54" width="6.2" height="20" rx="3.1" fill="#d8e6ff" fill-opacity="0.85"/>
+  <circle cx="64" cy="66.5" r="61" fill="url(#pxShadow)"/>
+  <circle cx="64" cy="64" r="57" fill="url(#pxCircle)" stroke="#202124" stroke-opacity="0.14" stroke-width="1.6"/>
+  <path d="M 81.87 37.50 A 31.96 31.96 0 0 0 38.14 45.21" fill="none" stroke="#EA4335" stroke-width="12.69" stroke-linecap="round"/>
+  <path d="M 32.99 56.27 A 31.96 31.96 0 0 0 42.61 87.75" fill="none" stroke="#FBBC04" stroke-width="12.69" stroke-linecap="round"/>
+  <path d="M 53.07 94.03 A 31.96 31.96 0 0 0 88.48 84.54" fill="none" stroke="#34A853" stroke-width="12.69" stroke-linecap="round"/>
+  <path d="M 94.40 73.88 A 31.96 31.96 0 0 0 90.50 46.13" fill="none" stroke="#4285F4" stroke-width="12.69" stroke-linecap="round"/>
+  <path d="M 61.45 52.37 L 76.28 60.33 Q 83.13 64.00 76.28 67.67 L 61.45 75.63 Q 54.61 79.30 54.61 71.96 L 54.61 56.04 Q 54.61 48.70 61.45 52.37 Z" fill="#202124"/>
 </svg>

@@ -462,43 +462,56 @@ def is_instrumental_or_funk(title: str, artist: str = "", raw_title: str = "") -
     ))
 
 # -------------------------------------------------------------------------
-# MINIMAL AESTHETIC APP LOGO ICON
+# GOOGLE PIXEL STYLE ADAPTIVE LOGO ICON
 # -------------------------------------------------------------------------
-def draw_oxygen_emblem(painter: QPainter, rect: QRectF):
-    """Minimal geometric Liquid Glass mark: broken resonance ring cradling 3 precision wave bars."""
+def draw_oxygen_emblem(painter: QPainter, rect: QRectF, on_light: bool = True):
+    """Google Pixel style mark: 4-color Material O-ring cradling a rounded Play triangle."""
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     s = min(rect.width(), rect.height())
     cx, cy = rect.center().x(), rect.center().y()
 
-    # Open precision ring arc (285 deg sweep) in luminous frosted platinum -> accent
+    # Google Pixel 4-color Material arcs forming an iconic tilted "O" ring
     ring_r = s * 0.34
+    stroke_w = max(2.2, s * 0.135)
     arc_rect = QRectF(cx - ring_r, cy - ring_r, ring_r * 2.0, ring_r * 2.0)
-    rg = QLinearGradient(arc_rect.topLeft(), arc_rect.bottomRight())
-    rg.setColorAt(0.0, QColor(255, 255, 255, 245))
-    rg.setColorAt(0.55, QColor(220, 228, 245, 225))
-    rg.setColorAt(1.0, accent_light(235))
+    # (start_deg, span_deg, color) in Qt counter-clockwise degrees (0 deg = 3 o'clock), uniform 22 deg gaps
+    segments = (
+        (56, 88, QColor("#EA4335")),    # Google Red (top)
+        (166, 62, QColor("#FBBC04")),   # Google Yellow (left)
+        (250, 70, QColor("#34A853")),   # Google Green (bottom)
+        (-18, 52, QColor("#4285F4")),   # Google Blue (right)
+    )
     painter.setBrush(Qt.BrushStyle.NoBrush)
-    painter.setPen(QPen(QBrush(rg), max(1.6, s * 0.068), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-    painter.drawArc(arc_rect, 48 * 16, 268 * 16)
+    for start_deg, span_deg, col in segments:
+        pen = QPen(col, stroke_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.drawArc(arc_rect, int(start_deg * 16), int(span_deg * 16))
 
-    # Three minimal precision soundwave pills inside the open ring
-    bar_w = max(1.6, s * 0.068)
-    gap = s * 0.125
-    heights = (s * 0.16, s * 0.28, s * 0.20)
+    # Centered bold rounded Material Play triangle (optically nudged slightly right)
+    tri_r = s * 0.185
+    ox = cx + tri_r * 0.14
+    p0 = QPointF(ox - tri_r * 0.68, cy - tri_r * 0.88)
+    p1 = QPointF(ox + tri_r * 0.96, cy)
+    p2 = QPointF(ox - tri_r * 0.68, cy + tri_r * 0.88)
+
+    def _lerp(a: QPointF, b: QPointF, t: float) -> QPointF:
+        return QPointF(a.x() + (b.x() - a.x()) * t, a.y() + (b.y() - a.y()) * t)
+
+    rnd = 0.24
+    tri = QPainterPath()
+    tri.moveTo(_lerp(p0, p1, rnd))
+    tri.lineTo(_lerp(p1, p0, rnd))
+    tri.quadTo(p1, _lerp(p1, p2, rnd))
+    tri.lineTo(_lerp(p2, p1, rnd))
+    tri.quadTo(p2, _lerp(p2, p0, rnd))
+    tri.lineTo(_lerp(p0, p2, rnd))
+    tri.quadTo(p0, _lerp(p0, p1, rnd))
+    tri.closeSubpath()
+
     painter.setPen(Qt.PenStyle.NoPen)
-    for idx, bh in enumerate(heights):
-        bx = cx + (idx - 1) * gap - bar_w * 0.5
-        by = cy - bh * 0.5
-        bg = QLinearGradient(bx, by, bx, by + bh)
-        if idx == 1:
-            bg.setColorAt(0.0, QColor(255, 255, 255, 250))
-            bg.setColorAt(1.0, accent_light(235))
-        else:
-            bg.setColorAt(0.0, QColor(240, 245, 255, 225))
-            bg.setColorAt(1.0, QColor(195, 208, 232, 200))
-        painter.setBrush(QBrush(bg))
-        painter.drawRoundedRect(QRectF(bx, by, bar_w, bh), bar_w * 0.5, bar_w * 0.5)
+    painter.setBrush(QColor("#202124") if on_light else QColor("#F8F9FA"))
+    painter.drawPath(tri)
     painter.restore()
 
 
@@ -509,35 +522,24 @@ def create_app_icon():
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-    r = QRectF(8, 8, size - 16, size - 16)
-    grad = QLinearGradient(r.topLeft(), r.bottomRight())
-    grad.setColorAt(0.0, QColor(26, 30, 42))
-    grad.setColorAt(0.55, QColor(14, 17, 24))
-    grad.setColorAt(1.0, QColor(8, 10, 15))
-    painter.setBrush(QBrush(grad))
+    # Pure circular Google Pixel adaptive silhouette with subtle Material elevation shadow & rim
+    r = QRectF(7.0, 7.0, size - 14.0, size - 14.0)
+    sh = QRadialGradient(QPointF(r.center().x(), r.center().y() + 2.5), r.width() * 0.56)
+    sh.setColorAt(0.75, QColor(0, 0, 0, 48))
+    sh.setColorAt(1.0, QColor(0, 0, 0, 0))
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.drawRoundedRect(r, 28.0, 28.0)
+    painter.setBrush(QBrush(sh))
+    painter.drawEllipse(r.adjusted(-4.0, -2.0, 4.0, 6.0))
 
-    # Subtle internal ambient nebula glow + glass specular rim
-    glow = QRadialGradient(QPointF(r.left() + r.width() * 0.30, r.top() + r.height() * 0.25), r.width() * 0.72)
-    glow.setColorAt(0.0, accent_rgba(0.30) if isinstance(accent_rgba(0.30), QColor) else QColor(255, 255, 255, 42))
-    glow.setColorAt(1.0, QColor(0, 0, 0, 0))
-    path = QPainterPath()
-    path.addRoundedRect(r, 28.0, 28.0)
-    painter.save()
-    painter.setClipPath(path)
-    painter.fillRect(r, QBrush(glow))
-    painter.restore()
+    circle_grad = QLinearGradient(r.topLeft(), r.bottomRight())
+    circle_grad.setColorAt(0.0, QColor("#FFFFFF"))
+    circle_grad.setColorAt(0.65, QColor("#F5F7FB"))
+    circle_grad.setColorAt(1.0, QColor("#E8EEF7"))
+    painter.setBrush(QBrush(circle_grad))
+    painter.setPen(QPen(QColor(32, 33, 36, 36), 1.6))
+    painter.drawEllipse(r)
 
-    rim = QLinearGradient(r.topLeft(), r.bottomRight())
-    rim.setColorAt(0.0, QColor(255, 255, 255, 115))
-    rim.setColorAt(0.45, QColor(255, 255, 255, 28))
-    rim.setColorAt(1.0, accent_light(110))
-    painter.setBrush(Qt.BrushStyle.NoBrush)
-    painter.setPen(QPen(QBrush(rim), 2.2))
-    painter.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 28.0, 28.0)
-
-    draw_oxygen_emblem(painter, r.adjusted(10, 10, -10, -10))
+    draw_oxygen_emblem(painter, r.adjusted(10.0, 10.0, -10.0, -10.0), on_light=True)
     painter.end()
     return QIcon(pixmap)
 
@@ -10019,21 +10021,32 @@ class ChipBar(QWidget):
 
 
 class BrandLogoLabel(QWidget):
-    """Minimal geometric emblem + tracked typography wordmark that scales smoothly."""
+    """Google Pixel style circular adaptive emblem + Google Sans wordmark."""
     def __init__(self, text="OxygenMusic", parent=None):
         super().__init__(parent)
         self._text = text
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setFixedHeight(34)
+        self.setFixedHeight(36)
 
     def minimumSizeHint(self):
-        return QSize(24, 34)
+        return QSize(28, 36)
+
+    def _logo_fonts(self, pt: float):
+        f_bold = QFont()
+        f_bold.setFamilies(["Google Sans Flex", "Google Sans", "Product Sans", FONT_FAMILY])
+        f_bold.setPointSizeF(pt)
+        f_bold.setWeight(QFont.Weight.Bold)
+        f_bold.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, -0.35)
+        f_light = QFont()
+        f_light.setFamilies(["Google Sans Flex", "Google Sans", "Product Sans", FONT_FAMILY])
+        f_light.setPointSizeF(pt)
+        f_light.setWeight(QFont.Weight.DemiBold)
+        f_light.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, -0.25)
+        return f_bold, f_light
 
     def sizeHint(self):
-        f = QFont(FONT_FAMILY)
-        f.setPointSizeF(16.0)
-        f.setWeight(QFont.Weight.Bold)
-        return QSize(QFontMetrics(f).horizontalAdvance(self._text) + 36, 34)
+        f_bold, _ = self._logo_fonts(15.5)
+        return QSize(QFontMetrics(f_bold).horizontalAdvance(self._text) + 42, 36)
 
     def paintEvent(self, event):
         w, h = self.width(), self.height()
@@ -10044,44 +10057,37 @@ class BrandLogoLabel(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
 
-        # Miniature rounded-squircle Liquid Glass emblem badge
-        badge = QRectF(1.0, (h - 24.0) * 0.5, 24.0, 24.0)
+        # Crisp Google Pixel pure circular adaptive medallion
+        bsz = 28.0
+        badge = QRectF(1.0, (h - bsz) * 0.5, bsz, bsz)
         bg = QLinearGradient(badge.topLeft(), badge.bottomRight())
-        bg.setColorAt(0.0, QColor(30, 34, 48) if dark else QColor(24, 28, 38))
-        bg.setColorAt(1.0, QColor(12, 14, 20))
+        bg.setColorAt(0.0, QColor("#FFFFFF"))
+        bg.setColorAt(1.0, QColor("#EDF1F7"))
         p.setBrush(QBrush(bg))
-        p.setPen(QPen(QColor(255, 255, 255, 70), 1.0))
-        p.drawRoundedRect(badge, 7.0, 7.0)
-        draw_oxygen_emblem(p, badge.adjusted(2.5, 2.5, -2.5, -2.5))
+        p.setPen(QPen(QColor(255, 255, 255, 110) if dark else QColor(32, 33, 36, 42), 1.15))
+        p.drawEllipse(badge)
+        draw_oxygen_emblem(p, badge.adjusted(2.2, 2.2, -2.2, -2.2), on_light=True)
 
-        tx = 32.0
+        tx = bsz + 8.0
         avail = max(10.0, w - tx - 2.0)
-        pt = 15.8
-        f_bold = QFont(FONT_FAMILY)
-        f_bold.setWeight(QFont.Weight.Black)
-        f_bold.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, -0.5)
-        f_light = QFont(FONT_FAMILY)
-        f_light.setWeight(QFont.Weight.ExtraBold)
-        f_light.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, -0.3)
+        pt = 15.2
+        f_bold, f_light = self._logo_fonts(pt)
 
         p1, p2 = "Oxygen", "Music"
-        f_bold.setPointSizeF(pt)
-        f_light.setPointSizeF(pt)
         need = QFontMetrics(f_bold).horizontalAdvance(p1) + QFontMetrics(f_light).horizontalAdvance(p2)
         if need > avail:
-            pt = max(8.8, pt * (avail / float(max(1, need))) * 0.97)
-            f_bold.setPointSizeF(pt)
-            f_light.setPointSizeF(pt)
+            pt = max(8.8, pt * (avail / float(max(1, need))) * 0.96)
+            f_bold, f_light = self._logo_fonts(pt)
 
         w1 = QFontMetrics(f_bold).horizontalAdvance(p1)
         p.setFont(f_bold)
-        p.setPen(QColor(248, 250, 255) if dark else QColor(18, 20, 28))
+        p.setPen(QColor("#F8F9FA") if dark else QColor("#202124"))
         p.drawText(QRectF(tx, 0, w1 + 4, h), Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignVCenter.value, p1)
 
         rem_w = max(0.0, avail - w1)
         if rem_w > 6:
             p.setFont(f_light)
-            p.setPen(accent_light(235) if dark else accent(230))
+            p.setPen(QColor("#8AB4F8") if dark else QColor("#1A73E8"))
             txt2 = QFontMetrics(f_light).elidedText(p2, Qt.TextElideMode.ElideRight, int(rem_w))
             p.drawText(QRectF(tx + w1, 0, rem_w, h), Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignVCenter.value, txt2)
 
