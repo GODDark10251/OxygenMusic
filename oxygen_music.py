@@ -7293,6 +7293,20 @@ class HomeHeroCard(QFrame):
         draw_glass_bevel_rim(painter, outer, self.radius, is_dark=dark, width=2.2)
 
 
+def _backdrop_refraction_uv(widget: QWidget, bd) -> tuple | None:
+    """Compute widget's normalized UV rect inside a sibling AmbientBackdrop without Qt hierarchy warnings."""
+    win = widget.window() if hasattr(widget, "window") else None
+    if win is None or bd is None or bd.window() is not win:
+        return None
+    pt = (widget.mapTo(win, QPoint(0, 0)) - bd.mapTo(win, QPoint(0, 0))) if win.isAncestorOf(widget) else QPoint(0, 0)
+    bw, bh = float(bd.width()), float(bd.height())
+    u0 = max(0.0, min(0.98, pt.x() / bw))
+    v0 = max(0.0, min(0.98, pt.y() / bh))
+    uw = max(0.02, min(1.0 - u0, float(widget.width()) / bw))
+    vh = max(0.02, min(1.0 - v0, float(widget.height()) / bh))
+    return pt, (u0, v0, uw, vh)
+
+
 class LiquidGlassToolbar(QFrame):
     """Curved refracted Liquid Glass search & control capsule bar."""
     def __init__(self, radius: float = 29.0, parent=None):
@@ -7318,18 +7332,15 @@ class LiquidGlassToolbar(QFrame):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         if bd is not None and bd_rgb is not None and bd.width() > 20 and bd.height() > 20 and not GLASS_LOW_DETAIL[0]:
-            pt = self.mapTo(bd, QPoint(0, 0))
-            bw, bh = float(bd.width()), float(bd.height())
-            u0 = max(0.0, min(0.98, pt.x() / bw))
-            v0 = max(0.0, min(0.98, pt.y() / bh))
-            uw = max(0.02, min(1.0 - u0, float(w) / bw))
-            vh = max(0.02, min(1.0 - v0, float(h) / bh))
-            gkey = (w, h, rad, dark, bd_id, pt.x(), pt.y(), bd.width(), bd.height())
-            if self._glass_key != gkey or self._glass_cache is None:
-                self._glass_cache = render_liquid_glass_refraction(w, h, rad, dark, bd_rgb, (u0, v0, uw, vh))
-                self._glass_key = gkey
-            p.drawPixmap(0, 0, self._glass_cache)
-            return
+            uv_res = _backdrop_refraction_uv(self, bd)
+            if uv_res is not None:
+                pt, uv = uv_res
+                gkey = (w, h, rad, dark, bd_id, pt.x(), pt.y(), bd.width(), bd.height())
+                if self._glass_key != gkey or self._glass_cache is None:
+                    self._glass_cache = render_liquid_glass_refraction(w, h, rad, dark, bd_rgb, uv)
+                    self._glass_key = gkey
+                p.drawPixmap(0, 0, self._glass_cache)
+                return
 
         r = QRectF(1.0, 1.0, float(w) - 2.0, float(h) - 2.0)
         draw_apple_liquid_glass(p, r, radius=rad, is_dark=dark, fx=glass_fx_for(self))
@@ -8204,10 +8215,11 @@ class HomePage(SmoothWheelMixin, QScrollArea):
     def _populate_artists(self, library_artists: list):
         while self.artist_row.count():
             it = self.artist_row.takeAt(0)
-            if it.widget():
-                it.widget().hide()
-                it.widget().setParent(None)
-                it.widget().deleteLater()
+            wdg = it.widget() if it is not None else None
+            if wdg is not None:
+                wdg.hide()
+                wdg.setParent(None)
+                wdg.deleteLater()
         pal = [
             ("#4f46e5", "#0f172a"), ("#059669", "#064e3b"), ("#9333ea", "#1e1b4b"),
             ("#0284c7", "#1e1b4b"), ("#d97706", "#451a03"), ("#0d9488", "#0f172a"),
@@ -11124,20 +11136,17 @@ class FrostedGlassFrame(QFrame):
         bd_rgb = getattr(bd, "_cache_rgb", None) if bd is not None else None
         bd_id = getattr(bd, "_cache_id", 0) if bd is not None else 0
         if bd is not None and bd_rgb is not None and bd.width() > 20 and bd.height() > 20:
-            pt = self.mapTo(bd, QPoint(0, 0))
-            bw, bh = float(bd.width()), float(bd.height())
-            u0 = max(0.0, min(0.98, pt.x() / bw))
-            v0 = max(0.0, min(0.98, pt.y() / bh))
-            uw = max(0.02, min(1.0 - u0, float(w) / bw))
-            vh = max(0.02, min(1.0 - v0, float(h) / bh))
-            gkey = (w, h, float(self.radius), bool(self.is_dark), bd_id, pt.x(), pt.y(), bd.width(), bd.height())
-            if self._glass_key != gkey or self._glass_cache is None:
-                self._glass_cache = render_liquid_glass_refraction(
-                    w, h, self.radius, self.is_dark, bd_rgb, (u0, v0, uw, vh)
-                )
-                self._glass_key = gkey
-            QPainter(self).drawPixmap(0, 0, self._glass_cache)
-            return
+            uv_res = _backdrop_refraction_uv(self, bd)
+            if uv_res is not None:
+                pt, uv = uv_res
+                gkey = (w, h, float(self.radius), bool(self.is_dark), bd_id, pt.x(), pt.y(), bd.width(), bd.height())
+                if self._glass_key != gkey or self._glass_cache is None:
+                    self._glass_cache = render_liquid_glass_refraction(
+                        w, h, self.radius, self.is_dark, bd_rgb, uv
+                    )
+                    self._glass_key = gkey
+                QPainter(self).drawPixmap(0, 0, self._glass_cache)
+                return
 
         gkey = (w, h, float(self.radius), bool(self.is_dark))
         if self._glass_key != gkey or self._glass_cache is None:
