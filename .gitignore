@@ -9,3 +9,7 @@ ffprobe.exe
 .venv/
 venv/
 .DS_Store
+pkg/
+src/
+*.pkg.tar.zst
+*.pkg.tar.xz
