@@ -9,12 +9,15 @@ Provides:
   - Built-in ColorOS 17 Liquid Glass Web Player at http://<host>:<port>/
 """
 
+import base64
 import hashlib
+import hmac
 import html
 import json
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import socket
 import sqlite3
@@ -30,11 +33,13 @@ import requests
 APP_DIR = Path.home() / ".local" / "share" / "oxygenmusic"
 CLOUD_STORAGE_DIR = APP_DIR / "cloud_storage"
 CLOUD_ART_DIR = APP_DIR / "cloud_cache" / "art"
+CLOUD_AVATAR_DIR = APP_DIR / "avatars"
 CLOUD_DB_PATH = APP_DIR / "oxygencloud.db"
 LEGACY_DB_PATH = APP_DIR / "library.db"
 
 AUDIO_EXTS = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".webm"}
 _SYNC_LOCK = threading.Lock()
+_AUTH_LOCK = threading.Lock()
 _ART_LOCKS: dict[str, threading.Lock] = {}
 _ART_LOCKS_GUARD = threading.Lock()
 
@@ -43,6 +48,7 @@ def ensure_cloud_dirs():
     APP_DIR.mkdir(parents=True, exist_ok=True)
     CLOUD_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
     CLOUD_ART_DIR.mkdir(parents=True, exist_ok=True)
+    CLOUD_AVATAR_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def get_lan_ips() -> list[str]:
@@ -99,8 +105,404 @@ def init_cloud_db():
             added_at REAL DEFAULT 0
         )
     """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            username TEXT UNIQUE NOT NULL,
+            email TEXT DEFAULT '',
+            display_name TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            avatar_color TEXT DEFAULT '#eb0029',
+            avatar_path TEXT DEFAULT '',
+            settings_json TEXT DEFAULT '{}',
+            created_at REAL DEFAULT 0,
+            last_login_at REAL DEFAULT 0
+        )
+    """)
+    cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_nocase ON users(LOWER(username))")
+    cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_nocase ON users(LOWER(email)) WHERE email != ''")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS sessions (
+            token_hash TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            device_name TEXT DEFAULT 'OxygenMusic Desktop',
+            created_at REAL DEFAULT 0,
+            expires_at REAL DEFAULT 0,
+            revoked INTEGER DEFAULT 0
+        )
+    """)
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)")
     conn.commit()
     conn.close()
+
+
+_USERNAME_RE = re.compile(r"^[a-zA-Z0-9._-]{3,28}$")
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_SESSION_TTL_SEC = 30 * 86400
+_PBKDF2_ITERS = 200_000
+
+
+def _hash_password(password: str) -> str:
+    """Hash a plaintext password using salted PBKDF2-HMAC-SHA256 (200k iterations)."""
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, _PBKDF2_ITERS)
+    return f"pbkdf2_sha256${_PBKDF2_ITERS}${salt.hex()}${dk.hex()}"
+
+
+def _verify_password(password: str, stored: str) -> bool:
+    """Constant-time verification of a password against a stored PBKDF2 hash."""
+    try:
+        algo, iters_s, salt_hex, hash_hex = stored.split("$", 3)
+        if algo != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            bytes.fromhex(salt_hex),
+            int(iters_s),
+        )
+        return hmac.compare_digest(dk, bytes.fromhex(hash_hex))
+    except Exception:
+        return False
+
+
+def _hash_token(token: str) -> str:
+    """Hash a bearer session token with SHA-256 before storing or looking up."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _user_public_dict(row: tuple) -> dict:
+    """Format a safe user dictionary (never exposes password_hash or disk paths)."""
+    uid, username, email, display_name, avatar_color, avatar_path, _settings_j, created_at, last_login_at = row
+    has_av = bool(avatar_path and os.path.exists(avatar_path))
+    return {
+        "id": uid,
+        "username": username,
+        "email": email or "",
+        "display_name": display_name or username,
+        "avatar_color": avatar_color or "#eb0029",
+        "has_avatar": has_av,
+        "avatar_url": f"/api/auth/avatar/{uid}" if has_av else "",
+        "created_at": float(created_at or 0),
+        "last_login_at": float(last_login_at or 0),
+    }
+
+
+def _parse_settings_json(raw: str) -> dict:
+    try:
+        d = json.loads(raw or "{}")
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _cloud_user_stats(conn: sqlite3.Connection) -> dict:
+    cur = conn.cursor()
+    total = cur.execute("SELECT COUNT(*) FROM cloud_tracks").fetchone()[0]
+    liked = cur.execute("SELECT COUNT(*) FROM cloud_tracks WHERE liked = 1").fetchone()[0]
+    return {"tracks": int(total), "liked": int(liked)}
+
+
+def _create_session_row(conn: sqlite3.Connection, user_id: str, device_name: str = "OxygenMusic Desktop") -> tuple[str, float]:
+    raw_token = secrets.token_urlsafe(32)
+    now = time.time()
+    exp = now + _SESSION_TTL_SEC
+    conn.cursor().execute(
+        "INSERT INTO sessions(token_hash, user_id, device_name, created_at, expires_at, revoked) VALUES(?,?,?,?,?,0)",
+        (_hash_token(raw_token), user_id, (device_name or "OxygenMusic Desktop")[:64], now, exp),
+    )
+    return raw_token, exp
+
+
+def auth_register(username: str, password: str, email: str = "", display_name: str = "",
+                  device_name: str = "OxygenMusic Desktop", avatar_color: str = "#eb0029") -> tuple[int, dict]:
+    """Register a new OxygenCloud user with salted PBKDF2 hash and return a live session token."""
+    uname = (username or "").strip()
+    mail = (email or "").strip().lower()
+    dname = (display_name or uname).strip()[:48]
+    pwd = password or ""
+    if not _USERNAME_RE.match(uname):
+        return 400, {"ok": False, "error": "Username must be 3–28 characters (letters, numbers, . _ -)"}
+    if mail and ("@" not in mail or "." not in mail.split("@", 1)[-1]):
+        return 400, {"ok": False, "error": "Please enter a valid email address"}
+    if len(pwd) < 6:
+        return 400, {"ok": False, "error": "Password must be at least 6 characters"}
+    col = avatar_color if _HEX_COLOR_RE.match(avatar_color or "") else "#eb0029"
+
+    init_cloud_db()
+    with _AUTH_LOCK:
+        conn = sqlite3.connect(CLOUD_DB_PATH, timeout=10)
+        try:
+            cur = conn.cursor()
+            if cur.execute("SELECT 1 FROM users WHERE LOWER(username) = LOWER(?)", (uname,)).fetchone():
+                return 409, {"ok": False, "error": "Username is already taken"}
+            if mail and cur.execute("SELECT 1 FROM users WHERE LOWER(email) = LOWER(?)", (mail,)).fetchone():
+                return 409, {"ok": False, "error": "Email is already registered"}
+            uid = "usr_" + secrets.token_hex(8)
+            now = time.time()
+            pw_hash = _hash_password(pwd)
+            cur.execute(
+                """INSERT INTO users(id, username, email, display_name, password_hash, avatar_color,
+                                     avatar_path, settings_json, created_at, last_login_at)
+                   VALUES(?,?,?,?,?,?,'','{}',?,?)""",
+                (uid, uname, mail, dname or uname, pw_hash, col, now, now),
+            )
+            raw_token, exp = _create_session_row(conn, uid, device_name)
+            row = cur.execute(
+                """SELECT id, username, email, display_name, avatar_color, avatar_path,
+                          settings_json, created_at, last_login_at
+                   FROM users WHERE id = ?""",
+                (uid,),
+            ).fetchone()
+            stats = _cloud_user_stats(conn)
+            conn.commit()
+            return 201, {
+                "ok": True,
+                "token": raw_token,
+                "expires_at": exp,
+                "user": _user_public_dict(row),
+                "synced_settings": {},
+                "stats": stats,
+            }
+        finally:
+            conn.close()
+
+
+def auth_login(identifier: str, password: str, device_name: str = "OxygenMusic Desktop") -> tuple[int, dict]:
+    """Authenticate by username or email using constant-time PBKDF2 verification."""
+    ident = (identifier or "").strip()
+    pwd = password or ""
+    if not ident or not pwd:
+        return 400, {"ok": False, "error": "Username/email and password are required"}
+    init_cloud_db()
+    with _AUTH_LOCK:
+        conn = sqlite3.connect(CLOUD_DB_PATH, timeout=10)
+        try:
+            cur = conn.cursor()
+            row = cur.execute(
+                """SELECT id, username, email, display_name, password_hash, avatar_color,
+                          avatar_path, settings_json, created_at, last_login_at
+                   FROM users
+                   WHERE LOWER(username) = LOWER(?) OR (email != '' AND LOWER(email) = LOWER(?))
+                   LIMIT 1""",
+                (ident, ident),
+            ).fetchone()
+            if not row or not _verify_password(pwd, row[4]):
+                return 401, {"ok": False, "error": "Invalid username/email or password"}
+            uid = row[0]
+            now = time.time()
+            cur.execute("UPDATE users SET last_login_at = ? WHERE id = ?", (now, uid))
+            raw_token, exp = _create_session_row(conn, uid, device_name)
+            stats = _cloud_user_stats(conn)
+            conn.commit()
+            pub_row = (row[0], row[1], row[2], row[3], row[5], row[6], row[7], row[8], now)
+            return 200, {
+                "ok": True,
+                "token": raw_token,
+                "expires_at": exp,
+                "user": _user_public_dict(pub_row),
+                "synced_settings": _parse_settings_json(row[7]),
+                "stats": stats,
+            }
+        finally:
+            conn.close()
+
+
+def _lookup_session(conn: sqlite3.Connection, token: str):
+    if not token:
+        return None
+    return conn.cursor().execute(
+        """SELECT u.id, u.username, u.email, u.display_name, u.avatar_color, u.avatar_path,
+                  u.settings_json, u.created_at, u.last_login_at, u.password_hash,
+                  s.device_name, s.expires_at
+           FROM sessions s
+           JOIN users u ON u.id = s.user_id
+           WHERE s.token_hash = ? AND s.revoked = 0 AND s.expires_at > ?
+           LIMIT 1""",
+        (_hash_token(token), time.time()),
+    ).fetchone()
+
+
+def auth_verify_token(token: str) -> tuple[int, dict]:
+    """Verify a bearer session token and return the authenticated user's profile and synced state."""
+    if not token:
+        return 401, {"ok": False, "error": "Authentication required"}
+    init_cloud_db()
+    conn = sqlite3.connect(CLOUD_DB_PATH, timeout=10)
+    try:
+        row = _lookup_session(conn, token)
+        if not row:
+            return 401, {"ok": False, "error": "Session expired or signed out"}
+        stats = _cloud_user_stats(conn)
+        return 200, {
+            "ok": True,
+            "user": _user_public_dict(row[:9]),
+            "synced_settings": _parse_settings_json(row[6]),
+            "stats": stats,
+            "session": {"device_name": row[10], "expires_at": float(row[11] or 0)},
+        }
+    finally:
+        conn.close()
+
+
+def auth_logout(token: str) -> tuple[int, dict]:
+    """Revoke the current session token server-side."""
+    if not token:
+        return 200, {"ok": True}
+    init_cloud_db()
+    with _AUTH_LOCK:
+        conn = sqlite3.connect(CLOUD_DB_PATH, timeout=10)
+        try:
+            conn.cursor().execute("UPDATE sessions SET revoked = 1 WHERE token_hash = ?", (_hash_token(token),))
+            conn.commit()
+            return 200, {"ok": True}
+        finally:
+            conn.close()
+
+
+def _detect_image_ext(raw: bytes) -> str:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+        return ".webp"
+    return ""
+
+
+def auth_update_profile(token: str, data: dict) -> tuple[int, dict]:
+    """Update display_name, email, avatar_color, avatar image, or synced settings JSON."""
+    if not token:
+        return 401, {"ok": False, "error": "Authentication required"}
+    init_cloud_db()
+    with _AUTH_LOCK:
+        conn = sqlite3.connect(CLOUD_DB_PATH, timeout=10)
+        try:
+            row = _lookup_session(conn, token)
+            if not row:
+                return 401, {"ok": False, "error": "Session expired or signed out"}
+            uid = row[0]
+            cur = conn.cursor()
+            cur_email = row[2]
+            cur_dname = row[3]
+            cur_color = row[4]
+            cur_av_path = row[5]
+            cur_settings = _parse_settings_json(row[6])
+
+            if "display_name" in data:
+                nd = str(data.get("display_name") or "").strip()[:48]
+                if not nd:
+                    return 400, {"ok": False, "error": "Display name cannot be empty"}
+                cur_dname = nd
+            if "email" in data:
+                nm = str(data.get("email") or "").strip().lower()
+                if nm and ("@" not in nm or "." not in nm.split("@", 1)[-1]):
+                    return 400, {"ok": False, "error": "Please enter a valid email address"}
+                if nm and nm != (cur_email or "").lower():
+                    exists = cur.execute(
+                        "SELECT 1 FROM users WHERE LOWER(email) = LOWER(?) AND id != ?",
+                        (nm, uid),
+                    ).fetchone()
+                    if exists:
+                        return 409, {"ok": False, "error": "Email is already used by another account"}
+                cur_email = nm
+            if "avatar_color" in data and _HEX_COLOR_RE.match(str(data.get("avatar_color") or "")):
+                cur_color = str(data["avatar_color"])
+            if data.get("clear_avatar"):
+                if cur_av_path and os.path.exists(cur_av_path):
+                    try:
+                        os.remove(cur_av_path)
+                    except OSError:
+                        pass
+                cur_av_path = ""
+            if isinstance(data.get("avatar_b64"), str) and data["avatar_b64"]:
+                b64 = data["avatar_b64"]
+                if "," in b64 and b64.startswith("data:"):
+                    b64 = b64.split(",", 1)[1]
+                try:
+                    raw_img = base64.b64decode(b64, validate=True)
+                except Exception:
+                    return 400, {"ok": False, "error": "Invalid avatar image encoding"}
+                if len(raw_img) > 2 * 1024 * 1024:
+                    return 400, {"ok": False, "error": "Avatar image must be under 2 MB"}
+                ext = _detect_image_ext(raw_img)
+                if not ext:
+                    return 400, {"ok": False, "error": "Unsupported image format (use PNG, JPEG, or WebP)"}
+                ensure_cloud_dirs()
+                if cur_av_path and os.path.exists(cur_av_path):
+                    try:
+                        os.remove(cur_av_path)
+                    except OSError:
+                        pass
+                dest = CLOUD_AVATAR_DIR / f"{uid}{ext}"
+                dest.write_bytes(raw_img)
+                cur_av_path = str(dest)
+            if isinstance(data.get("settings"), dict):
+                cleaned = {k: v for k, v in data["settings"].items() if k not in ("auth", "server", "bg_video_file")}
+                cur_settings = cleaned
+
+            cur.execute(
+                """UPDATE users SET display_name = ?, email = ?, avatar_color = ?, avatar_path = ?, settings_json = ?
+                   WHERE id = ?""",
+                (cur_dname, cur_email, cur_color, cur_av_path, json.dumps(cur_settings), uid),
+            )
+            updated = cur.execute(
+                """SELECT id, username, email, display_name, avatar_color, avatar_path,
+                          settings_json, created_at, last_login_at
+                   FROM users WHERE id = ?""",
+                (uid,),
+            ).fetchone()
+            conn.commit()
+            return 200, {
+                "ok": True,
+                "user": _user_public_dict(updated),
+                "synced_settings": cur_settings,
+            }
+        finally:
+            conn.close()
+
+
+def auth_change_password(token: str, current_password: str, new_password: str) -> tuple[int, dict]:
+    """Verify current password, rotate salted PBKDF2 hash, and revoke other sessions."""
+    if not token:
+        return 401, {"ok": False, "error": "Authentication required"}
+    if len(new_password or "") < 6:
+        return 400, {"ok": False, "error": "New password must be at least 6 characters"}
+    init_cloud_db()
+    with _AUTH_LOCK:
+        conn = sqlite3.connect(CLOUD_DB_PATH, timeout=10)
+        try:
+            row = _lookup_session(conn, token)
+            if not row:
+                return 401, {"ok": False, "error": "Session expired or signed out"}
+            if not _verify_password(current_password or "", row[9]):
+                return 403, {"ok": False, "error": "Current password is incorrect"}
+            cur_hash = _hash_token(token)
+            conn.cursor().execute("UPDATE users SET password_hash = ? WHERE id = ?", (_hash_password(new_password), row[0]))
+            conn.cursor().execute("UPDATE sessions SET revoked = 1 WHERE user_id = ? AND token_hash != ?", (row[0], cur_hash))
+            conn.commit()
+            return 200, {"ok": True}
+        finally:
+            conn.close()
+
+
+def auth_get_avatar(user_id: str) -> tuple[bytes, str] | None:
+    """Return raw bytes and MIME type for an uploaded user avatar inside CLOUD_AVATAR_DIR."""
+    uid = os.path.basename((user_id or "").strip())
+    if not uid:
+        return None
+    init_cloud_db()
+    conn = sqlite3.connect(CLOUD_DB_PATH, timeout=10)
+    try:
+        row = conn.cursor().execute("SELECT avatar_path FROM users WHERE id = ?", (uid,)).fetchone()
+        if not row or not row[0]:
+            return None
+        p = Path(row[0]).resolve()
+        if CLOUD_AVATAR_DIR.resolve() not in p.parents or not p.exists():
+            return None
+        return p.read_bytes(), (mimetypes.guess_type(str(p))[0] or "image/png")
+    finally:
+        conn.close()
 
 
 def _find_sidecar_cover(filepath: str) -> str:
@@ -379,6 +781,26 @@ class OxygenCloudHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         return  # Keep OxygenMusic desktop stdout clean
 
+    def _bearer_token(self) -> str:
+        auth = (self.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        return (self.headers.get("X-Oxygen-Token") or "").strip()
+
+    def _read_json_body(self, body: bytes) -> dict:
+        try:
+            d = json.loads((body or b"").decode("utf-8") or "{}")
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            return {}
+
+    def do_OPTIONS(self):
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Oxygen-Token, X-Filename")
+        self.end_headers()
+
     def _send_json(self, payload: dict, status: int = 200):
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
@@ -633,6 +1055,20 @@ class OxygenCloudHandler(BaseHTTPRequestHandler):
                 self.send_error(HTTPStatus.NOT_FOUND)
             return
 
+        if path == "/api/auth/me":
+            st, payload = auth_verify_token(self._bearer_token())
+            self._send_json(payload, status=st)
+            return
+
+        if path.startswith("/api/auth/avatar/"):
+            uid = unquote(path[len("/api/auth/avatar/"):])
+            av = auth_get_avatar(uid)
+            if av:
+                self._send_bytes(av[0], av[1], cache_sec=300)
+            else:
+                self.send_error(HTTPStatus.NOT_FOUND)
+            return
+
         self.send_error(HTTPStatus.NOT_FOUND, "Not found")
 
     def do_POST(self):
@@ -660,10 +1096,7 @@ class OxygenCloudHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/like":
-            try:
-                data = json.loads(body.decode("utf-8") or "{}")
-            except Exception:
-                data = {}
+            data = self._read_json_body(body)
             sid = data.get("id", "")
             liked = 1 if data.get("liked") else 0
             conn = sqlite3.connect(CLOUD_DB_PATH, timeout=5)
@@ -671,6 +1104,52 @@ class OxygenCloudHandler(BaseHTTPRequestHandler):
             conn.commit()
             conn.close()
             self._send_json({"ok": True, "id": sid, "liked": bool(liked)})
+            return
+
+        if path == "/api/auth/register":
+            data = self._read_json_body(body)
+            st, payload = auth_register(
+                username=str(data.get("username") or ""),
+                password=str(data.get("password") or ""),
+                email=str(data.get("email") or ""),
+                display_name=str(data.get("display_name") or ""),
+                device_name=str(data.get("device_name") or "OxygenMusic Desktop"),
+                avatar_color=str(data.get("avatar_color") or "#eb0029"),
+            )
+            self._send_json(payload, status=st)
+            return
+
+        if path == "/api/auth/login":
+            data = self._read_json_body(body)
+            st, payload = auth_login(
+                identifier=str(data.get("identifier") or data.get("username") or data.get("email") or ""),
+                password=str(data.get("password") or ""),
+                device_name=str(data.get("device_name") or "OxygenMusic Desktop"),
+            )
+            self._send_json(payload, status=st)
+            return
+
+        if path == "/api/auth/logout":
+            data = self._read_json_body(body)
+            tok = self._bearer_token() or str(data.get("token") or "")
+            st, payload = auth_logout(tok)
+            self._send_json(payload, status=st)
+            return
+
+        if path == "/api/auth/profile":
+            data = self._read_json_body(body)
+            st, payload = auth_update_profile(self._bearer_token(), data)
+            self._send_json(payload, status=st)
+            return
+
+        if path == "/api/auth/password":
+            data = self._read_json_body(body)
+            st, payload = auth_change_password(
+                self._bearer_token(),
+                current_password=str(data.get("current_password") or ""),
+                new_password=str(data.get("new_password") or ""),
+            )
+            self._send_json(payload, status=st)
             return
 
         self.send_error(HTTPStatus.NOT_FOUND)

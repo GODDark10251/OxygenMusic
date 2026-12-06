@@ -187,6 +187,7 @@ DEFAULT_SETTINGS = {
     "shuffle": False,
     "repeat": "off",               # off / all / one
     "server": {},                  # saved Navidrome / Jellyfin login (token only - the password is never stored)
+    "auth": {},                    # saved OxygenCloud account session (bearer token + user summary only)
     "dl_format": "mp3_320",        # mp3_320 (320 kbps MP3 max) / flac (lossless 700+ kbps) / m4a
 }
 SETTINGS = json.loads(json.dumps(DEFAULT_SETTINGS))
@@ -202,6 +203,10 @@ def load_settings():
                 SETTINGS["glass_fx"] = "off"          # keep the choice made with the old on/off switch
     except Exception:
         pass
+    if not isinstance(SETTINGS.get("auth"), dict):
+        SETTINGS["auth"] = {}
+    else:
+        SETTINGS["auth"].pop("password", None)        # never allow persisted plaintext passwords
     g = SETTINGS.get("eq_gains")
     if not (isinstance(g, list) and len(g) == 10 and all(isinstance(x, (int, float)) for x in g)):
         SETTINGS["eq_gains"] = [0] * 10
@@ -4366,8 +4371,1188 @@ class GearButton(QAbstractButton):
         ring.setFillRule(Qt.FillRule.OddEvenFill)
         painter.drawPath(ring)
 
-class CustomizeDialog(QDialog):
-    """Live-applying settings: Appearance, Visualizer, Equalizer, Layout."""
+class AuthClient:
+    """Real OxygenCloud account HTTP client with automatic local loopback DB fallback."""
+    def __init__(self, url: str = "", token: str = "", user: dict = None):
+        raw = (url or "").strip().rstrip("/")
+        if raw and raw != "local" and "://" not in raw:
+            raw = "http://" + raw
+        self.url = raw or "local"
+        self.token = token or ""
+        self.user = dict(user) if isinstance(user, dict) else {}
+
+    def _is_loopback_target(self) -> bool:
+        if self.url in ("", "local"):
+            return True
+        low = self.url.lower()
+        return low.startswith(("http://127.0.0.1", "http://localhost", "http://0.0.0.0"))
+
+    def _headers(self) -> dict:
+        h = {"Content-Type": "application/json"}
+        if self.token:
+            h["Authorization"] = f"Bearer {self.token}"
+        return h
+
+    def _local_dispatch(self, method: str, path: str, body: dict = None) -> tuple[int, dict]:
+        if not (HAS_CLOUD and oxygencloud_server is not None):
+            raise RuntimeError("OxygenCloud server module is unavailable")
+        d = body or {}
+        if path == "/api/auth/register":
+            return oxygencloud_server.auth_register(
+                username=str(d.get("username") or ""),
+                password=str(d.get("password") or ""),
+                email=str(d.get("email") or ""),
+                display_name=str(d.get("display_name") or ""),
+                device_name=str(d.get("device_name") or "OxygenMusic Desktop"),
+                avatar_color=str(d.get("avatar_color") or "#eb0029"),
+            )
+        if path == "/api/auth/login":
+            return oxygencloud_server.auth_login(
+                identifier=str(d.get("identifier") or ""),
+                password=str(d.get("password") or ""),
+                device_name=str(d.get("device_name") or "OxygenMusic Desktop"),
+            )
+        if path == "/api/auth/me":
+            return oxygencloud_server.auth_verify_token(self.token)
+        if path == "/api/auth/logout":
+            return oxygencloud_server.auth_logout(self.token)
+        if path == "/api/auth/profile":
+            return oxygencloud_server.auth_update_profile(self.token, d)
+        if path == "/api/auth/password":
+            return oxygencloud_server.auth_change_password(
+                self.token,
+                current_password=str(d.get("current_password") or ""),
+                new_password=str(d.get("new_password") or ""),
+            )
+        raise RuntimeError(f"Unknown auth endpoint: {path}")
+
+    def _request(self, method: str, path: str, body: dict = None) -> dict:
+        if self.url == "local":
+            st, data = self._local_dispatch(method, path, body)
+        else:
+            try:
+                if method == "GET":
+                    r = requests.get(f"{self.url}{path}", headers=self._headers(), timeout=8)
+                else:
+                    r = requests.post(f"{self.url}{path}", headers=self._headers(), json=(body or {}), timeout=10)
+                st = r.status_code
+                try:
+                    data = r.json()
+                except Exception:
+                    data = {"ok": False, "error": f"Server returned HTTP {st}"}
+            except requests.RequestException as exc:
+                if self._is_loopback_target() and HAS_CLOUD and oxygencloud_server is not None:
+                    st, data = self._local_dispatch(method, path, body)
+                else:
+                    raise RuntimeError(f"Cannot reach OxygenCloud server ({self.url}): {exc}")
+        if not data.get("ok") or st >= 400:
+            raise RuntimeError(data.get("error") or f"Authentication failed ({st})")
+        return data
+
+    def register(self, username: str, password: str, email: str = "", display_name: str = "",
+                 avatar_color: str = "#eb0029") -> dict:
+        data = self._request("POST", "/api/auth/register", {
+            "username": username,
+            "password": password,
+            "email": email,
+            "display_name": display_name,
+            "avatar_color": avatar_color,
+            "device_name": f"{os.uname().nodename if hasattr(os, 'uname') else 'Desktop'} · OxygenMusic",
+        })
+        self.token = data.get("token", "")
+        self.user = data.get("user") or {}
+        return data
+
+    def login(self, identifier: str, password: str) -> dict:
+        data = self._request("POST", "/api/auth/login", {
+            "identifier": identifier,
+            "password": password,
+            "device_name": f"{os.uname().nodename if hasattr(os, 'uname') else 'Desktop'} · OxygenMusic",
+        })
+        self.token = data.get("token", "")
+        self.user = data.get("user") or {}
+        return data
+
+    def me(self) -> dict:
+        data = self._request("GET", "/api/auth/me")
+        self.user = data.get("user") or self.user
+        return data
+
+    def logout(self) -> dict:
+        try:
+            return self._request("POST", "/api/auth/logout", {})
+        except Exception:
+            return {"ok": True}
+
+    def update_profile(self, **fields) -> dict:
+        data = self._request("POST", "/api/auth/profile", fields)
+        if data.get("user"):
+            self.user = data["user"]
+        return data
+
+    def change_password(self, current_password: str, new_password: str) -> dict:
+        return self._request("POST", "/api/auth/password", {
+            "current_password": current_password,
+            "new_password": new_password,
+        })
+
+    def fetch_avatar_bytes(self, user_id: str) -> bytes | None:
+        if not user_id:
+            return None
+        if self.url == "local":
+            res = oxygencloud_server.auth_get_avatar(user_id) if (HAS_CLOUD and oxygencloud_server is not None) else None
+            return res[0] if res else None
+        try:
+            r = requests.get(f"{self.url}/api/auth/avatar/{quote(user_id)}", timeout=6)
+            if r.status_code == 200 and r.content:
+                return r.content
+        except Exception:
+            if self._is_loopback_target() and HAS_CLOUD and oxygencloud_server is not None:
+                res = oxygencloud_server.auth_get_avatar(user_id)
+                return res[0] if res else None
+        return None
+
+    def export(self) -> dict:
+        return {"url": self.url, "token": self.token, "user": self.user}
+
+
+class LiquidToggleSwitch(QAbstractButton):
+    """Smooth animated iOS 27 Liquid Glass pill toggle switch."""
+    def __init__(self, checked: bool = False, parent=None):
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setChecked(bool(checked))
+        self.setFixedSize(50, 28)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pos = 1.0 if checked else 0.0
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(185)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_step)
+        self.toggled.connect(self._animate_to)
+
+    def _on_step(self, v):
+        self._pos = float(v)
+        self.update()
+
+    def _animate_to(self, checked: bool):
+        self._anim.stop()
+        self._anim.setStartValue(float(self._pos))
+        self._anim.setEndValue(1.0 if checked else 0.0)
+        self._anim.start()
+
+    def setChecked(self, checked: bool):
+        super().setChecked(bool(checked))
+        if not self.isVisible():
+            self._pos = 1.0 if checked else 0.0
+            self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+        rad = (h - 2.0) * 0.5
+        rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+        dark = bool(SETTINGS.get("dark", True))
+        t = max(0.0, min(1.0, self._pos))
+
+        off_c = QColor(255, 255, 255, 34) if dark else QColor(28, 34, 48, 38)
+        on_c = accent()
+        track_c = QColor(
+            int(off_c.red() + (on_c.red() - off_c.red()) * t),
+            int(off_c.green() + (on_c.green() - off_c.green()) * t),
+            int(off_c.blue() + (on_c.blue() - off_c.blue()) * t),
+            int(off_c.alpha() + (238 - off_c.alpha()) * t),
+        )
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(track_c)
+        p.drawRoundedRect(rect, rad, rad)
+        draw_glass_bevel_rim(p, rect, rad, is_dark=dark, width=1.2, alpha_mul=0.72)
+
+        knob_d = h - 6.0
+        kx = 3.0 + (w - 6.0 - knob_d) * t
+        krect = QRectF(kx, 3.0, knob_d, knob_d)
+        p.setBrush(QColor(0, 0, 0, 55 if dark else 34))
+        p.drawEllipse(krect.translated(0.0, 1.2))
+        knob_grad = QLinearGradient(krect.topLeft(), krect.bottomRight())
+        knob_grad.setColorAt(0.0, QColor(255, 255, 255, 252))
+        knob_grad.setColorAt(1.0, QColor(232, 238, 248, 245))
+        p.setBrush(knob_grad)
+        p.setPen(QPen(QColor(255, 255, 255, 210), 1.0))
+        p.drawEllipse(krect)
+
+
+def _user_initials(user: dict) -> str:
+    name = (user or {}).get("display_name") or (user or {}).get("username") or ""
+    parts = [p for p in re.split(r"\s+", name.strip()) if p]
+    if len(parts) >= 2:
+        return (parts[0][0] + parts[1][0]).upper()
+    if parts:
+        return parts[0][:2].upper()
+    return "?"
+
+
+def draw_user_avatar_circle(p: QPainter, rect: QRectF, user: dict | None, pm: QPixmap | None,
+                            dark: bool = True, show_badge: bool = True, hovered: bool = False):
+    """Render a circular Liquid Glass avatar photo, radiant initials orb, or guest glyph."""
+    s = float(min(rect.width(), rect.height()))
+    signed_in = bool(user and user.get("username"))
+    clip = QPainterPath()
+    clip.addEllipse(rect)
+    p.save()
+    p.setClipPath(clip)
+    if signed_in and pm is not None and not pm.isNull():
+        sc = pm.scaled(
+            max(1, int(s)), max(1, int(s)),
+            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        sx = max(0, (sc.width() - int(s)) // 2)
+        sy = max(0, (sc.height() - int(s)) // 2)
+        p.drawPixmap(rect, sc, QRectF(sx, sy, s, s))
+    elif signed_in:
+        base = QColor((user or {}).get("avatar_color") or accent().name())
+        if not base.isValid():
+            base = accent()
+        grad = QRadialGradient(rect.center() - QPointF(s * 0.16, s * 0.18), s * 0.72)
+        grad.setColorAt(0.0, base.lighter(135))
+        grad.setColorAt(1.0, base.darker(128))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(grad)
+        p.drawRect(rect)
+        p.setPen(QColor(255, 255, 255, 245))
+        p.setFont(QFont(FONT_FAMILY, max(8, int(s * 0.34)), QFont.Weight.Black))
+        p.drawText(rect, Qt.AlignmentFlag.AlignCenter, _user_initials(user))
+    else:
+        bg = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        if dark:
+            a0, a1 = (54, 24) if hovered else (38, 16)
+            bg.setColorAt(0.0, QColor(255, 255, 255, a0))
+            bg.setColorAt(1.0, QColor(255, 255, 255, a1))
+        else:
+            bg.setColorAt(0.0, QColor(255, 255, 255, 235))
+            bg.setColorAt(1.0, QColor(218, 226, 240, 205))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRect(rect)
+        fg = (accent_light() if hovered else QColor(232, 238, 250, 220)) if dark else (accent() if hovered else QColor(42, 48, 64, 220))
+        p.setBrush(fg)
+        cx, cy = rect.center().x(), rect.center().y()
+        p.drawEllipse(QPointF(cx, cy - s * 0.11), s * 0.16, s * 0.16)
+        p.drawEllipse(QPointF(cx, cy + s * 0.32), s * 0.28, s * 0.22)
+    p.restore()
+    draw_glass_bevel_rim(
+        p, rect, rect.width() * 0.5, is_dark=dark,
+        width=1.7 if hovered else 1.4,
+        alpha_mul=1.0 if hovered else 0.85,
+    )
+    if signed_in and show_badge and s >= 26:
+        bd = max(7.0, min(12.0, s * 0.25))
+        bx, by = rect.right() - bd + 1.0, rect.bottom() - bd + 1.0
+        p.setPen(QPen(QColor(18, 22, 30) if dark else QColor(255, 255, 255), 1.5))
+        p.setBrush(QColor("#16c47f"))
+        p.drawEllipse(QRectF(bx, by, bd, bd))
+
+
+class AccountAvatarView(QWidget):
+    """Circular Liquid Glass user avatar showing uploaded photo, colored initials, or guest silhouette."""
+    def __init__(self, size: int = 44, parent=None):
+        super().__init__(parent)
+        self._sz = int(size)
+        self.setFixedSize(self._sz, self._sz)
+        self.user = None
+        self.pixmap = None
+        self.show_badge = True
+
+    def set_user(self, user: dict | None, pm: QPixmap | None = None):
+        self.user = dict(user) if isinstance(user, dict) else None
+        self.pixmap = pm if (pm is not None and not pm.isNull()) else None
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        s = float(min(self.width(), self.height()))
+        r = QRectF(1.5, 1.5, s - 3.0, s - 3.0)
+        draw_user_avatar_circle(
+            p, r, self.user, self.pixmap,
+            dark=bool(SETTINGS.get("dark", True)), show_badge=self.show_badge,
+        )
+
+
+class AccountHeaderButton(QAbstractButton):
+    """Compact 28x28 Liquid Glass account avatar button next to the Settings gear."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(28, 28)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Sign in to OxygenCloud")
+        self.user = None
+        self.pixmap = None
+
+    def set_user(self, user: dict | None, pm: QPixmap | None = None):
+        self.user = dict(user) if isinstance(user, dict) else None
+        self.pixmap = pm if (pm is not None and not pm.isNull()) else None
+        if self.user and self.user.get("username"):
+            self.setToolTip(f"{self.user.get('display_name') or self.user['username']} (@{self.user['username']}) — Account & Cloud")
+        else:
+            self.setToolTip("Sign in to OxygenCloud Account")
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        s = float(min(self.width(), self.height()))
+        r = QRectF(1.5, 1.5, s - 3.0, s - 3.0)
+        draw_user_avatar_circle(
+            p, r, self.user, self.pixmap,
+            dark=bool(SETTINGS.get("dark", True)), show_badge=True, hovered=self.underMouse(),
+        )
+
+
+class AvatarSwatchButton(QAbstractButton):
+    """Pure QPainter circular accent/avatar swatch orb with white selection check (immune to QSS clipping)."""
+    def __init__(self, hex_color: str, tooltip: str = "", size: int = 34, parent=None):
+        super().__init__(parent)
+        self.hex_color = hex_color
+        self.setCheckable(True)
+        self.setFixedSize(int(size), int(size))
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        if tooltip:
+            self.setToolTip(tooltip)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        s = float(min(self.width(), self.height()))
+        r = QRectF(2.5, 2.5, s - 5.0, s - 5.0)
+        col = QColor(self.hex_color)
+        grad = QRadialGradient(r.center() - QPointF(s * 0.16, s * 0.16), s * 0.65)
+        grad.setColorAt(0.0, col.lighter(128))
+        grad.setColorAt(1.0, col)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(grad)
+        p.drawEllipse(r)
+        if self.isChecked():
+            p.setPen(QPen(QColor(255, 255, 255), 2.4))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(r.adjusted(-1.0, -1.0, 1.0, 1.0))
+            cx, cy = r.center().x(), r.center().y()
+            p.setPen(QPen(QColor(255, 255, 255), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.drawLine(QPointF(cx - s * 0.13, cy + s * 0.01), QPointF(cx - s * 0.03, cy + s * 0.12))
+            p.drawLine(QPointF(cx - s * 0.03, cy + s * 0.12), QPointF(cx + s * 0.15, cy - s * 0.10))
+        elif self.underMouse():
+            p.setPen(QPen(QColor(255, 255, 255, 220), 2.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(r)
+        else:
+            p.setPen(QPen(QColor(255, 255, 255, 115), 1.3))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(r)
+
+
+class RailProfileCard(QAbstractButton):
+    """Fixed-height custom-painted user hero card inside the Settings left rail."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(68)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.user = None
+        self.pixmap = None
+
+    def set_user(self, user: dict | None, pm: QPixmap | None = None):
+        self.user = dict(user) if isinstance(user, dict) else None
+        self.pixmap = pm if (pm is not None and not pm.isNull()) else None
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        w, h = float(self.width()), float(self.height())
+        r = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+        dark = bool(SETTINGS.get("dark", True))
+        hov = self.underMouse()
+
+        bg = QLinearGradient(r.topLeft(), r.bottomRight())
+        if dark:
+            bg.setColorAt(0.0, QColor(255, 255, 255, 36 if hov else 24))
+            bg.setColorAt(1.0, QColor(255, 255, 255, 18 if hov else 11))
+        else:
+            bg.setColorAt(0.0, QColor(255, 255, 255, 225 if hov else 185))
+            bg.setColorAt(1.0, QColor(238, 244, 255, 195 if hov else 155))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(r, 20.0, 20.0)
+        draw_glass_bevel_rim(p, r, 20.0, is_dark=dark, width=1.4, alpha_mul=0.9 if hov else 0.7)
+
+        av_r = QRectF(12.0, (h - 42.0) * 0.5, 42.0, 42.0)
+        draw_user_avatar_circle(p, av_r, self.user, self.pixmap, dark=dark, show_badge=True)
+
+        u = self.user
+        signed_in = bool(u and u.get("username"))
+        name_txt = (u.get("display_name") or u["username"]) if signed_in else "Sign In"
+        sub_txt = f"@{u['username']} · Verified" if signed_in else "OxygenCloud Account"
+
+        tx = 64.0
+        tw = max(20.0, w - tx - 12.0)
+        fg = QColor(246, 250, 255) if dark else QColor(20, 24, 34)
+        p.setPen(fg)
+        fn = QFont(FONT_FAMILY, 10, QFont.Weight.Black)
+        p.setFont(fn)
+        elided_name = QFontMetrics(fn).elidedText(name_txt, Qt.TextElideMode.ElideRight, int(tw))
+        p.drawText(QRectF(tx, 14.0, tw, 22.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_name)
+
+        sub_c = QColor("#8ef3c5" if dark else "#0f7a4e") if signed_in else (QColor(215, 224, 242, 185) if dark else QColor(62, 70, 90, 190))
+        p.setPen(sub_c)
+        fs = QFont(FONT_FAMILY, 8, QFont.Weight.Bold)
+        p.setFont(fs)
+        elided_sub = QFontMetrics(fs).elidedText(sub_txt, Qt.TextElideMode.ElideRight, int(tw))
+        p.drawText(QRectF(tx, 35.0, tw, 18.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_sub)
+
+
+class SettingsGlassCard(QFrame):
+    """Curved translucent iOS 27 Liquid Glass group card with structured setting rows."""
+    def __init__(self, title: str = "", parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._title = title
+        self._rows = 0
+        self._vbox = QVBoxLayout(self)
+        self._vbox.setContentsMargins(16, 14, 16, 14)
+        self._vbox.setSpacing(10)
+        if title:
+            lbl = QLabel(title)
+            lbl.setObjectName("sgCardTitle")
+            self._title_lbl = lbl
+            self._vbox.addWidget(lbl)
+        else:
+            self._title_lbl = None
+        self.restyle()
+
+    def restyle(self):
+        dark = bool(SETTINGS.get("dark", True))
+        if self._title_lbl is not None:
+            col = "rgba(218, 228, 246, 0.78)" if dark else "rgba(44, 52, 72, 0.78)"
+            self._title_lbl.setStyleSheet(
+                f"font-size: 8.6pt; font-weight: 900; letter-spacing: 0.9px; color: {col}; background: transparent; border: none;"
+            )
+        self.update()
+
+    def add_divider(self):
+        line = QFrame()
+        line.setFixedHeight(1)
+        dark = bool(SETTINGS.get("dark", True))
+        c = "rgba(255, 255, 255, 0.08)" if dark else "rgba(20, 26, 42, 0.08)"
+        line.setStyleSheet(f"background: {c}; border: none;")
+        line.setObjectName("sgDivider")
+        self._vbox.addWidget(line)
+        return line
+
+    def add_row(self, title: str, subtitle: str = "", control: QWidget = None, add_divider: bool = True) -> QHBoxLayout:
+        if self._rows > 0 and add_divider:
+            self.add_divider()
+        self._rows += 1
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 2, 0, 2)
+        row.setSpacing(12)
+        txt = QVBoxLayout()
+        txt.setSpacing(2)
+        tl = QLabel(title)
+        tl.setObjectName("sgRowTitle")
+        tl.setWordWrap(True)
+        txt.addWidget(tl)
+        if subtitle:
+            sl = QLabel(subtitle)
+            sl.setObjectName("sgRowSub")
+            sl.setWordWrap(True)
+            txt.addWidget(sl)
+        row.addLayout(txt, 1)
+        if control is not None:
+            row.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._vbox.addLayout(row)
+        return row
+
+    def body_layout(self) -> QVBoxLayout:
+        return self._vbox
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+        if w < 4 or h < 4:
+            return
+        dark = bool(SETTINGS.get("dark", True))
+        rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+        rad = min(22.0, (min(w, h) - 2.0) * 0.45)
+        bg = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        if dark:
+            bg.setColorAt(0.0, QColor(255, 255, 255, 24))
+            bg.setColorAt(1.0, QColor(255, 255, 255, 11))
+        else:
+            bg.setColorAt(0.0, QColor(255, 255, 255, 168))
+            bg.setColorAt(1.0, QColor(242, 246, 255, 138))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(rect, rad, rad)
+        draw_glass_bevel_rim(p, rect, radius=rad, is_dark=dark, width=1.1, alpha_mul=0.52)
+
+
+class SettingsNavButton(QAbstractButton):
+    """Thick-letter Liquid Glass sidebar rail pill with custom-drawn vector category glyphs."""
+    def __init__(self, glyph: str, title: str, parent=None):
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setFixedHeight(42)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.glyph = glyph
+        self.title_text = title
+
+    def _draw_vector_icon(self, p: QPainter, box: QRectF, fg: QColor):
+        p.save()
+        cx, cy = box.center().x(), box.center().y()
+        if self.glyph == "account":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fg)
+            p.drawEllipse(QPointF(cx, cy - 3.2), 3.4, 3.4)
+            p.drawRoundedRect(QRectF(cx - 5.6, cy + 1.4, 11.2, 5.2), 2.6, 2.6)
+        elif self.glyph == "appearance":
+            p.setPen(QPen(fg, 1.7))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(QRectF(cx - 6.5, cy - 6.5, 9.5, 9.5), 3.2, 3.2)
+            p.setBrush(_with_alpha(fg, 120))
+            p.drawRoundedRect(QRectF(cx - 2.0, cy - 2.0, 8.8, 8.8), 3.0, 3.0)
+        elif self.glyph == "visualizer":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fg)
+            heights = (5.5, 11.5, 15.0, 9.5, 6.0)
+            for i, bh in enumerate(heights):
+                bx = cx - 7.5 + i * 3.4
+                p.drawRoundedRect(QRectF(bx, cy - bh * 0.5, 2.2, bh), 1.1, 1.1)
+        elif self.glyph == "equalizer":
+            p.setPen(QPen(fg, 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            for i, ky in enumerate((-2.5, 2.5, -1.0)):
+                lx = cx - 4.8 + i * 4.8
+                p.drawLine(QPointF(lx, cy - 6.2), QPointF(lx, cy + 6.2))
+                p.setBrush(fg)
+                p.drawEllipse(QPointF(lx, cy + ky), 2.1, 2.1)
+        else:  # layout
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fg)
+            for r in range(2):
+                for c in range(2):
+                    p.drawRoundedRect(QRectF(cx - 6.2 + c * 7.2, cy - 6.2 + r * 7.2, 5.4, 5.4), 1.8, 1.8)
+        p.restore()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+        r = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+        rad = min(19.0, (h - 2.0) * 0.48)
+        dark = bool(SETTINGS.get("dark", True))
+        checked = self.isChecked()
+        hov = self.underMouse()
+
+        if checked or hov:
+            ac = accent()
+            bg = QLinearGradient(r.topLeft(), r.bottomRight())
+            if checked:
+                bg.setColorAt(0.0, _with_alpha(ac, 168 if dark else 195))
+                bg.setColorAt(1.0, _with_alpha(ac.lighter(128), 112 if dark else 135))
+            else:
+                bg.setColorAt(0.0, QColor(255, 255, 255, 32 if dark else 190))
+                bg.setColorAt(1.0, QColor(255, 255, 255, 18 if dark else 140))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(bg)
+            p.drawRoundedRect(r, rad, rad)
+            draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.3, alpha_mul=0.88 if checked else 0.55)
+
+        fg = QColor(255, 255, 255, 252) if (checked or dark) else QColor(22, 26, 36, 240)
+        self._draw_vector_icon(p, QRectF(14, 0, 24, h), fg)
+        p.setPen(fg)
+        p.setFont(QFont(FONT_FAMILY, 10, QFont.Weight.Black))
+        p.drawText(QRectF(44, 0, w - 54, h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self.title_text)
+
+
+class ThemePreviewCard(QAbstractButton):
+    """Visual Dark Glass vs Light Frost selector preview card."""
+    def __init__(self, title: str, subtitle: str, preview_dark: bool, parent=None):
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setFixedHeight(106)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.title_text = title
+        self.sub_text = subtitle
+        self.preview_dark = preview_dark
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+        r = QRectF(2.0, 2.0, w - 4.0, h - 4.0)
+        rad = 20.0
+        app_dark = bool(SETTINGS.get("dark", True))
+        sel = self.isChecked()
+        hov = self.underMouse()
+
+        # Card glass body
+        bg = QLinearGradient(r.topLeft(), r.bottomRight())
+        if self.preview_dark:
+            bg.setColorAt(0.0, QColor(22, 26, 40, 232))
+            bg.setColorAt(1.0, QColor(44, 24, 38, 224))
+        else:
+            bg.setColorAt(0.0, QColor(246, 249, 255, 242))
+            bg.setColorAt(1.0, QColor(222, 232, 248, 235))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(r, rad, rad)
+
+        # Miniature glass player mockup inside preview
+        mini = QRectF(14, 14, w - 28, 44)
+        p.setBrush(QColor(255, 255, 255, 26 if self.preview_dark else 190))
+        p.drawRoundedRect(mini, 12.0, 12.0)
+        draw_glass_bevel_rim(p, mini, 12.0, is_dark=self.preview_dark, width=1.0, alpha_mul=0.65)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(accent())
+        p.drawEllipse(QRectF(mini.left() + 8, mini.top() + 8, 28, 28))
+        bar_c = QColor(255, 255, 255, 195 if self.preview_dark else 160) if self.preview_dark else QColor(28, 34, 48, 170)
+        p.setBrush(bar_c)
+        p.drawRoundedRect(QRectF(mini.left() + 44, mini.top() + 11, mini.width() * 0.46, 8), 4.0, 4.0)
+        bar_c2 = QColor(255, 255, 255, 95) if self.preview_dark else QColor(28, 34, 48, 75)
+        p.setBrush(bar_c2)
+        p.drawRoundedRect(QRectF(mini.left() + 44, mini.top() + 24, mini.width() * 0.30, 6), 3.0, 3.0)
+
+        # Label + active ring
+        fg = QColor(248, 250, 255) if self.preview_dark else QColor(20, 24, 34)
+        sub_fg = QColor(210, 218, 235, 185) if self.preview_dark else QColor(62, 70, 90, 190)
+        p.setPen(fg)
+        p.setFont(QFont(FONT_FAMILY, 10, QFont.Weight.Black))
+        p.drawText(QRectF(16, 62, w - 56, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.title_text)
+        p.setPen(sub_fg)
+        p.setFont(QFont(FONT_FAMILY, 8, QFont.Weight.Bold))
+        p.drawText(QRectF(16, 80, w - 56, 18), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.sub_text)
+
+        # Check badge circle top-right
+        cr = QRectF(w - 34, 68, 22, 22)
+        if sel:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(accent())
+            p.drawEllipse(cr)
+            p.setPen(QPen(QColor(255, 255, 255), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.drawLine(QPointF(cr.left() + 6, cr.center().y()), QPointF(cr.center().x() - 1, cr.bottom() - 6))
+            p.drawLine(QPointF(cr.center().x() - 1, cr.bottom() - 6), QPointF(cr.right() - 5, cr.top() + 6))
+        else:
+            p.setPen(QPen(QColor(255, 255, 255, 95) if self.preview_dark else QColor(30, 36, 52, 85), 1.6))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(cr)
+
+        if sel:
+            p.setPen(QPen(accent_light() if app_dark else accent(), 2.6))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(r, rad, rad)
+        else:
+            draw_glass_bevel_rim(p, r, rad, is_dark=self.preview_dark, width=1.4, alpha_mul=0.95 if hov else 0.72)
+
+
+class LiquidGlassDialog(QDialog):
+    """Shared base class giving Settings & Auth dialogs live AmbientBackdrop Liquid Glass refraction."""
+    def __init__(self, win, title: str, width: int, height: int):
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle(title)
+        self.resize(width, height)
+        self.backdrop = AmbientBackdrop(self)
+        self.backdrop.lower()
+        self._sync_backdrop()
+
+    def _sync_backdrop(self):
+        dark = bool(SETTINGS.get("dark", True))
+        self.backdrop.is_dark = dark
+        src_bd = getattr(self.win, "backdrop", None) if self.win is not None else None
+        if src_bd is not None and getattr(src_bd, "cover_pm", None) is not None and SETTINGS.get("dynamic_color", True):
+            self.backdrop.set_cover(src_bd.cover_pm)
+        else:
+            self.backdrop._cache_key = None
+        self.backdrop.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "backdrop"):
+            self.backdrop.setGeometry(self.rect())
+
+    def _dialog_qss(self) -> str:
+        dark = bool(SETTINGS.get("dark", True))
+        fg = "#f4f7fc" if dark else "#171b26"
+        sub = "rgba(218, 226, 244, 0.80)" if dark else "rgba(56, 64, 84, 0.84)"
+        inp_bg = "rgba(255, 255, 255, 0.11)" if dark else "rgba(255, 255, 255, 0.86)"
+        inp_bd = "rgba(255, 255, 255, 0.24)" if dark else "rgba(255, 255, 255, 0.96)"
+        sec_bg = "rgba(255, 255, 255, 0.12)" if dark else "rgba(255, 255, 255, 0.78)"
+        sec_hov = "rgba(255, 255, 255, 0.22)" if dark else "rgba(255, 255, 255, 0.96)"
+        ac_hex = accent().name()
+        ac_lt = accent_light().name()
+        return f"""
+            QDialog {{ background: transparent; color: {fg}; }}
+            QLabel {{ background: transparent; color: {fg}; font-weight: 800; }}
+            QLabel#sgRowTitle {{ font-size: 10.2pt; font-weight: 900; color: {fg}; }}
+            QLabel#sgRowSub {{ font-size: 8.5pt; font-weight: 700; color: {sub}; }}
+            QLineEdit {{
+                background: {inp_bg}; color: {fg};
+                selection-background-color: {ac_hex}; selection-color: #ffffff;
+                border: 1.4px solid {inp_bd}; border-radius: 17px;
+                padding: 7px 14px; font-size: 9.8pt; font-weight: 800; min-height: 22px;
+            }}
+            QLineEdit:focus {{ border: 1.8px solid {ac_lt if dark else ac_hex}; }}
+            QSlider::groove:horizontal {{
+                background: {"rgba(255,255,255,0.16)" if dark else "rgba(24,30,46,0.16)"};
+                height: 6px; border-radius: 3px;
+            }}
+            QSlider::sub-page:horizontal {{
+                background: {ac_lt if dark else ac_hex}; border-radius: 3px;
+            }}
+            QSlider::handle:horizontal {{
+                background: #ffffff; border: 1.5px solid {ac_hex};
+                width: 16px; height: 16px; margin: -6px 0; border-radius: 9px;
+            }}
+            QSlider::groove:vertical {{
+                background: {"rgba(255,255,255,0.15)" if dark else "rgba(24,30,46,0.15)"};
+                width: 6px; border-radius: 3px;
+            }}
+            QSlider::sub-page:vertical {{
+                background: {"rgba(255,255,255,0.10)" if dark else "rgba(24,30,46,0.10)"};
+                border-radius: 3px;
+            }}
+            QSlider::add-page:vertical {{
+                background: {ac_lt if dark else ac_hex}; border-radius: 3px;
+            }}
+            QSlider::handle:vertical {{
+                background: #ffffff; border: 1.6px solid {ac_hex};
+                height: 14px; width: 16px; margin: 0 -6px; border-radius: 8px;
+            }}
+            QComboBox, QFontComboBox {{
+                background: {inp_bg}; color: {fg};
+                border: 1.4px solid {inp_bd}; border-radius: 16px;
+                padding: 5px 14px; font-size: 9.4pt; font-weight: 800; min-height: 22px;
+            }}
+            QComboBox::drop-down, QFontComboBox::drop-down {{ border: none; width: 24px; }}
+            QComboBox QAbstractItemView, QFontComboBox QAbstractItemView {{
+                background: {"rgba(20, 24, 34, 0.97)" if dark else "rgba(248, 250, 255, 0.98)"};
+                color: {fg}; border: 1.2px solid {inp_bd}; border-radius: 14px; padding: 4px;
+                selection-background-color: {ac_hex}; selection-color: #ffffff;
+            }}
+            QPushButton {{
+                background: {sec_bg}; color: {fg};
+                border: 1.4px solid {inp_bd}; border-radius: 16px;
+                padding: 6px 16px; font-size: 9.4pt; font-weight: 900; min-height: 22px;
+            }}
+            QPushButton:hover {{ background: {sec_hov}; border-color: rgba(255, 255, 255, 0.65); }}
+            QPushButton:disabled {{ opacity: 0.55; }}
+            QPushButton#primaryGlassBtn {{
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {ac_hex}, stop:1 {ac_lt});
+                color: #ffffff; border: 1.4px solid rgba(255, 255, 255, 0.42);
+                border-radius: 16px; padding: 7px 20px; font-size: 9.8pt; font-weight: 900;
+            }}
+            QPushButton#primaryGlassBtn:hover {{ border-color: #ffffff; }}
+            QPushButton#dangerGlassBtn {{
+                background: rgba(235, 38, 66, 0.20); color: {"#ff8a9b" if dark else "#b8142c"};
+                border: 1.4px solid rgba(235, 68, 92, 0.48); border-radius: 16px;
+                padding: 6px 16px; font-weight: 900;
+            }}
+            QPushButton#dangerGlassBtn:hover {{ background: rgba(235, 38, 66, 0.34); color: #ffffff; }}
+        """
+
+
+class ChangePasswordDialog(LiquidGlassDialog):
+    """Verified Password Rotation Dialog for signed-in OxygenCloud accounts."""
+    def __init__(self, win, client: AuthClient):
+        super().__init__(win, "Change Password", 420, 320)
+        self.setMinimumSize(400, 300)
+        self.client = client
+        self.setStyleSheet(self._dialog_qss())
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 16)
+        panel = FrostedGlassFrame(radius=26.0, is_dark=bool(SETTINGS.get("dark", True)))
+        pv = QVBoxLayout(panel)
+        pv.setContentsMargins(20, 18, 20, 18)
+        pv.setSpacing(10)
+
+        t = QLabel("Update Password")
+        t.setStyleSheet("font-size: 14pt; font-weight: 900;")
+        pv.addWidget(t)
+        s = QLabel("Changing your password revokes other signed-in devices.")
+        s.setObjectName("sgRowSub")
+        s.setWordWrap(True)
+        pv.addWidget(s)
+
+        self.ed_cur = QLineEdit()
+        self.ed_cur.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_cur.setPlaceholderText("Current password")
+        self.ed_new = QLineEdit()
+        self.ed_new.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_new.setPlaceholderText("New password (min 6 characters)")
+        self.ed_rep = QLineEdit()
+        self.ed_rep.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_rep.setPlaceholderText("Confirm new password")
+        for ed in (self.ed_cur, self.ed_new, self.ed_rep):
+            pv.addWidget(ed)
+
+        self.err_lbl = QLabel("")
+        self.err_lbl.setWordWrap(True)
+        self.err_lbl.setStyleSheet("color: #ff6b7d; font-size: 8.8pt; font-weight: 800;")
+        self.err_lbl.hide()
+        pv.addWidget(self.err_lbl)
+        pv.addStretch(1)
+
+        btns = QHBoxLayout()
+        btn_cancel = QPushButton("Cancel")
+        btn_cancel.clicked.connect(self.reject)
+        self.btn_save = QPushButton("Update Password")
+        self.btn_save.setObjectName("primaryGlassBtn")
+        self.btn_save.clicked.connect(self._submit)
+        btns.addWidget(btn_cancel)
+        btns.addStretch(1)
+        btns.addWidget(self.btn_save)
+        pv.addLayout(btns)
+        root.addWidget(panel)
+
+    def _submit(self):
+        cur, nw, rp = self.ed_cur.text(), self.ed_new.text(), self.ed_rep.text()
+        if not cur:
+            self._err("Enter your current password.")
+            return
+        if len(nw) < 6:
+            self._err("New password must be at least 6 characters.")
+            return
+        if nw != rp:
+            self._err("New passwords do not match.")
+            return
+        self.err_lbl.hide()
+        self.btn_save.setEnabled(False)
+        self.btn_save.setText("Updating…")
+        self.win.run_api(
+            lambda: self.client.change_password(cur, nw),
+            self._on_ok,
+            self._on_err,
+        )
+
+    def _err(self, msg: str):
+        self.err_lbl.setText(msg)
+        self.err_lbl.show()
+
+    def _on_ok(self, _res):
+        self.win.toast("Password updated across OxygenCloud")
+        self.accept()
+
+    def _on_err(self, msg: str):
+        self.btn_save.setEnabled(True)
+        self.btn_save.setText("Update Password")
+        self._err(msg)
+
+
+class AuthDialog(LiquidGlassDialog):
+    """Real Cryptographic Sign-In & Registration Dialog for OxygenCloud Accounts."""
+    def __init__(self, win, mode: str = "login"):
+        is_reg_init = (mode == "register")
+        super().__init__(win, "OxygenCloud Account", 490, 685 if is_reg_init else 545)
+        self.setMinimumSize(440, 500)
+        self.mode = mode if mode in ("login", "register") else "login"
+        self.selected_color = SETTINGS.get("accent", "#eb0029")
+        self.setStyleSheet(self._dialog_qss())
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 16)
+        panel = FrostedGlassFrame(radius=28.0, is_dark=bool(SETTINGS.get("dark", True)))
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(22, 20, 22, 18)
+        lay.setSpacing(12)
+
+        # Header hero
+        top = QHBoxLayout()
+        top.setSpacing(12)
+        self.avatar_preview = AccountAvatarView(50)
+        self.avatar_preview.set_user({"display_name": "OX", "username": "ox", "avatar_color": self.selected_color} if self.mode == "register" else None)
+        self.avatar_preview.show_badge = False
+        top.addWidget(self.avatar_preview)
+        ht = QVBoxLayout()
+        ht.setSpacing(2)
+        self.hdr_title = QLabel("Sign In to OxygenMusic")
+        self.hdr_title.setStyleSheet("font-size: 15.5pt; font-weight: 900; letter-spacing: -0.3px;")
+        self.hdr_sub = QLabel("PBKDF2-SHA256 verified personal account & cloud sync")
+        self.hdr_sub.setObjectName("sgRowSub")
+        ht.addWidget(self.hdr_title)
+        ht.addWidget(self.hdr_sub)
+        top.addLayout(ht, 1)
+        lay.addLayout(top)
+
+        self.mode_chips = ChipBar([("Sign In", "login"), ("Create Account", "register")])
+        self.mode_chips.select(self.mode, emit=False)
+        self.mode_chips.restyle()
+        self.mode_chips.changed.connect(self._set_mode)
+        lay.addWidget(self.mode_chips)
+
+        # Scrollable Form Stage
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet(SCROLL_QSS + "QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
+        scroll.viewport().setStyleSheet("background: transparent;")
+        form_wrap = QWidget()
+        form_wrap.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        fw_lay = QVBoxLayout(form_wrap)
+        fw_lay.setContentsMargins(0, 0, 2, 0)
+        fw_lay.setSpacing(10)
+
+        card = SettingsGlassCard()
+        v = card.body_layout()
+        v.setSpacing(8)
+
+        self.ed_user = QLineEdit()
+        self.ed_user.setPlaceholderText("Username or email")
+        self.ed_user.textChanged.connect(self._update_preview)
+        v.addWidget(self._field_label("USERNAME OR EMAIL", "lbl_user"))
+        v.addWidget(self.ed_user)
+
+        self.reg_box = QWidget()
+        rv = QVBoxLayout(self.reg_box)
+        rv.setContentsMargins(0, 2, 0, 2)
+        rv.setSpacing(7)
+        rv.addWidget(self._field_label("DISPLAY NAME"))
+        self.ed_display = QLineEdit()
+        self.ed_display.setPlaceholderText("e.g. Chetham")
+        self.ed_display.textChanged.connect(self._update_preview)
+        rv.addWidget(self.ed_display)
+        rv.addWidget(self._field_label("EMAIL (OPTIONAL · RECOVERY & SIGN-IN)"))
+        self.ed_email = QLineEdit()
+        self.ed_email.setPlaceholderText("you@example.com")
+        rv.addWidget(self.ed_email)
+        v.addWidget(self.reg_box)
+
+        v.addWidget(self._field_label("PASSWORD"))
+        pw_row = QHBoxLayout()
+        pw_row.setSpacing(8)
+        self.ed_pw = QLineEdit()
+        self.ed_pw.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_pw.setPlaceholderText("Enter password (min 6 chars)")
+        self.ed_pw.textChanged.connect(self._update_strength)
+        self.ed_pw.returnPressed.connect(self.submit)
+        self.btn_eye = QPushButton("Show")
+        self.btn_eye.setFixedSize(68, 36)
+        self.btn_eye.setCheckable(True)
+        self.btn_eye.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_eye.toggled.connect(self._toggle_pw_vis)
+        pw_row.addWidget(self.ed_pw, 1)
+        pw_row.addWidget(self.btn_eye)
+        v.addLayout(pw_row)
+
+        self.reg_pw2_box = QWidget()
+        rpw2 = QVBoxLayout(self.reg_pw2_box)
+        rpw2.setContentsMargins(0, 2, 0, 2)
+        rpw2.setSpacing(7)
+        self.strength_bar = QFrame()
+        self.strength_bar.setFixedHeight(6)
+        self.strength_bar.setStyleSheet("background: rgba(255,255,255,0.14); border-radius: 3px;")
+        self.strength_lbl = QLabel("Strength: Enter at least 6 characters")
+        self.strength_lbl.setObjectName("sgRowSub")
+        rpw2.addWidget(self.strength_bar)
+        rpw2.addWidget(self.strength_lbl)
+        rpw2.addWidget(self._field_label("CONFIRM PASSWORD"))
+        self.ed_pw2 = QLineEdit()
+        self.ed_pw2.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_pw2.setPlaceholderText("Re-enter password")
+        self.ed_pw2.returnPressed.connect(self.submit)
+        rpw2.addWidget(self.ed_pw2)
+
+        rpw2.addWidget(self._field_label("AVATAR TINT"))
+        sw = QHBoxLayout()
+        sw.setSpacing(10)
+        self._swatches = []
+        for name, hexv in ACCENT_PRESETS:
+            b = AvatarSwatchButton(hexv, tooltip=name, size=28)
+            b.clicked.connect(lambda _=False, h=hexv: self._pick_color(h))
+            sw.addWidget(b)
+            self._swatches.append((b, hexv))
+        sw.addStretch(1)
+        rpw2.addLayout(sw)
+        v.addWidget(self.reg_pw2_box)
+
+        # Collapsible OxygenCloud Server Endpoint selector
+        self.btn_srv_toggle = QPushButton("Server: Local OxygenCloud ▾")
+        self.btn_srv_toggle.setFlat(True)
+        self.btn_srv_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_srv_toggle.setStyleSheet("QPushButton { background: transparent; border: none; text-align: left; padding: 2px 0; font-size: 8.6pt; font-weight: 800; opacity: 0.85; min-height: 0; }")
+        self.btn_srv_toggle.clicked.connect(self._toggle_srv_row)
+        v.addWidget(self.btn_srv_toggle)
+
+        self.ed_server = QLineEdit()
+        default_url = (SETTINGS.get("auth") or {}).get("url") or self.win.default_auth_url()
+        self.ed_server.setText("" if default_url == "local" else default_url)
+        self.ed_server.setPlaceholderText(self.win.cloud_base_url() or "http://127.0.0.1:8765 (blank = built-in cloud)")
+        self.ed_server.hide()
+        v.addWidget(self.ed_server)
+
+        fw_lay.addWidget(card)
+        fw_lay.addStretch(1)
+        scroll.setWidget(form_wrap)
+        lay.addWidget(scroll, 1)
+
+        self.err_lbl = QLabel("")
+        self.err_lbl.setWordWrap(True)
+        self.err_lbl.setStyleSheet(
+            "background: rgba(235, 38, 66, 0.22); border: 1.2px solid rgba(255, 92, 118, 0.55); "
+            "border-radius: 14px; padding: 8px 12px; color: #ff94a3; font-size: 9pt; font-weight: 900;"
+        )
+        self.err_lbl.hide()
+        lay.addWidget(self.err_lbl)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(10)
+        btn_cancel = QPushButton("Cancel")
+        btn_cancel.clicked.connect(self.reject)
+        self.btn_submit = QPushButton("Sign In")
+        self.btn_submit.setObjectName("primaryGlassBtn")
+        self.btn_submit.clicked.connect(self.submit)
+        btns.addWidget(btn_cancel)
+        btns.addStretch(1)
+        btns.addWidget(self.btn_submit)
+        lay.addLayout(btns)
+
+        root.addWidget(panel)
+        self._pick_color(self.selected_color)
+        self._set_mode(self.mode)
+        self.ed_user.setFocus()
+
+    def _field_label(self, text: str, obj_name: str = "") -> QLabel:
+        lbl = QLabel(text)
+        if obj_name:
+            lbl.setObjectName(obj_name)
+        dark = bool(SETTINGS.get("dark", True))
+        lbl.setStyleSheet(
+            f"font-size: 7.8pt; font-weight: 900; letter-spacing: 0.7px; "
+            f"color: {'rgba(218, 226, 244, 0.72)' if dark else 'rgba(54, 62, 84, 0.76)'};"
+        )
+        setattr(self, f"_{obj_name}", lbl) if obj_name else None
+        return lbl
+
+    def _toggle_srv_row(self):
+        vis = not self.ed_server.isVisible()
+        self.ed_server.setVisible(vis)
+        self.btn_srv_toggle.setText("Server: Local OxygenCloud ▴" if vis else "Server: Local OxygenCloud ▾")
+
+    def _toggle_pw_vis(self, checked: bool):
+        mode = QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+        self.ed_pw.setEchoMode(mode)
+        self.ed_pw2.setEchoMode(mode)
+        self.btn_eye.setText("Hide" if checked else "Show")
+
+    def _pick_color(self, hexv: str):
+        self.selected_color = hexv
+        for b, h in self._swatches:
+            b.setChecked(h.lower() == hexv.lower())
+            b.update()
+        self._update_preview()
+
+    def _update_preview(self):
+        if self.mode == "register":
+            name = self.ed_display.text().strip() or self.ed_user.text().strip() or "New User"
+            self.avatar_preview.set_user({"display_name": name, "username": name, "avatar_color": self.selected_color})
+        else:
+            self.avatar_preview.set_user(None)
+
+    def _update_strength(self):
+        pw = self.ed_pw.text()
+        if not pw:
+            self.strength_bar.setStyleSheet("background: rgba(255,255,255,0.14); border-radius: 3px;")
+            self.strength_lbl.setText("Strength: Enter at least 6 characters")
+            return
+        score = 0
+        if len(pw) >= 6:
+            score += 1
+        if len(pw) >= 10:
+            score += 1
+        if any(c.isdigit() for c in pw) and any(c.isalpha() for c in pw):
+            score += 1
+        if any(not c.isalnum() for c in pw):
+            score += 1
+        if score <= 1:
+            col, txt = "#eb0029", "Strength: Weak — try 8+ chars with numbers"
+        elif score == 2:
+            col, txt = "#ff9f0a", "Strength: Fair — add symbols or capitals"
+        else:
+            col, txt = "#16c47f", "Strength: Strong PBKDF2 protection"
+        self.strength_bar.setStyleSheet(f"background: {col}; border-radius: 3px;")
+        self.strength_lbl.setText(txt)
+
+    def _set_mode(self, mode: str):
+        self.mode = mode
+        is_reg = (mode == "register")
+        self.reg_box.setVisible(is_reg)
+        self.reg_pw2_box.setVisible(is_reg)
+        self.err_lbl.hide()
+        if hasattr(self, "_lbl_user"):
+            self._lbl_user.setText("USERNAME (3–28 CHARS)" if is_reg else "USERNAME OR EMAIL")
+        self.ed_user.setPlaceholderText("e.g. chetham" if is_reg else "Username or email")
+        self.hdr_title.setText("Create OxygenCloud Account" if is_reg else "Sign In to OxygenMusic")
+        self.btn_submit.setText("Create Account" if is_reg else "Sign In")
+        self.resize(self.width(), 685 if is_reg else 545)
+        self._update_preview()
+
+    def _show_err(self, msg: str):
+        self.err_lbl.setText(msg)
+        self.err_lbl.show()
+
+    def submit(self):
+        ident = self.ed_user.text().strip()
+        pw = self.ed_pw.text()
+        srv_url = self.ed_server.text().strip() or self.win.default_auth_url()
+        if not ident or not pw:
+            self._show_err("Please enter your username/email and password.")
+            return
+        if self.mode == "register":
+            if len(pw) < 6:
+                self._show_err("Password must be at least 6 characters.")
+                return
+            if pw != self.ed_pw2.text():
+                self._show_err("Passwords do not match.")
+                return
+            email = self.ed_email.text().strip()
+            dname = self.ed_display.text().strip() or ident
+        self.err_lbl.hide()
+        self.btn_submit.setEnabled(False)
+        self.btn_submit.setText("Signing in…" if self.mode == "login" else "Creating…")
+
+        client = AuthClient(srv_url)
+
+        def _work():
+            if self.mode == "register":
+                return client.register(ident, pw, email=email, display_name=dname, avatar_color=self.selected_color)
+            return client.login(ident, pw)
+
+        self.win.run_api(_work, lambda res: self._on_ok(client, res), self._on_err)
+
+    def _on_ok(self, client: AuthClient, res: dict):
+        self.win.set_auth_session(
+            user=res.get("user"),
+            token=res.get("token", ""),
+            url=client.url,
+            synced_settings=res.get("synced_settings"),
+            stats=res.get("stats"),
+            announce=f"Signed in as {(res.get('user') or {}).get('display_name') or 'User'}",
+        )
+        self.accept()
+
+    def _on_err(self, msg: str):
+        self.btn_submit.setEnabled(True)
+        self.btn_submit.setText("Create Account" if self.mode == "register" else "Sign In")
+        self._show_err(msg or "Authentication failed")
+
+
+class CustomizeDialog(LiquidGlassDialog):
+    """iOS 27 / macOS Tahoe Liquid Glass Settings: Account, Appearance, Visualizer, Equalizer & Layout."""
     VIZ_STYLES = [
         ("Mist + Thick Bars (Modern)", "aurora"),
         ("Waves", "wave"),
@@ -4377,170 +5562,535 @@ class CustomizeDialog(QDialog):
     ]
     VIZ_COLORS = [("Music sync (beats & art)", "sync"), ("Theme accent", "accent"), ("Rainbow", "rainbow"), ("White / mono", "mono")]
     LAYOUT_ITEMS = [
-        ("show_sidebar", "Offline library sidebar"),
-        ("show_search", "Search bar"),
-        ("show_center_cover", "Album cover in the center"),
-        ("show_visualizer", "Visualizer bars"),
-        ("show_progress", "Progress bar and time"),
-        ("show_title", "Track title (bottom left)"),
-        ("show_volume", "Volume control (bottom right)"),
-        ("show_queue", "Play queue panel (Ctrl+J)"),
+        ("show_sidebar", "Offline library sidebar", "Collapsible Left Navigation & Library pane"),
+        ("show_search", "Home search & discover bar", "Quick search bar across local, cloud, and online tracks"),
+        ("show_center_cover", "Center album artwork", "Glowing vinyl/glass artwork above lyrics & waves"),
+        ("show_visualizer", "Live 120 Hz visualizer", "Thick audio-reactive silk spectrum waves"),
+        ("show_progress", "Playback progress & time", "Seek scrubber and elapsed/duration timestamps"),
+        ("show_title", "Now Playing track title", "Track title and artist readout in the bottom bar"),
+        ("show_volume", "Volume slider control", "Master volume mute toggle and capsule slider"),
+        ("show_queue", "Up Next play queue (Ctrl+J)", "Right-side live queue and lyrics drawer"),
+    ]
+    SECTIONS = [
+        ("account",    "account",    "Account & Cloud", "Sign in, profile avatar, cloud sync & security"),
+        ("appearance", "appearance", "Appearance",      "Theme mode, accent color, font & glass optics"),
+        ("visualizer", "visualizer", "Visualizer",      "Spectrum style, motion color mode & sensitivity"),
+        ("equalizer",  "equalizer",  "Equalizer",       "10-band studio frequency shaping & presets"),
+        ("layout",     "layout",     "Layout & Audio",  "Workspace panels, playbar controls & audio quality"),
     ]
 
-    def __init__(self, win):
-        super().__init__(win)
-        self.win = win
-        self.setWindowTitle("Customize OxygenMusic")
-        self.resize(600, 560)
+    def __init__(self, win, section: str = ""):
+        super().__init__(win, "OxygenMusic Settings", 820, 610)
+        self.setMinimumSize(720, 520)
+        self._cards = []
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(18, 16, 18, 14)
-        lay.setSpacing(12)
-        self.tabs = QTabWidget()
-        self.tabs.addTab(self._tab_appearance(), "Appearance")
-        self.tabs.addTab(self._tab_visualizer(), "Visualizer")
-        self.tabs.addTab(self._tab_equalizer(), "Equalizer")
-        self.tabs.addTab(self._tab_layout(), "Layout")
-        lay.addWidget(self.tabs, 1)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(0)
 
-        row = QHBoxLayout()
-        btn_reset = QPushButton("Reset everything")
-        btn_done = QPushButton("Done")
-        btn_done.setDefault(True)
-        btn_reset.clicked.connect(self.reset_all)
-        btn_done.clicked.connect(self.accept)
-        row.addWidget(btn_reset)
-        row.addStretch(1)
-        row.addWidget(btn_done)
-        lay.addLayout(row)
+        shell = QHBoxLayout()
+        shell.setSpacing(14)
 
-    # ---------- helpers ----------
-    def _page(self):
+        # ---- Left Liquid Glass Navigation Sidebar ----
+        dark = bool(SETTINGS.get("dark", True))
+        self.nav_glass = FrostedGlassFrame(radius=28.0, is_dark=dark)
+        self.nav_glass.setFixedWidth(238)
+        nv = QVBoxLayout(self.nav_glass)
+        nv.setContentsMargins(14, 16, 14, 14)
+        nv.setSpacing(8)
+
+        # User Profile Hero Card inside Settings Rail
+        self.rail_profile_card = RailProfileCard()
+        self.rail_profile_card.clicked.connect(lambda: self.select_section("account"))
+        nv.addWidget(self.rail_profile_card)
+
+        nv.addSpacing(4)
+        self._nav_buttons = {}
+        for key, glyph, title, _desc in self.SECTIONS:
+            btn = SettingsNavButton(glyph, title)
+            btn.clicked.connect(lambda _=False, k=key: self.select_section(k))
+            nv.addWidget(btn)
+            self._nav_buttons[key] = btn
+
+        nv.addStretch(1)
+        self.btn_reset_all = QPushButton("Reset Defaults")
+        self.btn_reset_all.clicked.connect(self.reset_all)
+        nv.addWidget(self.btn_reset_all)
+        shell.addWidget(self.nav_glass)
+
+        # ---- Right Liquid Glass Content Stage ----
+        self.detail_glass = FrostedGlassFrame(radius=28.0, is_dark=dark)
+        dv = QVBoxLayout(self.detail_glass)
+        dv.setContentsMargins(20, 18, 20, 16)
+        dv.setSpacing(12)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(12)
+        ht_col = QVBoxLayout()
+        ht_col.setSpacing(2)
+        self.page_title = QLabel("Account & Cloud")
+        self.page_title.setStyleSheet("font-size: 17pt; font-weight: 900; letter-spacing: -0.4px;")
+        self.page_sub = QLabel("Manage your profile, cloud sync and servers")
+        self.page_sub.setObjectName("sgRowSub")
+        ht_col.addWidget(self.page_title)
+        ht_col.addWidget(self.page_sub)
+        hdr.addLayout(ht_col, 1)
+
+        self.btn_done = QPushButton("Done")
+        self.btn_done.setObjectName("primaryGlassBtn")
+        self.btn_done.setDefault(True)
+        self.btn_done.clicked.connect(self.accept)
+        hdr.addWidget(self.btn_done)
+        dv.addLayout(hdr)
+
+        self.stack = QStackedWidget()
+        self.stack.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._section_index = {}
+        builders = {
+            "account": self._tab_account,
+            "appearance": self._tab_appearance,
+            "visualizer": self._tab_visualizer,
+            "equalizer": self._tab_equalizer,
+            "layout": self._tab_layout,
+        }
+        for idx, (key, _g, _t, _d) in enumerate(self.SECTIONS):
+            self._section_index[key] = idx
+            sc = QScrollArea()
+            sc.setWidgetResizable(True)
+            sc.setFrameShape(QFrame.Shape.NoFrame)
+            sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            sc.setStyleSheet(SCROLL_QSS + "QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
+            sc.viewport().setStyleSheet("background: transparent;")
+            sc.setWidget(builders[key]())
+            self.stack.addWidget(sc)
+
+        dv.addWidget(self.stack, 1)
+        shell.addWidget(self.detail_glass, 1)
+        root.addLayout(shell)
+
+        self.restyle()
+        self.refresh_account_panel()
+        self.select_section(section if section in self._section_index else "appearance")
+
+    # ---------- Helpers & Re-theming ----------
+    def _scroll_page(self):
         page = QWidget()
+        page.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         v = QVBoxLayout(page)
-        v.setContentsMargins(18, 16, 18, 14)
+        v.setContentsMargins(2, 2, 8, 8)
         v.setSpacing(12)
         return page, v
 
-    @staticmethod
-    def _heading(text):
-        lbl = QLabel(text)
-        lbl.setStyleSheet("font-weight: 600; font-size: 10pt;")
-        return lbl
+    def _register_card(self, card: SettingsGlassCard) -> SettingsGlassCard:
+        self._cards.append(card)
+        return card
+
+    def select_section(self, key: str):
+        if key not in self._section_index:
+            return
+        idx = self._section_index[key]
+        self.stack.setCurrentIndex(idx)
+        for k, btn in self._nav_buttons.items():
+            btn.setChecked(k == key)
+            btn.update()
+        _, _, title, desc = self.SECTIONS[idx]
+        self.page_title.setText(title)
+        self.page_sub.setText(desc)
+
+    def restyle(self):
+        dark = bool(SETTINGS.get("dark", True))
+        self._sync_backdrop()
+        self.setStyleSheet(self._dialog_qss())
+        for frame in (self.nav_glass, self.detail_glass):
+            frame.is_dark = dark
+            frame._glass_cache = None
+            frame.update()
+        self.rail_profile_card.update()
+        for c in self._cards:
+            c.restyle()
+        self._update_accent_rings()
+        self._update_theme_cards()
+        if hasattr(self, "eq_deck_box"):
+            fg = "#f4f7fc" if dark else "#171b26"
+            bay_bg = "rgba(0, 0, 0, 0.22)" if dark else "rgba(255, 255, 255, 0.62)"
+            bay_bd = "rgba(255, 255, 255, 0.14)" if dark else "rgba(255, 255, 255, 0.88)"
+            self.eq_deck_box.setStyleSheet(
+                f"QFrame#eqDeckBox {{ background: {bay_bg}; border: 1.2px solid {bay_bd}; border-radius: 18px; }} "
+                f"QFrame#eqDeckBox QLabel {{ color: {fg}; border: none; background: transparent; }}"
+            )
+        for b in self._nav_buttons.values():
+            b.update()
 
     def set_setting(self, key, value, appearance=False, visual=False):
         SETTINGS[key] = value
         save_settings()
         if appearance:
             self.win.apply_appearance()
+            self.restyle()
         if visual:
             self.win.apply_visualizer_settings()
 
-    # ---------- Appearance ----------
-    def _tab_appearance(self):
-        page, v = self._page()
-        self.cb_dark = QCheckBox("Dark mode   (Ctrl+T)")
-        self.cb_dark.setChecked(self.win.is_dark_mode)
-        self.cb_dark.toggled.connect(self.win.set_dark_mode)
-        v.addWidget(self.cb_dark)
+    # ---------- Account & Cloud Section ----------
+    def _tab_account(self):
+        page, v = self._scroll_page()
 
-        v.addWidget(self._heading("Accent color"))
+        # State A: Signed Out Card
+        self.acct_logged_out_wrap = QWidget()
+        lo = QVBoxLayout(self.acct_logged_out_wrap)
+        lo.setContentsMargins(0, 0, 0, 0)
+        lo.setSpacing(12)
+
+        hero = self._register_card(SettingsGlassCard("OXYGENCLOUD ACCOUNT"))
+        hv = hero.body_layout()
+        row = QHBoxLayout()
+        row.setSpacing(14)
+        row.addWidget(AccountAvatarView(62))
+        col = QVBoxLayout()
+        col.setSpacing(4)
+        t = QLabel("Sign in for Verified Profile & Cloud Sync")
+        t.setStyleSheet("font-size: 13pt; font-weight: 900;")
+        t.setWordWrap(True)
+        s = QLabel("Authenticate with salted PBKDF2-SHA256 credentials, back up themes & equalizer settings, upload an avatar, and connect seamlessly with OxygenCloud.")
+        s.setObjectName("sgRowSub")
+        s.setWordWrap(True)
+        col.addWidget(t)
+        col.addWidget(s)
+        row.addLayout(col, 1)
+        hv.addLayout(row)
+
+        cta_row = QHBoxLayout()
+        cta_row.setSpacing(10)
+        btn_si = QPushButton("Sign In")
+        btn_si.setObjectName("primaryGlassBtn")
+        btn_si.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_si.clicked.connect(lambda: self.win.open_auth_dialog("login"))
+        btn_su = QPushButton("Create Account")
+        btn_su.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_su.clicked.connect(lambda: self.win.open_auth_dialog("register"))
+        cta_row.addWidget(btn_si)
+        cta_row.addWidget(btn_su)
+        cta_row.addStretch(1)
+        hv.addLayout(cta_row)
+        lo.addWidget(hero)
+        v.addWidget(self.acct_logged_out_wrap)
+
+        # State B: Signed In Views
+        self.acct_logged_in_wrap = QWidget()
+        li = QVBoxLayout(self.acct_logged_in_wrap)
+        li.setContentsMargins(0, 0, 0, 0)
+        li.setSpacing(12)
+
+        prof = self._register_card(SettingsGlassCard("PROFILE & IDENTITY"))
+        pv = prof.body_layout()
+        top_p = QHBoxLayout()
+        top_p.setSpacing(14)
+        self.acct_big_avatar = AccountAvatarView(68)
+        top_p.addWidget(self.acct_big_avatar)
+        pinfo = QVBoxLayout()
+        pinfo.setSpacing(3)
+        self.acct_title_lbl = QLabel("User")
+        self.acct_title_lbl.setStyleSheet("font-size: 14pt; font-weight: 900;")
+        self.acct_meta_lbl = QLabel("@user · Verified Session")
+        self.acct_meta_lbl.setObjectName("sgRowSub")
+        av_btns = QHBoxLayout()
+        av_btns.setSpacing(8)
+        btn_up_av = QPushButton("Upload Photo…")
+        btn_up_av.clicked.connect(self._upload_avatar)
+        self.btn_clear_av = QPushButton("Remove Photo")
+        self.btn_clear_av.clicked.connect(self._clear_avatar)
+        av_btns.addWidget(btn_up_av)
+        av_btns.addWidget(self.btn_clear_av)
+        av_btns.addStretch(1)
+        pinfo.addWidget(self.acct_title_lbl)
+        pinfo.addWidget(self.acct_meta_lbl)
+        pinfo.addLayout(av_btns)
+        top_p.addLayout(pinfo, 1)
+        pv.addLayout(top_p)
+
+        prof.add_divider()
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(8)
+        grid.addWidget(QLabel("Display Name"), 0, 0)
+        self.ed_prof_name = QLineEdit()
+        self.ed_prof_name.setPlaceholderText("Your display name")
+        grid.addWidget(self.ed_prof_name, 0, 1)
+        grid.addWidget(QLabel("Email Address"), 1, 0)
+        self.ed_prof_email = QLineEdit()
+        self.ed_prof_email.setPlaceholderText("Optional email")
+        grid.addWidget(self.ed_prof_email, 1, 1)
+        pv.addLayout(grid)
+
+        save_r = QHBoxLayout()
+        self.btn_save_prof = QPushButton("Save Profile Changes")
+        self.btn_save_prof.setObjectName("primaryGlassBtn")
+        self.btn_save_prof.clicked.connect(self._save_profile)
+        save_r.addStretch(1)
+        save_r.addWidget(self.btn_save_prof)
+        pv.addLayout(save_r)
+        li.addWidget(prof)
+
+        sync_card = self._register_card(SettingsGlassCard("CLOUD SYNC & SECURITY"))
+        self.acct_sync_sub = QLabel("")
+        self.acct_sync_sub.setObjectName("sgRowSub")
+        sync_row_btns = QWidget()
+        sbh = QHBoxLayout(sync_row_btns)
+        sbh.setContentsMargins(0, 0, 0, 0)
+        sbh.setSpacing(8)
+        btn_push = QPushButton("Backup Settings")
+        btn_push.clicked.connect(lambda: self.win.sync_settings_to_cloud(silent=False))
+        btn_pull = QPushButton("Restore")
+        btn_pull.clicked.connect(self.win.restore_settings_from_cloud)
+        sbh.addWidget(btn_push)
+        sbh.addWidget(btn_pull)
+        sync_card.add_row("Preferences Cloud Sync", "Backup dark mode, accent, equalizer & layout settings", sync_row_btns, add_divider=False)
+
+        btn_chpw = QPushButton("Change Password…")
+        btn_chpw.clicked.connect(self._open_change_pw)
+        sync_card.add_row("Account Security", "PBKDF2-SHA256 verified credentials & session rotation", btn_chpw)
+
+        btn_out = QPushButton("Sign Out")
+        btn_out.setObjectName("dangerGlassBtn")
+        btn_out.clicked.connect(self._sign_out)
+        sync_card.add_row("Active Session", "Revoke current device bearer token on OxygenCloud", btn_out)
+        li.addWidget(sync_card)
+        v.addWidget(self.acct_logged_in_wrap)
+
+        # Shared Server Card (always visible)
+        srv_card = self._register_card(SettingsGlassCard("OXYGENCLOUD & MEDIA SERVERS"))
+        self.srv_status_lbl = QPushButton("Manage Servers…")
+        self.srv_status_lbl.clicked.connect(self.win.open_server_dialog)
+        srv_card.add_row("Local Cloud & External Libraries", self._server_summary_text(), self.srv_status_lbl, add_divider=False)
+        v.addWidget(srv_card)
+
+        v.addStretch(1)
+        return page
+
+    def _server_summary_text(self) -> str:
+        srv = getattr(self.win, "cloud_server", None)
+        ext = self.win.client.url if getattr(self.win, "client", None) else "Offline"
+        cloud = ", ".join(srv.urls()[:2]) if srv else "Local DB mode"
+        return f"OxygenCloud: {cloud}  ·  Library source: {ext}"
+
+    def refresh_account_panel(self):
+        user = getattr(self.win, "auth_user", None)
+        pm = getattr(self.win, "auth_avatar_pm", None)
+        signed_in = bool(user and user.get("username"))
+        self.rail_profile_card.set_user(user, pm)
+
+        self.acct_logged_in_wrap.setVisible(signed_in)
+        self.acct_logged_out_wrap.setVisible(not signed_in)
+        if signed_in:
+            self.acct_big_avatar.set_user(user, pm)
+            self.acct_title_lbl.setText(user.get("display_name") or user.get("username"))
+            stats = getattr(self.win, "auth_stats", None) or {}
+            url = (SETTINGS.get("auth") or {}).get("url") or "local"
+            self.acct_meta_lbl.setText(
+                f"@{user['username']}  ·  {url}  ·  {stats.get('tracks', 0)} cloud tracks"
+            )
+            self.ed_prof_name.setText(user.get("display_name") or "")
+            self.ed_prof_email.setText(user.get("email") or "")
+            self.btn_clear_av.setVisible(bool(user.get("has_avatar")))
+
+    def _upload_avatar(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose Profile Photo", str(Path.home()),
+            "Images (*.png *.jpg *.jpeg *.webp)",
+        )
+        if not path:
+            return
+        try:
+            raw = Path(path).read_bytes()
+            if len(raw) > 2 * 1024 * 1024:
+                self.win.toast("Image must be under 2 MB")
+                return
+            b64 = base64.b64encode(raw).decode("ascii")
+        except Exception as exc:
+            self.win.toast(f"Could not read image: {exc}")
+            return
+        client = self.win.make_auth_client()
+        self.win.run_api(
+            lambda: client.update_profile(avatar_b64=b64),
+            lambda res: self.win.set_auth_session(res.get("user"), client.token, client.url, announce="Profile photo updated"),
+        )
+
+    def _clear_avatar(self):
+        client = self.win.make_auth_client()
+        self.win.run_api(
+            lambda: client.update_profile(clear_avatar=True),
+            lambda res: self.win.set_auth_session(res.get("user"), client.token, client.url, announce="Profile photo removed"),
+        )
+
+    def _save_profile(self):
+        dname = self.ed_prof_name.text().strip()
+        email = self.ed_prof_email.text().strip()
+        if not dname:
+            self.win.toast("Display name cannot be empty")
+            return
+        client = self.win.make_auth_client()
+        self.win.run_api(
+            lambda: client.update_profile(display_name=dname, email=email),
+            lambda res: self.win.set_auth_session(res.get("user"), client.token, client.url, announce="Profile saved"),
+        )
+
+    def _open_change_pw(self):
+        ChangePasswordDialog(self.win, self.win.make_auth_client()).exec()
+
+    def _sign_out(self):
+        self.win.logout_account()
+        self.refresh_account_panel()
+
+    # ---------- Appearance Section ----------
+    def _tab_appearance(self):
+        page, v = self._scroll_page()
+
+        theme_card = self._register_card(SettingsGlassCard("APPEARANCE MODE"))
+        tv = theme_card.body_layout()
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        self.card_dark = ThemePreviewCard("Dark Liquid Glass", "Deep spatial aurora  (Ctrl+T)", True)
+        self.card_light = ThemePreviewCard("Light Frosted Glass", "Bright studio ice crystal", False)
+        self.card_dark.clicked.connect(lambda: self._choose_dark(True))
+        self.card_light.clicked.connect(lambda: self._choose_dark(False))
+        row.addWidget(self.card_dark, 1)
+        row.addWidget(self.card_light, 1)
+        tv.addLayout(row)
+        v.addWidget(theme_card)
+
+        acc_card = self._register_card(SettingsGlassCard("ACCENT COLOR"))
+        av = acc_card.body_layout()
         sw = QHBoxLayout()
-        sw.setSpacing(8)
+        sw.setSpacing(10)
+        self._accent_btns = []
         for name, hexv in ACCENT_PRESETS:
-            b = QPushButton()
-            b.setFixedSize(30, 30)
-            b.setToolTip(name)
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setStyleSheet(f"QPushButton {{ background: {hexv}; border: 2px solid rgba(255,255,255,0.35); "
-                            f"border-radius: 15px; padding: 0; }} QPushButton:hover {{ border: 2px solid #ffffff; }}")
+            b = AvatarSwatchButton(hexv, tooltip=name, size=34)
             b.clicked.connect(lambda _=False, h=hexv: self.set_setting("accent", h, appearance=True))
             sw.addWidget(b)
+            self._accent_btns.append((b, hexv))
         btn_custom = QPushButton("Custom…")
         btn_custom.clicked.connect(self.pick_custom_accent)
-        sw.addWidget(btn_custom)
         sw.addStretch(1)
-        v.addLayout(sw)
+        sw.addWidget(btn_custom)
+        av.addLayout(sw)
+        v.addWidget(acc_card)
 
-        v.addWidget(self._heading("Font"))
-        fr = QHBoxLayout()
+        fx_card = self._register_card(SettingsGlassCard("TYPOGRAPHY & OPTICS"))
+        fr_wrap = QWidget()
+        fr = QHBoxLayout(fr_wrap)
+        fr.setContentsMargins(0, 0, 0, 0)
+        fr.setSpacing(8)
         self.font_box = QFontComboBox()
+        self.font_box.setMinimumWidth(190)
         if SETTINGS["font"]:
             self.font_box.setCurrentFont(QFont(SETTINGS["font"]))
         self.font_box.currentFontChanged.connect(lambda f: self.set_setting("font", f.family(), appearance=True))
-        btn_font_default = QPushButton("Default")
-        btn_font_default.clicked.connect(lambda: self.set_setting("font", "", appearance=True))
+        btn_font_def = QPushButton("Default")
+        btn_font_def.clicked.connect(lambda: self.set_setting("font", "", appearance=True))
         fr.addWidget(self.font_box, 1)
-        fr.addWidget(btn_font_default)
-        v.addLayout(fr)
+        fr.addWidget(btn_font_def)
+        fx_card.add_row("Interface Font", "Bold rounded display typography", fr_wrap, add_divider=False)
 
-        self.cb_dot = QCheckBox("Glowing dot mouse pointer  (follows the accent color)")
-        self.cb_dot.setChecked(SETTINGS["dot_cursor"])
-        self.cb_dot.toggled.connect(lambda c: (self.set_setting("dot_cursor", bool(c)), self.win.update_dot_cursor(force=True)))
-        v.addWidget(self.cb_dot)
-        self.cb_white = QCheckBox("White play button  (Spotify style)")
-        self.cb_white.setChecked(SETTINGS["play_white"])
-        self.cb_white.toggled.connect(lambda c: (
+        self.sw_dyn = LiquidToggleSwitch(SETTINGS["dynamic_color"])
+        self.sw_dyn.toggled.connect(lambda c: (self.set_setting("dynamic_color", bool(c)), self.win.refresh_dynamic_color(), self._sync_backdrop()))
+        fx_card.add_row("Album Art Ambient Glow", "Extract live artwork tint across Liquid Glass", self.sw_dyn)
+
+        self.sw_white = LiquidToggleSwitch(SETTINGS["play_white"])
+        self.sw_white.toggled.connect(lambda c: (
             self.set_setting("play_white", bool(c)),
             self.win.btn_play.update(),
             hasattr(self.win, "np_btn_play") and self.win.np_btn_play.update(),
         ))
-        v.addWidget(self.cb_white)
-        self.cb_dyn = QCheckBox("Colors from the album art  (backdrop, headers, cover glow)")
-        self.cb_dyn.setChecked(SETTINGS["dynamic_color"])
-        self.cb_dyn.toggled.connect(lambda c: (self.set_setting("dynamic_color", bool(c)), self.win.refresh_dynamic_color()))
-        v.addWidget(self.cb_dyn)
+        fx_card.add_row("Pearl Play Button", "High-contrast white play orb instead of accent fill", self.sw_white)
 
-        v.addWidget(self._heading("Glass effects"))
+        self.sw_dot = LiquidToggleSwitch(SETTINGS["dot_cursor"])
+        self.sw_dot.toggled.connect(lambda c: (self.set_setting("dot_cursor", bool(c)), self.win.update_dot_cursor(force=True)))
+        fx_card.add_row("Motion-Blur Accent Pointer", "High-speed streak pointer trail following cursor", self.sw_dot)
+
         self.combo_fx = QComboBox()
-        for label, key in (("Smooth animations  (full)", "full"),
-                           ("Balanced  (30 fps)", "balanced"),
-                           ("Static  (minimal animations)", "off")):
+        for label, key in (("Full 60/120 Hz Glass", "full"),
+                           ("Balanced (30 fps)", "balanced"),
+                           ("Static Minimal", "off")):
             self.combo_fx.addItem(label, key)
         self.combo_fx.setCurrentIndex(max(0, self.combo_fx.findData(SETTINGS["glass_fx"])))
         self.combo_fx.currentIndexChanged.connect(
             lambda _: (self.set_setting("glass_fx", self.combo_fx.currentData()), self.win.apply_backdrop_animation()))
-        v.addWidget(self.combo_fx)
+        fx_card.add_row("Glass Motion Cadence", "Animation frame cadence for optical surfaces", self.combo_fx)
+
+        v.addWidget(fx_card)
         v.addStretch(1)
         return page
+
+    def _choose_dark(self, dark: bool):
+        self.win.set_dark_mode(bool(dark))
+        self.restyle()
+
+    def _update_theme_cards(self):
+        if hasattr(self, "card_dark"):
+            dark = bool(SETTINGS.get("dark", True))
+            self.card_dark.setChecked(dark)
+            self.card_light.setChecked(not dark)
+            self.card_dark.update()
+            self.card_light.update()
+
+    def _update_accent_rings(self):
+        if not hasattr(self, "_accent_btns"):
+            return
+        cur = str(SETTINGS.get("accent", "#eb0029")).lower()
+        for b, h in self._accent_btns:
+            b.setChecked(h.lower() == cur)
+            b.update()
 
     def pick_custom_accent(self):
         c = QColorDialog.getColor(QColor(SETTINGS["accent"]), self, "Pick an accent color")
         if c.isValid():
             self.set_setting("accent", c.name(), appearance=True)
 
-    # ---------- Visualizer ----------
+    # ---------- Visualizer Section ----------
     def _tab_visualizer(self):
-        page, v = self._page()
-        v.addWidget(self._heading("Style"))
+        page, v = self._scroll_page()
+
+        card = self._register_card(SettingsGlassCard("SPECTRUM & COLORS"))
+        self.sw_viz_show = LiquidToggleSwitch(SETTINGS["show_visualizer"])
+        self.sw_viz_show.toggled.connect(lambda c: self.set_layout("show_visualizer", c))
+        card.add_row("Show Visualizer Layer", "Render 120 Hz audio spectrum behind album artwork", self.sw_viz_show, add_divider=False)
+
         self.combo_viz = QComboBox()
         for label, key in self.VIZ_STYLES:
             self.combo_viz.addItem(label, key)
         self.combo_viz.setCurrentIndex(max(0, self.combo_viz.findData(SETTINGS["viz_style"])))
         self.combo_viz.currentIndexChanged.connect(
             lambda _: self.set_setting("viz_style", self.combo_viz.currentData(), visual=True))
-        v.addWidget(self.combo_viz)
+        card.add_row("Waveform Style", "Choose aurora mist, thick bars, silk waves, or peaks", self.combo_viz)
 
-        v.addWidget(self._heading("Colors"))
         self.combo_vcol = QComboBox()
         for label, key in self.VIZ_COLORS:
             self.combo_vcol.addItem(label, key)
         self.combo_vcol.setCurrentIndex(max(0, self.combo_vcol.findData(SETTINGS["viz_color"])))
         self.combo_vcol.currentIndexChanged.connect(
             lambda _: self.set_setting("viz_color", self.combo_vcol.currentData(), visual=True))
-        v.addWidget(self.combo_vcol)
+        card.add_row("Color Palette", "Sync spectrum hue to artwork, theme accent, or rainbow", self.combo_vcol)
+        v.addWidget(card)
 
-        v.addWidget(self._heading("Sensitivity"))
+        gain_card = self._register_card(SettingsGlassCard("SENSITIVITY"))
+        gv = gain_card.body_layout()
         srow = QHBoxLayout()
+        srow.setSpacing(12)
         self.sl_gain = QSlider(Qt.Orientation.Horizontal)
         self.sl_gain.setRange(50, 150)
         self.sl_gain.setValue(int(round(SETTINGS["viz_gain"] * 100)))
         self.lbl_gain = QLabel(f"{self.sl_gain.value()}%")
-        self.lbl_gain.setFixedWidth(46)
+        self.lbl_gain.setFixedWidth(52)
+        self.lbl_gain.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_gain.setStyleSheet("font-size: 11pt; font-weight: 900;")
         self.sl_gain.valueChanged.connect(self._on_gain)
         srow.addWidget(self.sl_gain, 1)
         srow.addWidget(self.lbl_gain)
-        v.addLayout(srow)
+        gv.addLayout(srow)
+        sub_g = QLabel("Boost or tame bar excursion height across bass and treble peaks.")
+        sub_g.setObjectName("sgRowSub")
+        gv.addWidget(sub_g)
+        v.addWidget(gain_card)
+
         v.addStretch(1)
         return page
 
@@ -4548,64 +6098,68 @@ class CustomizeDialog(QDialog):
         self.lbl_gain.setText(f"{val}%")
         self.set_setting("viz_gain", val / 100.0, visual=True)
 
-    # ---------- Equalizer ----------
+    # ---------- Equalizer Section ----------
     def _tab_equalizer(self):
-        page, v = self._page()
-        top = QHBoxLayout()
-        self.cb_eq = QCheckBox("Equalizer on")
-        self.cb_eq.setChecked(SETTINGS["eq_on"])
-        self.cb_eq.toggled.connect(self.on_eq_toggled)
+        page, v = self._scroll_page()
+
+        top_card = self._register_card(SettingsGlassCard("STUDIO EQUALIZER"))
+        self.sw_eq = LiquidToggleSwitch(SETTINGS["eq_on"])
+        self.sw_eq.toggled.connect(self.on_eq_toggled)
+        top_card.add_row("Enable 10-Band Equalizer", "ffmpeg real-time EQ processing without losing playback position", self.sw_eq, add_divider=False)
+
+        pr_wrap = QWidget()
+        prh = QHBoxLayout(pr_wrap)
+        prh.setContentsMargins(0, 0, 0, 0)
+        prh.setSpacing(8)
         self.combo_preset = QComboBox()
         for name in EQ_PRESETS:
             self.combo_preset.addItem(name)
         self.combo_preset.addItem("Custom")
         self.combo_preset.setCurrentIndex(max(0, self.combo_preset.findText(SETTINGS["eq_preset"])))
         self.combo_preset.currentTextChanged.connect(self.on_preset)
-        top.addWidget(self.cb_eq)
-        top.addStretch(1)
-        top.addWidget(QLabel("Preset"))
-        top.addWidget(self.combo_preset)
-        v.addLayout(top)
+        btn_flat = QPushButton("Reset Flat")
+        btn_flat.clicked.connect(lambda: self.combo_preset.setCurrentText("Flat"))
+        prh.addWidget(self.combo_preset)
+        prh.addWidget(btn_flat)
+        top_card.add_row("EQ Preset", "Instant sonic curves tailored for Phonk, Bass, Vocal & Rock", pr_wrap)
+        v.addWidget(top_card)
 
-        bands = QHBoxLayout()
+        deck_card = self._register_card(SettingsGlassCard("FREQUENCY BANDS (dB)"))
+        dv = deck_card.body_layout()
+        self.eq_deck_box = QFrame()
+        self.eq_deck_box.setObjectName("eqDeckBox")
+        bands = QHBoxLayout(self.eq_deck_box)
+        bands.setContentsMargins(12, 14, 12, 12)
         bands.setSpacing(6)
         self.eq_sliders, self.eq_value_labels = [], []
         for i, name in enumerate(EQ_BAND_LABELS):
             col = QVBoxLayout()
-            col.setSpacing(4)
+            col.setSpacing(6)
             val = QLabel("0")
             val.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-            val.setStyleSheet("font-size: 8.5pt;")
+            val.setStyleSheet("font-size: 8.6pt; font-weight: 900; background: transparent;")
             sl = QSlider(Qt.Orientation.Vertical)
             sl.setRange(-12, 12)
-            sl.setMinimumHeight(180)
+            sl.setMinimumHeight(165)
             sl.valueChanged.connect(lambda value, i=i: self.on_eq_slider(i, value))
             lab = QLabel(name)
             lab.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-            lab.setStyleSheet("font-size: 8.5pt;")
+            lab.setStyleSheet("font-size: 8.4pt; font-weight: 800; background: transparent; opacity: 0.78;")
             col.addWidget(val)
             col.addWidget(sl, 1, Qt.AlignmentFlag.AlignHCenter)
             col.addWidget(lab)
             bands.addLayout(col, 1)
             self.eq_sliders.append(sl)
             self.eq_value_labels.append(val)
-        v.addLayout(bands, 1)
+        dv.addWidget(self.eq_deck_box)
         self._sync_sliders()
 
-        foot = QHBoxLayout()
         self.eq_status_lbl = QLabel(self.win.eq_status)
-        self.eq_status_lbl.setStyleSheet("font-size: 9pt;")
-        btn_flat = QPushButton("Reset to flat")
-        btn_flat.clicked.connect(lambda: self.combo_preset.setCurrentText("Flat"))
-        foot.addWidget(self.eq_status_lbl, 1)
-        foot.addWidget(btn_flat)
-        v.addLayout(foot)
+        self.eq_status_lbl.setObjectName("sgRowSub")
+        dv.addWidget(self.eq_status_lbl)
+        v.addWidget(deck_card)
 
-        note = QLabel("The equalizer re-processes the playing song with ffmpeg and swaps it in without losing your place, "
-                      "so a change is heard after a short moment (about a second or two). Requires ffmpeg.")
-        note.setWordWrap(True)
-        note.setStyleSheet("font-size: 8.5pt; color: rgba(150, 155, 165, 0.95);")
-        v.addWidget(note)
+        v.addStretch(1)
         return page
 
     def _sync_sliders(self):
@@ -4632,7 +6186,7 @@ class CustomizeDialog(QDialog):
         save_settings()
         self._sync_sliders()
         if not SETTINGS["eq_on"] and text != "Flat":
-            self.cb_eq.setChecked(True)        # triggers the apply
+            self.sw_eq.setChecked(True)
         else:
             self.win.request_eq_apply()
 
@@ -4646,35 +6200,69 @@ class CustomizeDialog(QDialog):
         self.combo_preset.blockSignals(False)
         save_settings()
         if not SETTINGS["eq_on"]:
-            self.cb_eq.setChecked(True)
+            self.sw_eq.setChecked(True)
         else:
             self.win.request_eq_apply()
 
-    # ---------- Layout ----------
+    # ---------- Layout & Audio Section ----------
     def _tab_layout(self):
-        page, v = self._page()
-        v.addWidget(self._heading("Show or hide parts of the window"))
+        page, v = self._scroll_page()
+
+        audio_card = self._register_card(SettingsGlassCard("DOWNLOAD & AUDIO FORMAT"))
+        self.combo_dl_fmt = QComboBox()
+        for lbl, key, _ext, _q in DL_FORMATS:
+            self.combo_dl_fmt.addItem(lbl, key)
+        self.combo_dl_fmt.setCurrentIndex(max(0, self.combo_dl_fmt.findData(SETTINGS.get("dl_format", "mp3_320"))))
+        self.combo_dl_fmt.currentIndexChanged.connect(self._on_dl_fmt_changed)
+        audio_card.add_row("Default Download Format", "Codec & bitrate used when saving tracks for offline play", self.combo_dl_fmt, add_divider=False)
+        v.addWidget(audio_card)
+
+        card = self._register_card(SettingsGlassCard("WORKSPACE PANELS"))
         self.layout_checks = {}
-        for key, label in self.LAYOUT_ITEMS:
-            cb = QCheckBox(label)
+        for idx, (key, label, sub) in enumerate(self.LAYOUT_ITEMS):
             checked = self.win.sidebar_container.is_open() if key == "show_sidebar" else bool(SETTINGS[key])
-            cb.setChecked(checked)
-            cb.toggled.connect(lambda c, k=key: self.set_layout(k, c))
-            v.addWidget(cb)
-            self.layout_checks[key] = cb
-        btn = QPushButton("Show everything")
-        btn.clicked.connect(self.show_everything)
-        v.addWidget(btn, 0, Qt.AlignmentFlag.AlignLeft)
+            sw = LiquidToggleSwitch(checked)
+            sw.toggled.connect(lambda c, k=key: self.set_layout(k, c))
+            card.add_row(label, sub, sw, add_divider=(idx > 0))
+            self.layout_checks[key] = sw
+
+        foot = QHBoxLayout()
+        btn_all = QPushButton("Show Everything")
+        btn_all.clicked.connect(self.show_everything)
+        foot.addStretch(1)
+        foot.addWidget(btn_all)
+        card.body_layout().addLayout(foot)
+        v.addWidget(card)
+
         v.addStretch(1)
         return page
+
+    def _on_dl_fmt_changed(self):
+        fmt = self.combo_dl_fmt.currentData()
+        self.set_setting("dl_format", fmt)
+        if hasattr(self.win, "page_home") and hasattr(self.win.page_home, "fmt_combo"):
+            fc = self.win.page_home.fmt_combo
+            idx = fc.findData(fmt)
+            if idx >= 0:
+                fc.blockSignals(True)
+                fc.setCurrentIndex(idx)
+                fc.blockSignals(False)
 
     def set_layout(self, key, checked):
         SETTINGS[key] = bool(checked)
         save_settings()
+        if key == "show_visualizer" and hasattr(self, "sw_viz_show"):
+            self.sw_viz_show.blockSignals(True)
+            self.sw_viz_show.setChecked(bool(checked))
+            self.sw_viz_show.blockSignals(False)
+        if key in self.layout_checks and self.layout_checks[key].isChecked() != bool(checked):
+            self.layout_checks[key].blockSignals(True)
+            self.layout_checks[key].setChecked(bool(checked))
+            self.layout_checks[key].blockSignals(False)
         self.win.apply_layout_settings()
 
     def show_everything(self):
-        for key, _ in self.LAYOUT_ITEMS:
+        for key, _, _ in self.LAYOUT_ITEMS:
             self.layout_checks[key].setChecked(True)
 
     def reset_all(self):
@@ -4684,9 +6272,11 @@ class CustomizeDialog(QDialog):
         if ask != QMessageBox.StandardButton.Yes:
             return
         keep_server = SETTINGS.get("server") or {}
+        keep_auth = SETTINGS.get("auth") or {}
         SETTINGS.clear()
         SETTINGS.update(json.loads(json.dumps(DEFAULT_SETTINGS)))
         SETTINGS["server"] = keep_server
+        SETTINGS["auth"] = keep_auth
         save_settings()
         self.win.apply_everything()
         self.accept()
@@ -5920,23 +7510,12 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         v.setContentsMargins(24, 14, 24, 26)
         v.setSpacing(14)
 
-        # ---- Top iOS 27 Glass Bar: Greeting + Spotify Filter Pills + Server ----
+        # ---- Top iOS 27 Glass Bar: Greeting + Action Pills + Filter Pills ----
         top_row = QHBoxLayout()
-        top_row.setSpacing(12)
+        top_row.setSpacing(10)
         self.greeting = page_title_label("Good evening")
-        self.greeting.setStyleSheet("font-size: 23pt; font-weight: 900; letter-spacing: -0.6px; background: transparent;")
+        self.greeting.setStyleSheet("font-size: 22pt; font-weight: 900; letter-spacing: -0.6px; background: transparent;")
         top_row.addWidget(self.greeting)
-        top_row.addSpacing(6)
-        self.filter_chips = ChipBar([
-            ("All", "all"),
-            ("Playlists", "playlists"),
-            ("Artists", "artists"),
-            ("Singers", "singers"),
-            ("Songs", "songs"),
-        ])
-        self.filter_chips.setFixedWidth(410)
-        self.filter_chips.changed.connect(self._apply_filter)
-        top_row.addWidget(self.filter_chips)
         top_row.addStretch(1)
         self.btn_hero_play = QPushButton("▶  Play Offline Mix")
         self.btn_hero_play.setFixedHeight(36)
@@ -5946,9 +7525,29 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         self.btn_hero_server.setFixedHeight(36)
         self.btn_hero_server.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_hero_server.clicked.connect(win.open_server_dialog)
+        self.btn_hero_account = QPushButton("Sign In")
+        self.btn_hero_account.setFixedHeight(36)
+        self.btn_hero_account.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_hero_account.clicked.connect(win.open_account_or_settings)
         top_row.addWidget(self.btn_hero_play)
         top_row.addWidget(self.btn_hero_server)
+        top_row.addWidget(self.btn_hero_account)
         v.addLayout(top_row)
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(10)
+        self.filter_chips = ChipBar([
+            ("All", "all"),
+            ("Playlists", "playlists"),
+            ("Artists", "artists"),
+            ("Singers", "singers"),
+            ("Songs", "songs"),
+        ])
+        self.filter_chips.setFixedWidth(410)
+        self.filter_chips.changed.connect(self._apply_filter)
+        filter_row.addWidget(self.filter_chips)
+        filter_row.addStretch(1)
+        v.addLayout(filter_row)
 
         # ---- Integrated Free Music Search & Format Bar (Liquid Glass) ----
         self.toolbar_card = QFrame()
@@ -5970,6 +7569,8 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         self.search_edit.returnPressed.connect(self.run_search)
         self.fmt_combo = QComboBox()
         self.fmt_combo.setFixedHeight(36)
+        self.fmt_combo.setMinimumWidth(140)
+        self.fmt_combo.setMaximumWidth(200)
         for lbl, key, _ext, _q in DL_FORMATS:
             self.fmt_combo.addItem(lbl, key)
         idx = max(0, self.fmt_combo.findData(SETTINGS.get("dl_format", "mp3_320")))
@@ -6327,6 +7928,32 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         self.btn_play_sel.setStyleSheet(pearl_qss)
         self.btn_hero_server.setStyleSheet(sec_qss)
         self.btn_dl_sel.setStyleSheet(sec_qss)
+        self.update_account_pill(getattr(self.win, "auth_user", None))
+
+    def update_account_pill(self, user: dict | None):
+        dark = bool(SETTINGS.get("dark", True))
+        if user and user.get("username"):
+            name = user.get("display_name") or user["username"]
+            short = (name[:16] + "…") if len(name) > 17 else name
+            self.btn_hero_account.setText(f"●  {short}")
+            self.btn_hero_account.setToolTip(f"Signed in as @{user['username']} — Open Account & Settings")
+            fg = "#8ef3c5" if dark else "#0f7a4e"
+            self.btn_hero_account.setStyleSheet(
+                f"QPushButton {{ background: rgba(22, 196, 127, 0.16); color: {fg}; "
+                f"border: 1.3px solid rgba(52, 232, 158, 0.48); border-radius: 17px; padding: 6px 15px; font-weight: 900; }} "
+                f"QPushButton:hover {{ background: rgba(22, 196, 127, 0.26); border-color: rgba(52, 232, 158, 0.78); }}"
+            )
+        else:
+            self.btn_hero_account.setText("Sign In")
+            self.btn_hero_account.setToolTip("Sign in or create an OxygenCloud account")
+            fg = "#ffffff" if dark else "#1d1d1f"
+            bg = "rgba(255, 255, 255, 0.10)" if dark else "rgba(255, 255, 255, 0.72)"
+            bd = "rgba(255, 255, 255, 0.22)" if dark else "rgba(255, 255, 255, 0.90)"
+            self.btn_hero_account.setStyleSheet(
+                f"QPushButton {{ background: {bg}; color: {fg}; border: 1.2px solid {bd}; "
+                f"border-radius: 17px; padding: 6px 15px; font-weight: 900; }} "
+                f"QPushButton:hover {{ background: {'rgba(255,255,255,0.22)' if dark else 'rgba(255,255,255,0.92)'}; }}"
+            )
 
 
 
@@ -7959,7 +9586,7 @@ class BrandLogoLabel(QWidget):
         f_light.setPointSizeF(pt)
         need = QFontMetrics(f_bold).horizontalAdvance(p1) + QFontMetrics(f_light).horizontalAdvance(p2)
         if need > avail:
-            pt = max(10.5, pt * (avail / float(max(1, need))))
+            pt = max(8.8, pt * (avail / float(max(1, need))) * 0.97)
             f_bold.setPointSizeF(pt)
             f_light.setPointSizeF(pt)
 
@@ -9937,8 +11564,10 @@ class OxygenMusic(QMainWindow):
         self.is_dark_mode = bool(SETTINGS.get("dark", True))
         self.init_equalizer()
         self.init_server_state()
+        self.init_auth_state()
 
         self.init_ui()
+        self.refresh_account_ui()
         if hasattr(self, "stage") and hasattr(self, "player"):
             self.stage._live_pos_fn = self.player.position
         self.init_bg_video()
@@ -10021,10 +11650,16 @@ class OxygenMusic(QMainWindow):
         self.logo_label = BrandLogoLabel("OxygenMusic")
         header_row = QHBoxLayout()
         header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(5)
         header_row.addWidget(self.logo_label, 1)
-        header_row.addStretch(0)
+        self._hdr_mid_sp = QSpacerItem(0, 0, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
+        header_row.addSpacerItem(self._hdr_mid_sp)
+        self.btn_account = AccountHeaderButton()
+        self.btn_account.clicked.connect(lambda _=False: self.open_account_or_settings())
+        header_row.addWidget(self.btn_account)
         self.btn_gear = GearButton()
-        self.btn_gear.clicked.connect(self.open_customize)
+        self.btn_gear.setFixedSize(28, 28)
+        self.btn_gear.clicked.connect(lambda _=False: self.open_customize())
         header_row.addWidget(self.btn_gear)
         np_layout.addLayout(header_row)
 
@@ -11085,14 +12720,19 @@ class OxygenMusic(QMainWindow):
         self.np_lbl_curr.setStyleSheet(f"color: {tm_c}; font-size: 8.6pt; font-weight: 800; background: transparent;")
         self.np_lbl_total.setStyleSheet(f"color: {tm_c}; font-size: 8.6pt; font-weight: 800; background: transparent;")
         for wdg in (self.btn_play, self.btn_prev, self.btn_next,
-                    self.slider_progress, self.vol_icon, self.vol_slider, self.sidebar_handle, self.btn_gear, self.stage, self.backdrop,
+                    self.slider_progress, self.vol_icon, self.vol_slider, self.sidebar_handle, self.btn_gear,
+                    getattr(self, "btn_account", None), self.stage, self.backdrop,
                     self.btn_shuffle, self.btn_repeat, self.btn_fullscreen, self.btn_heart, self.btn_queue_toggle,
                     self.np_btn_play, self.np_btn_prev, self.np_btn_next, self.np_slider_progress,
                     self.np_vol_icon, self.np_vol_slider, self.np_btn_shuffle, self.np_btn_repeat,
                     self.np_btn_search, self.np_btn_fullscreen, self.np_btn_heart, self.np_btn_queue,
                     self.library_list.viewport(), self.page_home.tiles):
-            wdg.update()
+            if wdg is not None:
+                wdg.update()
         self.set_display_title(self.current_title, self.current_sub)
+        dlg = getattr(self, "_customize", None)
+        if dlg is not None and dlg.isVisible():
+            dlg.restyle()
 
     def apply_appearance(self):
         apply_global_style_settings()
@@ -11154,13 +12794,17 @@ class OxygenMusic(QMainWindow):
         self.apply_backdrop_animation()
         self.request_eq_apply(100)
 
-    def open_customize(self):
+    def open_customize(self, _checked=False, section: str = ""):
         dlg = getattr(self, "_customize", None)
         if dlg is not None and dlg.isVisible():
+            dlg.refresh_account_panel()
+            if isinstance(section, str) and section:
+                dlg.select_section(section)
             dlg.raise_()
             dlg.activateWindow()
             return
-        self._customize = CustomizeDialog(self)
+        sec = section if isinstance(section, str) else ""
+        self._customize = CustomizeDialog(self, section=sec)
         self._customize.show()
 
     def show_stage_menu(self, global_pos):
@@ -11552,6 +13196,176 @@ class OxygenMusic(QMainWindow):
             return f"http://127.0.0.1:{int(self._cloud_port)}"
         return ""
 
+    # ---- real OxygenCloud account authentication & cloud sync ----
+    def init_auth_state(self):
+        self.auth_user = None
+        self.auth_token = ""
+        self.auth_stats = {}
+        self.auth_avatar_pm = None
+        self._auth_avatar_token = 0
+        saved = SETTINGS.get("auth") or {}
+        tok = saved.get("token") or ""
+        if tok:
+            self.auth_token = tok
+            self.auth_user = saved.get("user") or None
+            client = self.make_auth_client(url=saved.get("url") or "", token=tok)
+            self.run_api(client.me, lambda res: self._on_startup_auth_ok(client, res), self._on_startup_auth_err)
+
+    def default_auth_url(self) -> str:
+        return self.cloud_base_url() or "local"
+
+    def make_auth_client(self, url: str = "", token: str = "") -> AuthClient:
+        saved = SETTINGS.get("auth") or {}
+        u = url or saved.get("url") or self.default_auth_url()
+        t = token or self.auth_token or saved.get("token") or ""
+        return AuthClient(u, token=t, user=self.auth_user)
+
+    def _on_startup_auth_ok(self, client: AuthClient, res: dict):
+        if res.get("user"):
+            self.set_auth_session(
+                res["user"],
+                token=self.auth_token,
+                url=client.url,
+                stats=res.get("stats"),
+                announce="",
+            )
+
+    def _on_startup_auth_err(self, _msg: str):
+        # Token expired or revoked server-side -> clean sign-out state without crash
+        self.auth_user = None
+        self.auth_token = ""
+        self.auth_stats = {}
+        self.auth_avatar_pm = None
+        SETTINGS["auth"] = {}
+        save_settings()
+        self.refresh_account_ui()
+
+    def set_auth_session(self, user: dict | None, token: str = "", url: str = "",
+                         synced_settings: dict = None, stats: dict = None, announce: str = ""):
+        self.auth_user = dict(user) if isinstance(user, dict) and user.get("username") else None
+        self.auth_token = token if self.auth_user else ""
+        if stats is not None:
+            self.auth_stats = dict(stats)
+        if self.auth_user and self.auth_token:
+            SETTINGS["auth"] = {
+                "url": url or self.default_auth_url(),
+                "token": self.auth_token,
+                "user": self.auth_user,
+            }
+        else:
+            SETTINGS["auth"] = {}
+            self.auth_avatar_pm = None
+        save_settings()
+        if self.auth_user and self.auth_user.get("has_avatar"):
+            self._fetch_user_avatar(self.auth_user.get("id", ""), url or self.default_auth_url())
+        else:
+            self.auth_avatar_pm = None
+        if isinstance(synced_settings, dict) and synced_settings:
+            self._apply_cloud_synced_settings(synced_settings)
+        self.refresh_account_ui()
+        if announce:
+            self.toast(announce)
+
+    def _apply_cloud_synced_settings(self, synced: dict):
+        changed = False
+        for k in ("dark", "accent", "font", "glass_fx", "viz_style", "viz_color", "viz_gain",
+                  "eq_on", "eq_preset", "eq_gains", "dynamic_color", "play_white", "dot_cursor", "dl_format"):
+            if k in synced and k in DEFAULT_SETTINGS and type(synced[k]) == type(DEFAULT_SETTINGS[k]):
+                if SETTINGS.get(k) != synced[k]:
+                    SETTINGS[k] = synced[k]
+                    changed = True
+        if changed:
+            save_settings()
+            self.apply_everything()
+
+    def _fetch_user_avatar(self, user_id: str, url: str = ""):
+        self._auth_avatar_token += 1
+        tok = self._auth_avatar_token
+        client = self.make_auth_client(url=url)
+        self.run_api(
+            lambda: client.fetch_avatar_bytes(user_id),
+            lambda data, t=tok: self._on_avatar_loaded(data, t),
+            lambda _e: None,
+        )
+
+    def _on_avatar_loaded(self, data: bytes | None, tok: int):
+        if tok != self._auth_avatar_token:
+            return
+        if data:
+            pm = QPixmap()
+            if pm.loadFromData(data):
+                self.auth_avatar_pm = pm
+                self.refresh_account_ui()
+
+    def personalized_greeting(self) -> str:
+        hour = time.localtime().tm_hour
+        base = "Good morning" if hour < 12 else "Good afternoon" if hour < 18 else "Good evening"
+        u = getattr(self, "auth_user", None)
+        if u and u.get("username"):
+            who = (u.get("display_name") or u["username"]).strip()
+            if who:
+                return f"{base}, {who.split()[0]}"
+        return base
+
+    def refresh_account_ui(self):
+        u = getattr(self, "auth_user", None)
+        pm = getattr(self, "auth_avatar_pm", None)
+        if hasattr(self, "btn_account"):
+            self.btn_account.set_user(u, pm)
+        if hasattr(self, "page_home"):
+            self.page_home.update_account_pill(u)
+            self.page_home.greeting.setText(self.personalized_greeting())
+        dlg = getattr(self, "_customize", None)
+        if dlg is not None and dlg.isVisible():
+            dlg.refresh_account_panel()
+
+    def open_auth_dialog(self, mode: str = "login"):
+        AuthDialog(self, mode=mode).exec()
+
+    def open_account_or_settings(self):
+        if self.auth_user and self.auth_token:
+            self.open_customize(section="account")
+        else:
+            self.open_auth_dialog("login")
+
+    def logout_account(self):
+        tok = self.auth_token
+        url = (SETTINGS.get("auth") or {}).get("url") or self.default_auth_url()
+        self.set_auth_session(None, announce="Signed out of OxygenCloud")
+        if tok:
+            client = AuthClient(url, token=tok)
+            self.run_api(client.logout, lambda _r: None, lambda _e: None)
+
+    def sync_settings_to_cloud(self, silent: bool = False):
+        if not (self.auth_user and self.auth_token):
+            self.open_auth_dialog("login")
+            return
+        client = self.make_auth_client()
+        snap = {k: v for k, v in SETTINGS.items() if k not in ("auth", "server", "bg_video_file")}
+        self.run_api(
+            lambda: client.update_profile(settings=snap),
+            lambda _r: (None if silent else self.toast("Settings backed up to OxygenCloud")),
+        )
+
+    def restore_settings_from_cloud(self):
+        if not (self.auth_user and self.auth_token):
+            self.open_auth_dialog("login")
+            return
+        client = self.make_auth_client()
+        self.run_api(
+            client.me,
+            lambda res: (
+                self.set_auth_session(
+                    res.get("user") or self.auth_user,
+                    self.auth_token,
+                    client.url,
+                    synced_settings=(res.get("synced_settings") or {}),
+                    stats=res.get("stats"),
+                    announce="Settings restored from OxygenCloud" if res.get("synced_settings") else "No saved cloud backup yet",
+                )
+            ),
+        )
+
     def play_discover_row(self, songs, row: int):
         if not songs or not (0 <= row < len(songs)):
             return
@@ -11751,8 +13565,9 @@ class OxygenMusic(QMainWindow):
         if compact == self._sb_compact:
             return
         self._sb_compact = compact
-        for wdg in (self.lib_chips, self.filter_input, self.lib_title_btn, self.logo_label):
-            wdg.setVisible(not compact)
+        for wdg in (self.lib_chips, self.filter_input, self.lib_title_btn, self.logo_label, getattr(self, "btn_account", None)):
+            if wdg is not None:
+                wdg.setVisible(not compact)
         self.btn_gear.setVisible(True)
         header_lay = self._np_layout.itemAt(0).layout() if self._np_layout.count() > 0 else None
         if header_lay is not None:
@@ -11761,7 +13576,7 @@ class OxygenMusic(QMainWindow):
                 self._hdr_pad_r = QSpacerItem(0, 0, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
                 header_lay.insertSpacerItem(0, self._hdr_pad_l)
                 header_lay.addSpacerItem(self._hdr_pad_r)
-            mid_sp = header_lay.itemAt(2).spacerItem() if header_lay.count() >= 4 else None
+            mid_sp = getattr(self, "_hdr_mid_sp", None)
             if compact:
                 self._hdr_pad_l.changeSize(0, 0, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
                 self._hdr_pad_r.changeSize(0, 0, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
@@ -11771,7 +13586,7 @@ class OxygenMusic(QMainWindow):
                 self._hdr_pad_l.changeSize(0, 0, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
                 self._hdr_pad_r.changeSize(0, 0, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
                 if mid_sp:
-                    mid_sp.changeSize(0, 0, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+                    mid_sp.changeSize(0, 0, QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Minimum)
             header_lay.invalidate()
         w_cur = self.sidebar_container.width() if hasattr(self, "sidebar_container") else 280
         self._apply_sidebar_margins(w_cur)
@@ -12158,8 +13973,7 @@ class OxygenMusic(QMainWindow):
         page, client = self.page_home, self.client
         self._home_token += 1
         token = self._home_token
-        hour = time.localtime().tm_hour
-        page.greeting.setText("Good morning" if hour < 12 else "Good afternoon" if hour < 18 else "Good evening")
+        page.greeting.setText(self.personalized_greeting())
         page.btn_hero_server.setVisible(not bool(client))
         for label, key in page.SECTIONS:
             lbl, grid = page.sections[key]
