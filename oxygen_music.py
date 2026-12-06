@@ -100,7 +100,7 @@ from PyQt6.QtWidgets import (
     QStackedWidget, QAbstractButton, QSystemTrayIcon, QMenu, QInputDialog, QDialog,
     QTabWidget, QCheckBox, QComboBox, QFontComboBox, QColorDialog, QStyledItemDelegate, QStyle, QListView,
     QAbstractItemView, QTableWidget, QTableWidgetItem, QHeaderView, QScrollArea, QSizePolicy, QGridLayout,
-    QGraphicsOpacityEffect, QStylePainter, QStyleOptionButton, QSpacerItem
+    QGraphicsOpacityEffect, QStylePainter, QStyleOptionButton, QSpacerItem, QLayout
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
 try:
@@ -175,6 +175,11 @@ DEFAULT_SETTINGS = {
     "eq_on": False,
     "eq_gains": [0] * 10,
     "eq_preset": "Flat",
+    "atmos_on": False,
+    "atmos_profile": "music",      # music / headphone / cinema / live
+    "atmos_width": 1.35,           # 1.0 .. 1.8 spatial stereo soundstage width
+    "atmos_elevation": 0.60,       # 0.0 .. 1.0 overhead 3D reflections & air presence
+    "atmos_bass": True,            # psychoacoustic sub-harmonic bass enhancer
     "show_sidebar": True,
     "show_search": True,
     "show_visualizer": True,
@@ -234,6 +239,18 @@ def load_settings():
     if SETTINGS["glass_fx"] not in ("full", "balanced", "off"):
         SETTINGS["glass_fx"] = "full"
     SETTINGS["bg_dim"] = max(0, min(95, int(SETTINGS["bg_dim"])))
+    if SETTINGS.get("atmos_profile") not in ("music", "headphone", "cinema", "live"):
+        SETTINGS["atmos_profile"] = "music"
+    try:
+        SETTINGS["atmos_width"] = max(1.0, min(1.8, float(SETTINGS.get("atmos_width", 1.35))))
+    except Exception:
+        SETTINGS["atmos_width"] = 1.35
+    try:
+        SETTINGS["atmos_elevation"] = max(0.0, min(1.0, float(SETTINGS.get("atmos_elevation", 0.60))))
+    except Exception:
+        SETTINGS["atmos_elevation"] = 0.60
+    SETTINGS["atmos_bass"] = bool(SETTINGS.get("atmos_bass", True))
+    SETTINGS["atmos_on"] = bool(SETTINGS.get("atmos_on", False))
     SETTINGS["settings_version"] = 6
     if migrated:
         save_settings()
@@ -1081,19 +1098,20 @@ def render_liquid_glass_refraction(w: int, h: int, radius: float, is_dark: bool,
     diag_sheen = np.clip(0.5 - cx_m * 0.65 - cy_m * 0.65, 0.0, 1.0) ** 1.8
 
     if is_dark:
-        # Smoky crystal interior (0.48x) for crisp white text contrast; luminous 0.86x optical glow at curved rim
-        atten = 0.48 + 0.38 * (edge_w ** 1.4)
-        glaze = 10.0 + 14.0 * diag_sheen + 16.0 * (edge_w ** 1.5)
+        # Deep smoked obsidian interior (0.20x..0.42x) for crisp OLED-style depth & glowing edges
+        atten = 0.20 + 0.22 * (edge_w ** 1.4)
+        glaze = 2.0 + 4.5 * diag_sheen + 7.5 * (edge_w ** 1.5)
         r_ch = np.clip(r_ch * atten + glaze, 0.0, 255.0)
-        g_ch = np.clip(g_ch * atten + glaze + 2.0, 0.0, 255.0)
-        b_ch = np.clip(b_ch * atten + glaze + 5.0, 0.0, 255.0)
-        caustic = rim_mask * (150.0 * hi_tl + 92.0 * hi_br + 12.0)
+        g_ch = np.clip(g_ch * atten + glaze + 1.5, 0.0, 255.0)
+        b_ch = np.clip(b_ch * atten + glaze + 3.5, 0.0, 255.0)
+        caustic = rim_mask * (84.0 * hi_tl + 44.0 * hi_br + 4.0)
     else:
-        glaze = 96.0 + 34.0 * diag_sheen + 18.0 * edge_w
-        r_ch = np.clip(r_ch * 0.54 + glaze, 0.0, 255.0)
-        g_ch = np.clip(g_ch * 0.54 + glaze + 2.0, 0.0, 255.0)
-        b_ch = np.clip(b_ch * 0.54 + glaze + 6.0, 0.0, 255.0)
-        caustic = rim_mask * (215.0 * hi_tl + 135.0 * hi_br + 24.0)
+        # Cool glacial frosted glass (no blinding paper-white washout)
+        glaze = 24.0 + 12.0 * diag_sheen + 10.0 * edge_w
+        r_ch = np.clip(r_ch * 0.64 + glaze, 0.0, 255.0)
+        g_ch = np.clip(g_ch * 0.64 + glaze + 2.0, 0.0, 255.0)
+        b_ch = np.clip(b_ch * 0.64 + glaze + 7.0, 0.0, 255.0)
+        caustic = rim_mask * (128.0 * hi_tl + 78.0 * hi_br + 12.0)
 
     r_ch = np.clip(r_ch + caustic, 0.0, 255.0)
     g_ch = np.clip(g_ch + caustic, 0.0, 255.0)
@@ -1135,16 +1153,16 @@ def draw_apple_liquid_glass(painter: QPainter, rect: QRectF, radius: float = 28.
     path = QPainterPath()
     path.addRoundedRect(rect, r, r)
 
-    # Clear crystal body (matches CSS rgba(255,255,255,.08))
+    # Deep obsidian crystal (dark) / cool glacial frost (light)
     body = QLinearGradient(rect.topLeft(), rect.bottomRight())
     if is_dark:
-        body.setColorAt(0.0, QColor(255, 255, 255, int(24 * veil)))
-        body.setColorAt(0.48, QColor(255, 255, 255, int(12 * veil)))
-        body.setColorAt(1.0, QColor(215, 228, 255, int(20 * veil)))
+        body.setColorAt(0.0, QColor(255, 255, 255, int(16 * veil)))
+        body.setColorAt(0.48, QColor(255, 255, 255, int(7 * veil)))
+        body.setColorAt(1.0, QColor(200, 218, 248, int(14 * veil)))
     else:
-        body.setColorAt(0.0, QColor(255, 255, 255, int(172 * veil)))
-        body.setColorAt(0.52, QColor(246, 250, 255, int(128 * veil)))
-        body.setColorAt(1.0, QColor(238, 244, 255, int(152 * veil)))
+        body.setColorAt(0.0, QColor(246, 250, 255, int(134 * veil)))
+        body.setColorAt(0.52, QColor(232, 240, 252, int(98 * veil)))
+        body.setColorAt(1.0, QColor(220, 230, 248, int(120 * veil)))
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(QBrush(body))
     painter.drawPath(path)
@@ -1152,8 +1170,8 @@ def draw_apple_liquid_glass(painter: QPainter, rect: QRectF, radius: float = 28.
     painter.save()
     painter.setClipPath(path)
     sheen = QLinearGradient(rect.topLeft(), QPointF(rect.left() + rect.width() * 0.62, rect.top() + rect.height() * 0.45))
-    sheen.setColorAt(0.0, QColor(255, 255, 255, int(44 * veil) if is_dark else int(120 * veil)))
-    sheen.setColorAt(0.45, QColor(225, 238, 255, int(12 * veil) if is_dark else int(38 * veil)))
+    sheen.setColorAt(0.0, QColor(255, 255, 255, int(28 * veil) if is_dark else int(82 * veil)))
+    sheen.setColorAt(0.45, QColor(215, 230, 252, int(8 * veil) if is_dark else int(26 * veil)))
     sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
     painter.fillRect(rect, QBrush(sheen))
     painter.restore()
@@ -3216,30 +3234,30 @@ class PureVisualizerStage(QWidget):
         can_reuse_drag = GLASS_LOW_DETAIL[0] and (getattr(self, "_blur_meta_key", None) == meta_key) and not self._blur_cache.isNull()
         if (not can_reuse_drag) and (self._blur_key != bkey or self._blur_cache.isNull()):
             stage_bg = QPixmap(w, h)
-            stage_bg.fill(QColor("#070914") if self.is_dark else QColor("#eef2fa"))
+            stage_bg.fill(QColor("#04060c") if self.is_dark else QColor("#bcc8dc"))
             bp = QPainter(stage_bg)
             bp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             if has_cov:
                 blurred = blur_pixmap(self.cover_pm, w, h)
                 if not blurred.isNull():
-                    bp.setOpacity((0.88 if is_windowed_card else 0.90) if self.is_dark else (0.24 if is_windowed_card else 0.30))
+                    bp.setOpacity((0.64 if is_windowed_card else 0.72) if self.is_dark else (0.34 if is_windowed_card else 0.40))
                     bp.drawPixmap(0, 0, w, h, blurred)
                     bp.setOpacity(1.0)
             if is_windowed_card:
                 leg = QLinearGradient(0.0, 0.0, float(w), float(h))
                 if self.is_dark:
-                    leg.setColorAt(0.0, QColor(12, 12, 16, 68))
-                    leg.setColorAt(0.55, QColor(10, 11, 15, 84))
-                    leg.setColorAt(1.0, QColor(8, 9, 14, 102))
+                    leg.setColorAt(0.0, QColor(8, 10, 16, 132))
+                    leg.setColorAt(0.55, QColor(6, 8, 14, 152))
+                    leg.setColorAt(1.0, QColor(4, 5, 10, 172))
                 else:
-                    leg.setColorAt(0.0, QColor(246, 249, 255, 148))
-                    leg.setColorAt(0.55, QColor(248, 250, 255, 174))
-                    leg.setColorAt(1.0, QColor(242, 246, 255, 192))
+                    leg.setColorAt(0.0, QColor(210, 220, 238, 120))
+                    leg.setColorAt(0.55, QColor(200, 212, 232, 138))
+                    leg.setColorAt(1.0, QColor(190, 204, 226, 152))
                 bp.fillRect(0, 0, w, h, QBrush(leg))
             elif self.is_dark:
-                bp.fillRect(0, 0, w, h, QColor(10, 11, 15, 72))
+                bp.fillRect(0, 0, w, h, QColor(6, 8, 14, 148))
             else:
-                bp.fillRect(0, 0, w, h, QColor(246, 249, 255, 162))
+                bp.fillRect(0, 0, w, h, QColor(202, 214, 234, 135))
             bp.end()
             self._blur_cache = stage_bg
             self._blur_key = bkey
@@ -3687,9 +3705,9 @@ class FluidVolumeSlider(QWidget):
             painter.drawRoundedRect(QRectF(pad, track_y, max(track_h, fill_w), track_h), track_h / 2.0, track_h / 2.0)
 
         # Sculpted iOS 27 Liquid Glass oval lens thumb
-        hw = 9.5 + 2.4 * ht
-        hh = 6.2 + 1.4 * ht
-        tx = max(pad + hw * 0.65, min(w - pad - hw * 0.65, pad + fill_w))
+        hw = (7.8 if w <= 62 else 9.5) + (1.8 if w <= 62 else 2.4) * ht
+        hh = 6.0 + 1.3 * ht
+        tx = max(pad + hw, min(w - pad - hw, pad + fill_w))
         ty = h / 2.0
         draw_liquid_glass_thumb(painter, tx, ty, hw, hh, dark, ht)
 
@@ -3767,50 +3785,47 @@ class AnimatedPlayPauseButton(QAbstractButton):
         center = QPointF(w / 2.0, h / 2.0)
         dark_ui = bool(SETTINGS.get("dark", True))
         if self.glass_pill:
-            pw, ph = 54.0 * self.hover_scale, 46.0 * self.hover_scale
-            pr = QRectF(center.x() - pw / 2.0, center.y() - ph / 2.0, pw, ph)
+            d = 48.0 * self.hover_scale
+            pr = QRectF(center.x() - d / 2.0, center.y() - d / 2.0, d, d)
             st = getattr(self, "_stage_ref", None)
             t_col = getattr(st, "_bg_tint", None) if st is not None else None
             use_atmo = (t_col is not None and SETTINGS.get("dynamic_color", True) and dark_ui)
             if use_atmo:
                 at = _atmosphere_highlight(t_col, dark=True)
-                fa_top = 148 if self.underMouse() else 120
-                fa_bot = 112 if self.underMouse() else 88
+                fa_top = 152 if self.underMouse() else 124
+                fa_bot = 116 if self.underMouse() else 92
                 fill_g = QLinearGradient(pr.topLeft(), pr.bottomLeft())
                 fill_g.setColorAt(0.0, QColor(min(255, int(at.red() * 0.72 + 26)), min(255, int(at.green() * 0.72 + 26)), min(255, int(at.blue() * 0.72 + 26)), fa_top))
                 fill_g.setColorAt(1.0, QColor(int(at.red() * 0.56), int(at.green() * 0.56), int(at.blue() * 0.56), fa_bot))
-                rim_col = QColor(min(255, at.red() + 45), min(255, at.green() + 45), min(255, at.blue() + 45), 118)
                 halo_col = at
-                glyph = QColor(250, 248, 246, 246)
+                glyph = QColor(250, 248, 246, 248)
             else:
                 fill_g = QLinearGradient(pr.topLeft(), pr.bottomLeft())
                 if dark_ui:
-                    fa = 64 if self.underMouse() else 46
+                    fa = 72 if self.underMouse() else 52
                     fill_g.setColorAt(0.0, QColor(255, 255, 255, fa))
-                    fill_g.setColorAt(1.0, QColor(255, 255, 255, max(20, fa - 18)))
-                    rim_col = QColor(255, 255, 255, 86)
+                    fill_g.setColorAt(1.0, QColor(255, 255, 255, max(24, fa - 20)))
                     halo_col = QColor(255, 255, 255)
-                    glyph = QColor(255, 255, 255, 244)
+                    glyph = QColor(255, 255, 255, 248)
                 else:
-                    fa = 34 if self.underMouse() else 22
-                    fill_g.setColorAt(0.0, QColor(0, 0, 0, fa))
-                    fill_g.setColorAt(1.0, QColor(0, 0, 0, max(12, fa - 8)))
-                    rim_col = QColor(0, 0, 0, 34)
-                    halo_col = QColor(0, 0, 0)
-                    glyph = QColor(20, 22, 28, 242)
-            # Soft warm bloom halo behind floating squircle button
-            bloom_a = int((38 if dark_ui else 18) + 28 * self.morph_ratio + (self.hover_scale - 1.0) * 180)
+                    fa = 225 if self.underMouse() else 198
+                    fill_g.setColorAt(0.0, QColor(22, 26, 38, fa))
+                    fill_g.setColorAt(1.0, QColor(12, 16, 26, max(165, fa - 25)))
+                    halo_col = QColor(20, 26, 40)
+                    glyph = QColor(255, 255, 255, 248)
+            bloom_a = int((38 if dark_ui else 22) + 28 * self.morph_ratio + (self.hover_scale - 1.0) * 180)
             if bloom_a > 0:
-                rg = QRadialGradient(center, 34.0 * self.hover_scale)
+                rg = QRadialGradient(center, 33.0 * self.hover_scale)
                 hc = QColor(halo_col); hc.setAlpha(max(0, min(140, bloom_a)))
                 rg.setColorAt(0.35, hc)
                 rg.setColorAt(1.0, QColor(halo_col.red(), halo_col.green(), halo_col.blue(), 0))
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QBrush(rg))
-                painter.drawEllipse(center, 34.0 * self.hover_scale, 30.0 * self.hover_scale)
+                painter.drawEllipse(center, 33.0 * self.hover_scale, 33.0 * self.hover_scale)
             painter.setBrush(QBrush(fill_g))
-            painter.setPen(QPen(rim_col, 1.05))
-            painter.drawRoundedRect(pr, 16.5, 16.5)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(pr)
+            draw_glass_bevel_rim(painter, pr, d * 0.5, is_dark=True, width=1.45)
         else:
             radius = 23.0 * self.hover_scale
             white = bool(SETTINGS.get("play_white", True))
@@ -4260,16 +4275,25 @@ class SkipButton(QAbstractButton):
         tri.closeSubpath()
         painter.drawPath(tri)
 
+ATMOS_PROFILES = [
+    ("music",     "Music Spatial 3D",       "360° soundstage width, warm sub-depth & crisp overhead shimmer"),
+    ("headphone", "Headphone Binaural",     "Bauer HRTF crossfeed + out-of-head spatial imaging for headphones"),
+    ("cinema",    "Cinema Dome Surround",   "Expansive theater dome acoustics, deep LFE rumble & vocal clarity"),
+    ("live",      "Arena Concert Hall",     "Wide stage reflections, air sparkle & live venue presence"),
+]
+
+
 class EqRenderWorker(QThread):
-    """Renders the song through a 10-band ffmpeg equalizer (and optional hall reverb) into a temporary WAV."""
+    """Renders the song through a 10-band ffmpeg EQ, optional Dolby Atmos spatial DSP & hall reverb."""
     done = pyqtSignal(str, int)
 
-    def __init__(self, source: str, gains, token: int, reverb: bool = False):
+    def __init__(self, source: str, gains, token: int, reverb: bool = False, atmos_cfg: dict = None):
         super().__init__()
         self.source = source
         self.gains = [float(g) for g in gains]
         self.token = token
         self.reverb = bool(reverb)
+        self.atmos_cfg = dict(atmos_cfg or {})
         self.proc = None
         self._stopped = False
 
@@ -4278,21 +4302,62 @@ class EqRenderWorker(QThread):
         _kill_proc(self.proc)
 
     @staticmethod
-    def build_filter(gains, safe: bool = False, reverb: bool = False) -> str:
-        """10 band EQ (+ optional warm room reverb). Boosts get a light level trim + limiter."""
+    def build_filter(gains, safe: bool = False, reverb: bool = False, atmos_cfg: dict = None) -> str:
+        """Build combined Dolby Atmos 3D spatial DSP + 10-band EQ + limiter ffmpeg filter chain."""
         parts = []
+        ac = atmos_cfg or {}
+        atmos_on = bool(ac.get("on", False))
+        if atmos_on:
+            prof = str(ac.get("profile") or "music")
+            w = max(1.0, min(1.8, float(ac.get("width", 1.35))))
+            el = max(0.0, min(1.0, float(ac.get("elevation", 0.60))))
+            bass_on = bool(ac.get("bass", True))
+
+            if prof == "headphone" and not safe:
+                parts.append("bs2b=profile=jmeier")
+            if bass_on and not safe:
+                parts.append("virtualbass=cutoff=140:strength=0.65")
+
+            if prof == "headphone":
+                parts.append(f"extrastereo=m={min(1.65, w):.2f}:c=1")
+                if el > 0.05:
+                    d1, d2 = 0.12 + 0.14 * el, 0.07 + 0.10 * el
+                    parts.append(f"aecho=0.90:0.88:12|22:{d1:.2f}|{d2:.2f}")
+                parts.append(f"treble=g={1.8 + 1.4 * el:.2f}:f=11000:width_type=q:width=0.7")
+            elif prof == "cinema":
+                parts.append(f"extrastereo=m={min(1.85, w * 1.10):.2f}:c=1")
+                if el > 0.05:
+                    d1, d2, d3 = 0.18 + 0.18 * el, 0.13 + 0.13 * el, 0.08 + 0.10 * el
+                    parts.append(f"aecho=0.84:0.86:22|44|72:{d1:.2f}|{d2:.2f}|{d3:.2f}")
+                parts.append("bass=g=2.6:f=75:width_type=q:width=0.8")
+                parts.append(f"treble=g={1.4 + 1.6 * el:.2f}:f=9500:width_type=q:width=0.7")
+            elif prof == "live":
+                parts.append(f"extrastereo=m={w:.2f}:c=1")
+                if el > 0.05:
+                    d1, d2, d3 = 0.22 + 0.20 * el, 0.16 + 0.14 * el, 0.10 + 0.10 * el
+                    parts.append(f"aecho=0.82:0.84:32|64|108:{d1:.2f}|{d2:.2f}|{d3:.2f}")
+                parts.append(f"treble=g={2.0 + 1.5 * el:.2f}:f=9800:width_type=q:width=0.7")
+            else:  # music
+                parts.append(f"extrastereo=m={w:.2f}:c=1")
+                if el > 0.05:
+                    d1, d2, d3 = 0.14 + 0.14 * el, 0.09 + 0.10 * el, 0.05 + 0.07 * el
+                    parts.append(f"aecho=0.88:0.86:16|29|44:{d1:.2f}|{d2:.2f}|{d3:.2f}")
+                parts.append("bass=g=1.8:f=85:width_type=q:width=0.8")
+                parts.append(f"treble=g={1.6 + 1.8 * el:.2f}:f=10500:width_type=q:width=0.7")
+
         for f, g in zip(EQ_BANDS, gains):
             if abs(g) > 0.05:
                 parts.append(f"equalizer=f={f}:width_type=q:width=1.2:g={g:.1f}")
         if reverb:
             parts.append("aecho=0.8:0.86:55:0.30" if safe else "aecho=0.8:0.86:48|76:0.32|0.20")
         peak = max([g for g in gains] + [0.0])
-        if peak > 0.05:
+        if atmos_on or peak > 0.05:
+            trim_db = -1.8 if (atmos_on and peak <= 0.05) else (-0.35 * peak - (1.2 if atmos_on else 0.0))
             if safe:
-                parts.append(f"volume={-0.85 * peak:.2f}dB")
+                parts.append(f"volume={min(-1.5, trim_db * 1.4):.2f}dB")
             else:
-                parts.append(f"volume={-0.35 * peak:.2f}dB")
-                parts.append("alimiter=limit=0.97:level=disabled")
+                parts.append(f"volume={trim_db:.2f}dB")
+                parts.append("alimiter=limit=0.96:level=disabled")
         return ",".join(parts) if parts else "anull"
 
     def run(self):
@@ -4300,9 +4365,11 @@ class EqRenderWorker(QThread):
         try:
             EQ_CACHE_DIR.mkdir(parents=True, exist_ok=True)
             out = EQ_CACHE_DIR / f"eq_{self.token}_{int(time.time() * 1000)}.wav"
-            for safe in (False, True):          # second pass only if the first ffmpeg run fails
+            sr = "48000" if self.atmos_cfg.get("on") else "44100"
+            for safe in (False, True):          # second pass fallback only if an optional filter fails
+                af = self.build_filter(self.gains, safe, self.reverb, self.atmos_cfg)
                 cmd = ['ffmpeg', '-y', '-nostats', '-loglevel', 'error', '-i', self.source, '-vn',
-                       '-af', self.build_filter(self.gains, safe, self.reverb), '-ar', '44100', '-ac', '2', '-c:a', 'pcm_s16le', str(out)]
+                       '-af', af, '-ar', sr, '-ac', '2', '-c:a', 'pcm_s16le', str(out)]
                 self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                              stdin=subprocess.DEVNULL, **_subproc_popen_kwargs())
                 self.proc.wait()
@@ -4939,6 +5006,14 @@ class SettingsNavButton(QAbstractButton):
                 p.drawLine(QPointF(lx, cy - 6.2), QPointF(lx, cy + 6.2))
                 p.setBrush(fg)
                 p.drawEllipse(QPointF(lx, cy + ky), 2.1, 2.1)
+        elif self.glyph == "atmos":
+            p.setPen(QPen(fg, 1.55))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(cx, cy), 6.8, 6.8)
+            p.drawEllipse(QPointF(cx, cy), 3.9, 3.9)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fg)
+            p.drawEllipse(QPointF(cx, cy), 1.6, 1.6)
         else:  # layout
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(fg)
@@ -5576,6 +5651,7 @@ class CustomizeDialog(LiquidGlassDialog):
         ("appearance", "appearance", "Appearance",      "Theme mode, accent color, font & glass optics"),
         ("visualizer", "visualizer", "Visualizer",      "Spectrum style, motion color mode & sensitivity"),
         ("equalizer",  "equalizer",  "Equalizer",       "10-band studio frequency shaping & presets"),
+        ("atmos",      "atmos",      "Dolby Atmos",     "3D spatial soundstage, binaural HRTF & overhead depth"),
         ("layout",     "layout",     "Layout & Audio",  "Workspace panels, playbar controls & audio quality"),
     ]
 
@@ -5651,6 +5727,7 @@ class CustomizeDialog(LiquidGlassDialog):
             "appearance": self._tab_appearance,
             "visualizer": self._tab_visualizer,
             "equalizer": self._tab_equalizer,
+            "atmos": self._tab_atmos,
             "layout": self._tab_layout,
         }
         for idx, (key, _g, _t, _d) in enumerate(self.SECTIONS):
@@ -6204,6 +6281,125 @@ class CustomizeDialog(LiquidGlassDialog):
         else:
             self.win.request_eq_apply()
 
+    # ---------- Dolby Atmos Spatial Section ----------
+    def _tab_atmos(self):
+        page, v = self._scroll_page()
+
+        hero = self._register_card(SettingsGlassCard("DOLBY ATMOS SPATIAL ENGINE"))
+        self.sw_atmos = LiquidToggleSwitch(SETTINGS.get("atmos_on", False))
+        self.sw_atmos.toggled.connect(self._on_atmos_toggled)
+        hero.add_row(
+            "Dolby Atmos Spatial Audio",
+            "Process 48 kHz 3D stereo expansion, binaural HRTF & overhead reflections live",
+            self.sw_atmos,
+            add_divider=False,
+        )
+        self.atmos_status_lbl = QLabel(
+            "Active · 48 kHz Spatial Audio" if SETTINGS.get("atmos_on") else "Bypassed · Standard Stereo"
+        )
+        self.atmos_status_lbl.setObjectName("sgRowSub")
+        hero.body_layout().addWidget(self.atmos_status_lbl)
+        v.addWidget(hero)
+
+        prof_card = self._register_card(SettingsGlassCard("SPATIAL ACOUSTIC PROFILE"))
+        self.combo_atmos_profile = QComboBox()
+        for key, title, _desc in ATMOS_PROFILES:
+            self.combo_atmos_profile.addItem(title, key)
+        self.combo_atmos_profile.setCurrentIndex(
+            max(0, self.combo_atmos_profile.findData(SETTINGS.get("atmos_profile", "music")))
+        )
+        self.combo_atmos_profile.currentIndexChanged.connect(self._on_atmos_profile_changed)
+        prof_card.add_row("Acoustic Stage", "Choose Music 3D, Binaural Headphones, Cinema Dome, or Arena Hall", self.combo_atmos_profile, add_divider=False)
+
+        self.atmos_desc_lbl = QLabel(next((d for k, _, d in ATMOS_PROFILES if k == SETTINGS.get("atmos_profile", "music")), ""))
+        self.atmos_desc_lbl.setObjectName("sgRowSub")
+        self.atmos_desc_lbl.setWordWrap(True)
+        prof_card.body_layout().addWidget(self.atmos_desc_lbl)
+        v.addWidget(prof_card)
+
+        tune = self._register_card(SettingsGlassCard("3D SOUNDSTAGE TUNING"))
+        w_row = QWidget()
+        wh = QHBoxLayout(w_row)
+        wh.setContentsMargins(0, 0, 0, 0)
+        wh.setSpacing(10)
+        self.sl_atmos_width = QSlider(Qt.Orientation.Horizontal)
+        self.sl_atmos_width.setMinimumWidth(160)
+        self.sl_atmos_width.setRange(100, 180)
+        self.sl_atmos_width.setValue(int(round(float(SETTINGS.get("atmos_width", 1.35)) * 100)))
+        self.lbl_atmos_width = QLabel(f"{self.sl_atmos_width.value()}%")
+        self.lbl_atmos_width.setFixedWidth(48)
+        self.lbl_atmos_width.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.sl_atmos_width.valueChanged.connect(self._on_atmos_width)
+        wh.addWidget(self.sl_atmos_width, 1)
+        wh.addWidget(self.lbl_atmos_width)
+        tune.add_row("Soundstage Width", "Widen left/right spatial panorama beyond speaker boundaries", w_row, add_divider=False)
+
+        e_row = QWidget()
+        eh = QHBoxLayout(e_row)
+        eh.setContentsMargins(0, 0, 0, 0)
+        eh.setSpacing(10)
+        self.sl_atmos_elev = QSlider(Qt.Orientation.Horizontal)
+        self.sl_atmos_elev.setMinimumWidth(160)
+        self.sl_atmos_elev.setRange(0, 100)
+        self.sl_atmos_elev.setValue(int(round(float(SETTINGS.get("atmos_elevation", 0.60)) * 100)))
+        self.lbl_atmos_elev = QLabel(f"{self.sl_atmos_elev.value()}%")
+        self.lbl_atmos_elev.setFixedWidth(48)
+        self.lbl_atmos_elev.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.sl_atmos_elev.valueChanged.connect(self._on_atmos_elev)
+        eh.addWidget(self.sl_atmos_elev, 1)
+        eh.addWidget(self.lbl_atmos_elev)
+        tune.add_row("3D Height & Air", "Control overhead dome reflections & high-frequency sparkle", e_row)
+
+        self.sw_atmos_bass = LiquidToggleSwitch(SETTINGS.get("atmos_bass", True))
+        self.sw_atmos_bass.toggled.connect(self._on_atmos_bass)
+        tune.add_row("Psychoacoustic Deep Bass", "Generate warm low-end sub harmonics with peak-safe limiting", self.sw_atmos_bass)
+        v.addWidget(tune)
+
+        v.addStretch(1)
+        return page
+
+    def _on_atmos_toggled(self, checked: bool):
+        self.win.set_atmos_enabled(bool(checked), announce=True)
+        self._sync_atmos_labels()
+
+    def _on_atmos_profile_changed(self):
+        prof = self.combo_atmos_profile.currentData()
+        SETTINGS["atmos_profile"] = prof
+        save_settings()
+        self.atmos_desc_lbl.setText(next((d for k, _, d in ATMOS_PROFILES if k == prof), ""))
+        if not SETTINGS.get("atmos_on"):
+            self.sw_atmos.setChecked(True)
+        else:
+            self.win._update_audio_badge()
+            self.win.request_eq_apply(120)
+        self._sync_atmos_labels()
+
+    def _on_atmos_width(self, val: int):
+        self.lbl_atmos_width.setText(f"{val}%")
+        SETTINGS["atmos_width"] = round(val / 100.0, 2)
+        save_settings()
+        if SETTINGS.get("atmos_on"):
+            self.win.request_eq_apply(450)
+
+    def _on_atmos_elev(self, val: int):
+        self.lbl_atmos_elev.setText(f"{val}%")
+        SETTINGS["atmos_elevation"] = round(val / 100.0, 2)
+        save_settings()
+        if SETTINGS.get("atmos_on"):
+            self.win.request_eq_apply(450)
+
+    def _on_atmos_bass(self, checked: bool):
+        SETTINGS["atmos_bass"] = bool(checked)
+        save_settings()
+        if SETTINGS.get("atmos_on"):
+            self.win.request_eq_apply(150)
+
+    def _sync_atmos_labels(self):
+        if hasattr(self, "atmos_status_lbl"):
+            on = bool(SETTINGS.get("atmos_on", False))
+            pname = next((t for k, t, _ in ATMOS_PROFILES if k == SETTINGS.get("atmos_profile", "music")), "Music Spatial 3D")
+            self.atmos_status_lbl.setText(f"Active · {pname} · 48 kHz Spatial Audio" if on else "Bypassed · Standard Stereo")
+
     # ---------- Layout & Audio Section ----------
     def _tab_layout(self):
         page, v = self._scroll_page()
@@ -6645,13 +6841,16 @@ class CardDelegate(QStyledItemDelegate):
         card_r = QRectF(option.rect).adjusted(2.0, 2.0, -2.0, -2.0)
         t = delegate_hover(self, option, index)
 
-        # Full iOS 27 Liquid Glass card slab with subtle directional specular catchlight
+        # Full iOS 27 Liquid Glass card slab with crisp dark-mode depth & readable light-mode frost
         card_path = QPainterPath()
         card_path.addRoundedRect(card_r, 24.0, 24.0)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(255, 255, 255, int(14 + 26 * t)) if dark else QColor(255, 255, 255, int(162 + 52 * t)))
+        painter.setBrush(QColor(255, 255, 255, int(12 + 22 * t)) if dark else QColor(246, 249, 255, int(134 + 48 * t)))
         painter.drawPath(card_path)
-        draw_glass_bevel_rim(painter, card_r, 24.0, is_dark=dark, width=1.1 + 0.5 * t, alpha_mul=0.35 + 0.65 * t)
+        draw_glass_bevel_rim(
+            painter, card_r, 24.0, is_dark=dark, width=1.1 + 0.45 * t, alpha_mul=0.36 + 0.60 * t,
+            tint=None if dark else QColor(90, 110, 150),
+        )
 
         cover = card_cover_rect(QRectF(option.rect))
         clip = QPainterPath()
@@ -6692,8 +6891,8 @@ class CardDelegate(QStyledItemDelegate):
         else:
             draw_glass_bevel_rim(painter, cover, 18.0, is_dark=dark, width=1.25, alpha_mul=0.45 + 0.55 * t)
 
-        fg = QColor(248, 250, 255) if dark else QColor(29, 29, 31)
-        sub = QColor(214, 220, 234, 220) if dark else QColor(96, 102, 116)
+        fg = QColor(248, 250, 255) if dark else QColor(15, 20, 32)
+        sub = QColor(206, 214, 232, 224) if dark else QColor(54, 64, 84)
         f1 = QFont(FONT_FAMILY)
         f1.setPointSizeF(10.0)
         f1.setWeight(QFont.Weight.ExtraBold)
@@ -7043,10 +7242,16 @@ class BrowsePage(QWidget):
             row.addWidget(self.filter_edit)
         v.addLayout(row)
         self.status = QLabel("")
-        self.status.setStyleSheet("color: rgba(150, 156, 168, 0.95);")
+        self.status.setStyleSheet("color: rgba(180, 192, 214, 0.92); font-weight: 800; background: transparent;")
         v.addWidget(self.status)
         self.grid = MediaGrid(win.request_cover)
         v.addWidget(self.grid, 1)
+
+    def restyle(self):
+        dark = bool(SETTINGS.get("dark", True))
+        self.status.setStyleSheet(
+            f"color: {'rgba(204, 214, 234, 0.90)' if dark else 'rgba(44, 54, 76, 0.92)'}; font-weight: 800; background: transparent;"
+        )
 
 class HomeHeroCard(QFrame):
     """Spatial welcome banner for Home with dynamic accent bloom and thick Liquid Glass bevel."""
@@ -7897,31 +8102,36 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         self.src_chips.restyle()
         self.table.restyle()
         dark = bool(SETTINGS.get("dark", True))
-        card_bg = "rgba(255, 255, 255, 0.065)" if dark else "rgba(255, 255, 255, 0.68)"
-        card_bd = "rgba(255, 255, 255, 0.15)" if dark else "rgba(255, 255, 255, 0.82)"
+        card_bg = "rgba(255, 255, 255, 0.055)" if dark else "rgba(244, 248, 255, 0.62)"
+        card_bd = "rgba(255, 255, 255, 0.14)" if dark else "rgba(20, 28, 48, 0.18)"
         self.toolbar_card.setStyleSheet(
             f"QFrame#discoverToolbar {{ background: {card_bg}; border: 1.3px solid {card_bd}; border-radius: 26px; }}"
         )
         pearl_qss = (
-            f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 rgba(255,255,255,0.96), stop:1 rgba(232,236,248,0.88)); "
-            f"color: #11131a; border: 1.2px solid rgba(255,255,255,0.65); border-radius: 17px; "
-            f"padding: 6px 17px; font-weight: 800; }} "
+            f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 rgba(255,255,255,0.94), stop:1 rgba(226,232,244,0.86)); "
+            f"color: #11131a; border: 1.2px solid rgba(255,255,255,0.55); border-radius: 16px; "
+            f"padding: 6px 17px; font-weight: 900; }} "
             f"QPushButton:hover {{ background: #ffffff; border-color: #ffffff; }}"
             if dark else
-            f"QPushButton {{ background: #1d1f28; color: #ffffff; border: 1.2px solid rgba(255,255,255,0.35); border-radius: 17px; padding: 6px 17px; font-weight: 800; }}"
+            f"QPushButton {{ background: #141824; color: #ffffff; border: 1.2px solid rgba(20,28,48,0.35); border-radius: 16px; padding: 6px 17px; font-weight: 900; }} "
+            f"QPushButton:hover {{ background: #232a3d; border-color: {accent_hex()}; }}"
         )
         glass_cta = (
-            f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 {accent_rgba(0.76)}, stop:1 rgba(255,255,255,0.18)); "
-            f"color: #ffffff; border: 1.2px solid rgba(255,255,255,0.28); border-radius: 17px; "
-            f"padding: 6px 17px; font-weight: 800; }} "
-            f"QPushButton:hover {{ background: {accent_rgba(0.90)}; border-color: rgba(255,255,255,0.58); }}"
+            f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 {accent_rgba(0.84)}, stop:1 rgba(255,255,255,0.20)); "
+            f"color: #ffffff; border: 1.2px solid rgba(255,255,255,0.28); border-radius: 16px; "
+            f"padding: 6px 17px; font-weight: 900; }} "
+            f"QPushButton:hover {{ background: {accent_rgba(0.95)}; border-color: rgba(255,255,255,0.62); }}"
+            if dark else
+            f"QPushButton {{ background: {accent_hex()}; color: #ffffff; border: 1.2px solid rgba(255,255,255,0.55); border-radius: 16px; "
+            f"padding: 6px 17px; font-weight: 900; }} "
+            f"QPushButton:hover {{ background: {accent_light().name()}; border-color: #ffffff; }}"
         )
-        sec_bg = "rgba(255, 255, 255, 0.10)" if dark else "rgba(255, 255, 255, 0.62)"
-        sec_fg = "#ffffff" if dark else "#1d1d1f"
+        sec_bg = "rgba(255, 255, 255, 0.10)" if dark else "rgba(246, 249, 255, 0.66)"
+        sec_fg = "#ffffff" if dark else "#111622"
         sec_qss = (
             f"QPushButton {{ background: {sec_bg}; color: {sec_fg}; border: 1.2px solid {card_bd}; "
-            f"border-radius: 17px; padding: 6px 16px; font-weight: 800; }} "
-            f"QPushButton:hover {{ background: rgba(255,255,255,0.22); color: #ffffff; }}"
+            f"border-radius: 16px; padding: 6px 16px; font-weight: 800; }} "
+            f"QPushButton:hover {{ background: {'rgba(255,255,255,0.22)' if dark else 'rgba(255,255,255,0.92)'}; color: {'#ffffff' if dark else accent_hex()}; }}"
         )
         self.btn_hero_play.setStyleSheet(pearl_qss)
         self.btn_search.setStyleSheet(glass_cta)
@@ -7946,13 +8156,13 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         else:
             self.btn_hero_account.setText("Sign In")
             self.btn_hero_account.setToolTip("Sign in or create an OxygenCloud account")
-            fg = "#ffffff" if dark else "#1d1d1f"
-            bg = "rgba(255, 255, 255, 0.10)" if dark else "rgba(255, 255, 255, 0.72)"
-            bd = "rgba(255, 255, 255, 0.22)" if dark else "rgba(255, 255, 255, 0.90)"
+            fg = "#ffffff" if dark else "#111622"
+            bg = "rgba(255, 255, 255, 0.10)" if dark else "rgba(246, 249, 255, 0.72)"
+            bd = "rgba(255, 255, 255, 0.22)" if dark else "rgba(20, 28, 48, 0.20)"
             self.btn_hero_account.setStyleSheet(
                 f"QPushButton {{ background: {bg}; color: {fg}; border: 1.2px solid {bd}; "
-                f"border-radius: 17px; padding: 6px 15px; font-weight: 900; }} "
-                f"QPushButton:hover {{ background: {'rgba(255,255,255,0.22)' if dark else 'rgba(255,255,255,0.92)'}; }}"
+                f"border-radius: 16px; padding: 6px 15px; font-weight: 900; }} "
+                f"QPushButton:hover {{ background: {'rgba(255,255,255,0.22)' if dark else 'rgba(255,255,255,0.94)'}; }}"
             )
 
 
@@ -8720,11 +8930,11 @@ class SearchPage(SmoothWheelMixin, QScrollArea):
             f"QPushButton {{ background: {accent_hex()}; color: #ffffff; border: 2px solid rgba(255, 255, 255, 0.48); border-radius: 19px; min-height: 0; padding: 6px 24px; font-weight: 900; font-size: 10pt; }} "
             f"QPushButton:hover {{ background: {accent_light().name()}; border-color: rgba(255, 255, 255, 0.78); }}"
         )
-        bg = "rgba(255, 255, 255, 0.12)" if dark else "rgba(255, 255, 255, 0.72)"
-        bd = "rgba(255, 255, 255, 0.28)" if dark else "rgba(255, 255, 255, 0.85)"
-        fg = "rgba(235, 240, 252, 0.92)" if dark else "rgba(30, 34, 46, 0.90)"
+        bg = "rgba(255, 255, 255, 0.12)" if dark else "rgba(246, 249, 255, 0.74)"
+        bd = "rgba(255, 255, 255, 0.28)" if dark else "rgba(20, 28, 48, 0.20)"
+        fg = "rgba(235, 240, 252, 0.92)" if dark else "#111622"
         self.count_pill.setStyleSheet(
-            f"font-size: 8.5pt; font-weight: 800; color: {fg}; background: {bg}; border: 2px solid {bd}; border-radius: 16px; padding: 4px 13px;"
+            f"font-size: 8.5pt; font-weight: 800; color: {fg}; background: {bg}; border: 1.4px solid {bd}; border-radius: 14px; padding: 4px 13px;"
         )
 
     def set_offline_songs(self, songs):
@@ -8823,8 +9033,269 @@ class SearchPage(SmoothWheelMixin, QScrollArea):
                   self.lbl_artists, self.grid_artists, self.lbl_albums, self.grid_albums, self.lbl_songs, self.table):
             w.hide()
 
+class GlassBackButton(QAbstractButton):
+    """Curved iOS 27 Liquid Glass capsule Back button with bold chevron and hover glow."""
+    def __init__(self, text: str = "Back", parent=None):
+        super().__init__(parent)
+        self.label_text = text
+        self.setFixedSize(92, 34)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Go Back")
+        self._hv = 0.0
+        self._goal = 0.0
+        self._tmr = QTimer(self)
+        self._tmr.timeout.connect(self._tick)
+
+    def _tick(self):
+        self._hv += (self._goal - self._hv) * 0.25
+        if abs(self._goal - self._hv) < 0.015:
+            self._hv = self._goal
+            self._tmr.stop()
+        self.update()
+
+    def enterEvent(self, event):
+        self._goal = 1.0
+        if not self._tmr.isActive():
+            self._tmr.start(10)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._goal = 0.0
+        if not self._tmr.isActive():
+            self._tmr.start(10)
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+        r = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+        rad = (h - 2.0) * 0.5
+        dark = bool(SETTINGS.get("dark", True))
+        enabled = self.isEnabled()
+        hv = self._hv if enabled else 0.0
+
+        bg = QLinearGradient(r.topLeft(), r.bottomRight())
+        if dark:
+            a0 = int((34 + 34 * hv) if enabled else 16)
+            a1 = int((18 + 22 * hv) if enabled else 9)
+            bg.setColorAt(0.0, QColor(255, 255, 255, a0))
+            bg.setColorAt(1.0, QColor(255, 255, 255, a1))
+        else:
+            a0 = int((175 + 48 * hv) if enabled else 110)
+            a1 = int((145 + 45 * hv) if enabled else 90)
+            bg.setColorAt(0.0, QColor(255, 255, 255, a0))
+            bg.setColorAt(1.0, QColor(232, 238, 250, a1))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(r, rad, rad)
+        draw_glass_bevel_rim(
+            p, r, rad, is_dark=dark, width=1.45,
+            alpha_mul=(0.95 if hv > 0.2 else 0.72) if enabled else 0.35,
+        )
+
+        fg = (QColor(246, 250, 255, 248 if enabled else 96) if dark
+              else QColor(18, 24, 36, 242 if enabled else 100))
+        # Thick rounded vector chevron arrow
+        cx, cy = 22.0, h * 0.5
+        p.setPen(QPen(fg, 2.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawLine(QPointF(cx + 3.2, cy - 5.2), QPointF(cx - 2.6, cy))
+        p.drawLine(QPointF(cx - 2.6, cy), QPointF(cx + 3.2, cy + 5.2))
+        p.setFont(QFont(FONT_FAMILY, 9, QFont.Weight.Black))
+        p.drawText(QRectF(33.0, 0.0, w - 42.0, h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.label_text)
+
+
+class DolbyAtmosPillButton(QAbstractButton):
+    """True QPainter-curved iOS 27 Liquid Glass capsule badge for Dolby Atmos Spatial Audio."""
+    def __init__(self, text: str = "◎  Dolby Atmos", parent=None):
+        super().__init__(parent)
+        self._label = text
+        self._active = False
+        self._hv = 0.0
+        self._goal = 0.0
+        self.setFixedHeight(26)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Dolby Atmos Spatial Audio — click for spatial controls")
+        self._tmr = QTimer(self)
+        self._tmr.timeout.connect(self._tick)
+
+    def _tick(self):
+        self._hv += (self._goal - self._hv) * 0.25
+        if abs(self._goal - self._hv) < 0.015:
+            self._hv = self._goal
+            self._tmr.stop()
+        self.update()
+
+    def enterEvent(self, event):
+        self._goal = 1.0
+        if not self._tmr.isActive():
+            self._tmr.start(10)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._goal = 0.0
+        if not self._tmr.isActive():
+            self._tmr.start(10)
+        super().leaveEvent(event)
+
+    def set_atmos_state(self, active: bool, label: str):
+        self._active = bool(active)
+        if self._label != label:
+            self._label = label
+            self.updateGeometry()
+        self.update()
+
+    def sizeHint(self) -> QSize:
+        f = QFont(FONT_FAMILY, 8, QFont.Weight.Black)
+        f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.4)
+        fm = QFontMetrics(f)
+        tw = fm.horizontalAdvance(self._label)
+        return QSize(max(120, tw + 28), 26)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+        r = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+        rad = r.height() * 0.5
+        dark = bool(SETTINGS.get("dark", True))
+        hv = self._hv
+
+        bg = QLinearGradient(r.topLeft(), r.bottomRight())
+        if self._active:
+            bg.setColorAt(0.0, QColor(14, 165, 233, int(205 + 40 * hv)) if dark else QColor(10, 132, 255, int(218 + 30 * hv)))
+            bg.setColorAt(1.0, QColor(10, 132, 255, int(185 + 45 * hv)) if dark else QColor(56, 189, 248, int(200 + 35 * hv)))
+        elif dark:
+            bg.setColorAt(0.0, QColor(255, 255, 255, int(26 + 24 * hv)))
+            bg.setColorAt(1.0, QColor(255, 255, 255, int(14 + 18 * hv)))
+        else:
+            bg.setColorAt(0.0, QColor(246, 249, 255, int(180 + 48 * hv)))
+            bg.setColorAt(1.0, QColor(224, 232, 248, int(165 + 45 * hv)))
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(r, rad, rad)
+
+        # Specular glass sheen on top half
+        sheen = QLinearGradient(r.topLeft(), QPointF(r.left(), r.center().y()))
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 70 if self._active else (38 if dark else 110)))
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.setBrush(sheen)
+        p.drawRoundedRect(r.adjusted(1.5, 1.0, -1.5, -r.height() * 0.42), rad * 0.85, rad * 0.85)
+
+        if self._active:
+            p.setPen(QPen(QColor(186, 230, 253, int(215 + 38 * hv)), 1.4))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(r, rad, rad)
+        else:
+            draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.35, alpha_mul=(0.95 if hv > 0.2 else 0.72))
+
+        f = QFont(FONT_FAMILY, 8, QFont.Weight.Black)
+        f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.4)
+        p.setFont(f)
+        if self._active:
+            fg = QColor(242, 250, 255, 252)
+        elif dark:
+            fg = QColor(225, 232, 246, int(215 + 38 * hv))
+        else:
+            fg = QColor(17, 22, 34, int(225 + 25 * hv))
+        p.setPen(fg)
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, self._label)
+
+
+class DetailOrbButton(QAbstractButton):
+    """Mathematically circular Liquid Glass orb action button (Play / Shuffle / Queue) — never clamps square."""
+    def __init__(self, kind: str = "play", size: int = 44, tooltip: str = "", parent=None):
+        super().__init__(parent)
+        self.kind = kind
+        self.setFixedSize(int(size), int(size))
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        if tooltip:
+            self.setToolTip(tooltip)
+        self._hv = 0.0
+        self._goal = 0.0
+        self._tmr = QTimer(self)
+        self._tmr.timeout.connect(self._tick)
+
+    def _tick(self):
+        self._hv += (self._goal - self._hv) * 0.26
+        if abs(self._goal - self._hv) < 0.015:
+            self._hv = self._goal
+            self._tmr.stop()
+        self.update()
+
+    def enterEvent(self, event):
+        self._goal = 1.0
+        if not self._tmr.isActive():
+            self._tmr.start(10)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._goal = 0.0
+        if not self._tmr.isActive():
+            self._tmr.start(10)
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        s = float(min(self.width(), self.height()))
+        hv = self._hv
+        pad = 2.5 - 1.2 * hv
+        r = QRectF(pad, pad, s - 2.0 * pad, s - 2.0 * pad)
+        dark = bool(SETTINGS.get("dark", True))
+
+        if self.kind == "play":
+            ac = accent()
+            grad = QRadialGradient(r.center() - QPointF(s * 0.16, s * 0.18), s * 0.72)
+            grad.setColorAt(0.0, ac.lighter(128 if hv > 0.2 else 115))
+            grad.setColorAt(1.0, ac.darker(110))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(grad)
+            p.drawEllipse(r)
+            draw_glass_bevel_rim(p, r, r.width() * 0.5, is_dark=True, width=1.8, alpha_mul=0.95)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 250))
+            cx, cy = r.center().x(), r.center().y()
+            d = s * 0.19
+            tri = QPainterPath()
+            tri.moveTo(cx - d * 0.65, cy - d)
+            tri.lineTo(cx + d * 1.15, cy)
+            tri.lineTo(cx - d * 0.65, cy + d)
+            tri.closeSubpath()
+            p.drawPath(tri)
+            return
+
+        bg = QLinearGradient(r.topLeft(), r.bottomRight())
+        if dark:
+            bg.setColorAt(0.0, QColor(255, 255, 255, int(42 + 34 * hv)))
+            bg.setColorAt(1.0, QColor(255, 255, 255, int(20 + 20 * hv)))
+            fg = accent_light() if hv > 0.35 else QColor(246, 250, 255, 240)
+        else:
+            bg.setColorAt(0.0, QColor(255, 255, 255, int(195 + 40 * hv)))
+            bg.setColorAt(1.0, QColor(230, 238, 252, int(165 + 40 * hv)))
+            fg = accent() if hv > 0.35 else QColor(22, 28, 42, 238)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawEllipse(r)
+        draw_glass_bevel_rim(p, r, r.width() * 0.5, is_dark=dark, width=1.5, alpha_mul=0.95 if hv > 0.2 else 0.72)
+
+        cx, cy = r.center().x(), r.center().y()
+        p.setPen(QPen(fg, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        if self.kind == "plus":
+            p.drawLine(QPointF(cx - 6.0, cy), QPointF(cx + 6.0, cy))
+            p.drawLine(QPointF(cx, cy - 6.0), QPointF(cx, cy + 6.0))
+        else:  # shuffle
+            p.drawLine(QPointF(cx - 6.5, cy - 4.0), QPointF(cx + 6.5, cy + 4.0))
+            p.drawLine(QPointF(cx - 6.5, cy + 4.0), QPointF(cx + 6.5, cy - 4.0))
+            p.drawLine(QPointF(cx + 3.2, cy - 4.4), QPointF(cx + 6.5, cy - 4.0))
+            p.drawLine(QPointF(cx + 5.8, cy - 0.8), QPointF(cx + 6.5, cy - 4.0))
+            p.drawLine(QPointF(cx + 3.2, cy + 4.4), QPointF(cx + 6.5, cy + 4.0))
+            p.drawLine(QPointF(cx + 5.8, cy + 0.8), QPointF(cx + 6.5, cy + 4.0))
+
+
 class DetailPage(QWidget):
-    """Album / playlist (track table) or artist (album grid) with a big header."""
+    """Album / playlist (track table) or artist (album grid) with curved Liquid Glass hero header."""
     play_clicked = pyqtSignal()
     shuffle_clicked = pyqtSignal()
     queue_clicked = pyqtSignal()
@@ -8836,9 +9307,10 @@ class DetailPage(QWidget):
         self.circle = False
         self.tint = None
         v = QVBoxLayout(self)
-        v.setContentsMargins(28, 6, 28, 0)
+        v.setContentsMargins(28, 16, 28, 8)
         v.setSpacing(14)
         head = QHBoxLayout()
+        head.setContentsMargins(14, 10, 14, 10)
         head.setSpacing(22)
         self.cover = QLabel()
         self.cover.setFixedSize(168, 168)
@@ -8848,22 +9320,15 @@ class DetailPage(QWidget):
         self.kind_lbl = QLabel("")
         self.title_lbl = QLabel("")
         self.title_lbl.setWordWrap(True)
-        self.title_lbl.setStyleSheet("font-size: 30pt; font-weight: 900; letter-spacing: -0.7px;")
+        self.title_lbl.setStyleSheet("font-size: 30pt; font-weight: 900; letter-spacing: -0.7px; background: transparent;")
         self.sub_lbl = QLabel("")
-        self.sub_lbl.setStyleSheet("color: rgba(150, 156, 168, 0.98); font-size: 10pt;")
+        self.sub_lbl.setStyleSheet("font-size: 10pt; font-weight: 800; background: transparent;")
         btns = QHBoxLayout()
-        btns.setSpacing(8)
-        self.btn_play = QPushButton("▶")
-        self.btn_shuffle = QPushButton("⤮")
-        self.btn_queue = QPushButton("＋")
-        self.btn_play.setFixedSize(56, 56)
-        self.btn_shuffle.setFixedSize(42, 42)
-        self.btn_queue.setFixedSize(42, 42)
-        self.btn_play.setToolTip("Play")
-        self.btn_shuffle.setToolTip("Shuffle play")
-        self.btn_queue.setToolTip("Add to queue")
+        btns.setSpacing(10)
+        self.btn_play = DetailOrbButton("play", 52, "Play")
+        self.btn_shuffle = DetailOrbButton("shuffle", 42, "Shuffle play")
+        self.btn_queue = DetailOrbButton("plus", 42, "Add to queue")
         for b in (self.btn_play, self.btn_shuffle, self.btn_queue):
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
             btns.addWidget(b, 0, Qt.AlignmentFlag.AlignVCenter)
         btns.addStretch(1)
         self.btn_play.clicked.connect(self.play_clicked.emit)
@@ -8873,13 +9338,12 @@ class DetailPage(QWidget):
         info.addWidget(self.kind_lbl)
         info.addWidget(self.title_lbl)
         info.addWidget(self.sub_lbl)
-        info.addSpacing(10)
+        info.addSpacing(8)
         info.addLayout(btns)
         info.addStretch(1)
         head.addLayout(info, 1)
         v.addLayout(head)
         self.status = QLabel("")
-        self.status.setStyleSheet("color: rgba(150, 156, 168, 0.95);")
         v.addWidget(self.status)
         self.table = TrackTable()
         self.grid = MediaGrid(win.request_cover)
@@ -8888,31 +9352,53 @@ class DetailPage(QWidget):
         self.restyle()
 
     def restyle(self):
-        self.kind_lbl.setStyleSheet(f"color: {accent_light().name()}; font-size: 8.6pt; font-weight: 900; letter-spacing: 1.2px;")
-        self.btn_play.setStyleSheet(f"QPushButton {{ background: {accent_hex()}; color: #ffffff; border: 2px solid rgba(255, 255, 255, 0.48); border-radius: 28px;"
-                                    f" padding: 0 0 0 3px; font-size: 17pt; }} QPushButton:hover {{ background: {accent_light().name()}; border-color: #ffffff; }}")
-        ring = "rgba(255, 255, 255, 0.42)" if SETTINGS.get("dark", True) else "rgba(255, 255, 255, 0.85)"
-        small = (f"QPushButton {{ background: rgba(255, 255, 255, 0.10); border: 2px solid {ring}; border-radius: 21px; padding: 0 0 2px 0;"
-                 f" font-size: 14pt; }} QPushButton:hover {{ border-color: {accent_light().name()}; color: {accent_light().name()}; }}")
-        self.btn_shuffle.setStyleSheet(small)
-        self.btn_queue.setStyleSheet(small)
+        dark = bool(SETTINGS.get("dark", True))
+        self.kind_lbl.setStyleSheet(
+            f"color: {(accent_light() if dark else accent()).name()}; font-size: 8.6pt; font-weight: 900; letter-spacing: 1.2px; background: transparent;"
+        )
+        sub_c = "rgba(218, 226, 244, 0.86)" if dark else "rgba(38, 46, 66, 0.88)"
+        self.sub_lbl.setStyleSheet(f"color: {sub_c}; font-size: 10pt; font-weight: 800; background: transparent;")
+        self.status.setStyleSheet(f"color: {sub_c}; font-size: 9.5pt; font-weight: 800; background: transparent;")
+        for b in (self.btn_play, self.btn_shuffle, self.btn_queue):
+            b.update()
+        self.update()
 
     def set_tint(self, color):
         self.tint = color
         self.update()
 
     def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        dark = bool(SETTINGS.get("dark", True))
+        banner = QRectF(18.0, 4.0, max(60.0, float(self.width()) - 36.0), 204.0)
+        rad = 26.0
+        path = QPainterPath()
+        path.addRoundedRect(banner, rad, rad)
+        p.save()
+        p.setClipPath(path)
+        g = QLinearGradient(banner.topLeft(), banner.bottomRight())
         if self.tint is not None and SETTINGS.get("dynamic_color", True):
-            p = QPainter(self)
-            g = QLinearGradient(0, 0, 0, 400)
             c = QColor(self.tint)
-            c.setAlpha(125 if SETTINGS.get("dark", True) else 95)
-            g.setColorAt(0.0, c)
-            c2 = QColor(self.tint)
-            c2.setAlpha(0)
-            g.setColorAt(1.0, c2)
-            p.fillRect(QRectF(0, 0, self.width(), 400), QBrush(g))
-            p.end()
+            if dark:
+                g.setColorAt(0.0, QColor(int(c.red() * 0.42), int(c.green() * 0.42), int(c.blue() * 0.42), 145))
+                g.setColorAt(1.0, QColor(14, 16, 24, 128))
+            else:
+                g.setColorAt(0.0, QColor(min(255, int(c.red() * 0.45 + 145)), min(255, int(c.green() * 0.45 + 150)), min(255, int(c.blue() * 0.45 + 155)), 162))
+                g.setColorAt(1.0, QColor(232, 238, 249, 148))
+        else:
+            if dark:
+                g.setColorAt(0.0, QColor(255, 255, 255, 24))
+                g.setColorAt(1.0, QColor(255, 255, 255, 10))
+            else:
+                g.setColorAt(0.0, QColor(255, 255, 255, 162))
+                g.setColorAt(1.0, QColor(232, 238, 249, 136))
+        p.fillRect(banner, QBrush(g))
+        p.restore()
+        draw_glass_bevel_rim(
+            p, banner, rad, is_dark=dark, width=1.4, alpha_mul=0.68,
+            tint=QColor(self.tint) if (self.tint is not None and SETTINGS.get("dynamic_color", True)) else None,
+        )
 
     def set_cover(self, pm):
         self.cover.setPixmap(rounded_pixmap(pm, 168, 22.0, circle=self.circle))
@@ -8981,43 +9467,37 @@ class ConnectPrompt(QWidget):
                                   f" padding: 10px 24px; font-weight: 800; font-size: 10.5pt; }}"
                                   f" QPushButton:hover {{ background: {accent_light().name()}; }}")
 
-class ServerDialog(QDialog):
+class ServerDialog(LiquidGlassDialog):
     def __init__(self, win):
-        super().__init__(win)
-        self.win = win
-        self.setWindowTitle("OxygenCloud & Media Servers")
-        self.resize(520, 500)
+        super().__init__(win, "OxygenCloud & Media Servers", 560, 590)
+        self.setMinimumSize(490, 520)
+        self.setStyleSheet(self._dialog_qss())
         cfg = SETTINGS.get("server") or {}
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(22, 18, 22, 18)
-        lay.setSpacing(10)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 16)
+        panel = FrostedGlassFrame(radius=28.0, is_dark=bool(SETTINGS.get("dark", True)))
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(22, 20, 22, 18)
+        lay.setSpacing(12)
 
         # ---- Built-in Personal OxygenCloud Server Card ----
-        cloud_box = QFrame()
-        cloud_box.setStyleSheet(
-            "QFrame { background: rgba(255, 255, 255, 0.08); border: 2px solid rgba(255, 255, 255, 0.28); border-radius: 24px; }"
-        )
-        cb = QVBoxLayout(cloud_box)
-        cb.setContentsMargins(16, 14, 16, 14)
-        cb.setSpacing(8)
-        ch = QLabel("☁  OxygenCloud Personal Server")
-        ch.setStyleSheet("font-size: 13pt; font-weight: 800; background: transparent; border: none;")
-        cb.addWidget(ch)
-
+        cloud_card = SettingsGlassCard("OXYGENCLOUD PERSONAL SERVER")
+        cb = cloud_card.body_layout()
         srv = getattr(win, "cloud_server", None)
         urls = srv.urls() if srv else ([win.cloud_base_url()] if win.cloud_base_url() else [])
         lan_txt = "  ·  ".join(urls) if urls else "Not running"
-        self.cloud_info = QLabel(f"● Online  ({lan_txt})" if srv else "Cloud server inactive")
+        self.cloud_info = QLabel(f"Online  ·  {lan_txt}" if srv else "Cloud server inactive")
+        self.cloud_info.setObjectName("sgRowSub")
         self.cloud_info.setWordWrap(True)
-        self.cloud_info.setStyleSheet("font-size: 9pt; color: rgba(210, 222, 240, 0.85); background: transparent; border: none;")
         cb.addWidget(self.cloud_info)
 
         cbtns = QHBoxLayout()
         cbtns.setSpacing(8)
-        btn_cloud_use = QPushButton("Connect App to Cloud")
+        btn_cloud_use = QPushButton("Connect to Cloud")
+        btn_cloud_use.setObjectName("primaryGlassBtn")
         btn_cloud_use.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_cloud_use.clicked.connect(self.connect_local_cloud)
-        btn_cloud_up = QPushButton("＋ Upload Song")
+        btn_cloud_up = QPushButton("Upload Song")
         btn_cloud_up.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_cloud_up.clicked.connect(self.upload_to_cloud)
         btn_cloud_web = QPushButton("Open Web Player")
@@ -9027,45 +9507,47 @@ class ServerDialog(QDialog):
         cbtns.addWidget(btn_cloud_up)
         cbtns.addWidget(btn_cloud_web)
         cb.addLayout(cbtns)
-        lay.addWidget(cloud_box)
+        lay.addWidget(cloud_card)
 
-        lay.addSpacing(4)
-        head = QLabel("External Server (Navidrome / Subsonic / Jellyfin)")
-        head.setStyleSheet("font-size: 11.5pt; font-weight: 700;")
-        lay.addWidget(head)
-
-        lay.addWidget(QLabel("Server type"))
+        ext_card = SettingsGlassCard("EXTERNAL SERVER (NAVIDROME · SUBSONIC · JELLYFIN)")
+        ev = ext_card.body_layout()
+        ev.setSpacing(7)
+        ev.addWidget(QLabel("Server type"))
         self.combo_type = QComboBox()
         self.combo_type.addItem("Navidrome / Subsonic / OpenSubsonic", "subsonic")
         self.combo_type.addItem("Jellyfin", "jellyfin")
         self.combo_type.setCurrentIndex(max(0, self.combo_type.findData(cfg.get("type", "subsonic"))))
-        lay.addWidget(self.combo_type)
+        ev.addWidget(self.combo_type)
 
-        lay.addWidget(QLabel("Server address"))
+        ev.addWidget(QLabel("Server address"))
         self.edit_url = QLineEdit(cfg.get("url", ""))
         self.edit_url.setPlaceholderText("https://music.example.com   or   192.168.1.20:4533")
-        lay.addWidget(self.edit_url)
-        lay.addWidget(QLabel("Username"))
+        ev.addWidget(self.edit_url)
+        ev.addWidget(QLabel("Username"))
         self.edit_user = QLineEdit(cfg.get("user", ""))
-        lay.addWidget(self.edit_user)
-        lay.addWidget(QLabel("Password"))
+        ev.addWidget(self.edit_user)
+        ev.addWidget(QLabel("Password"))
         self.edit_pass = QLineEdit()
         self.edit_pass.setEchoMode(QLineEdit.EchoMode.Password)
-        self.edit_pass.setPlaceholderText("only used to sign in - not saved")
+        self.edit_pass.setPlaceholderText("Only used to sign in — never stored")
         self.edit_pass.returnPressed.connect(self.connect_clicked)
-        lay.addWidget(self.edit_pass)
+        ev.addWidget(self.edit_pass)
+        lay.addWidget(ext_card)
 
         self.status = QLabel("")
         self.status.setWordWrap(True)
-        self.status.setStyleSheet("font-size: 9pt;")
+        self.status.setObjectName("sgRowSub")
         lay.addWidget(self.status)
         lay.addStretch(1)
 
         row = QHBoxLayout()
+        row.setSpacing(8)
         self.btn_disconnect = QPushButton("Disconnect")
+        self.btn_disconnect.setObjectName("dangerGlassBtn")
         self.btn_disconnect.setVisible(bool(cfg.get("url")))
         btn_cancel = QPushButton("Cancel")
         self.btn_connect = QPushButton("Connect")
+        self.btn_connect.setObjectName("primaryGlassBtn")
         self.btn_connect.setDefault(True)
         self.btn_disconnect.clicked.connect(self.disconnect_clicked)
         btn_cancel.clicked.connect(self.reject)
@@ -9075,6 +9557,7 @@ class ServerDialog(QDialog):
         row.addWidget(btn_cancel)
         row.addWidget(self.btn_connect)
         lay.addLayout(row)
+        root.addWidget(panel)
 
     def connect_local_cloud(self):
         base = self.win.cloud_base_url()
@@ -9904,8 +10387,8 @@ class LibraryDelegate(QStyledItemDelegate):
         if compact or r.width() < 96:            # collapsed rail: covers only
             painter.restore()
             return
-        fg = QColor(248, 250, 255) if dark else QColor(29, 29, 31)
-        sub = QColor(214, 220, 234, 220) if dark else QColor(96, 102, 116)
+        fg = QColor(248, 250, 255) if dark else QColor(15, 20, 32)
+        sub = QColor(206, 214, 232, 224) if dark else QColor(54, 64, 84)
         f1, f2 = QFont(FONT_FAMILY), QFont(FONT_FAMILY)
         f1.setPointSizeF(10.0)
         f1.setWeight(QFont.Weight.ExtraBold)
@@ -10063,10 +10546,13 @@ class QuickTile(QAbstractButton):
         path = QPainterPath()
         path.addRoundedRect(rect, 20.0, 20.0)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(255, 255, 255, int(16 + 26 * hv)) if dark else QColor(255, 255, 255, int(168 + 48 * hv)))
+        painter.setBrush(QColor(255, 255, 255, int(13 + 22 * hv)) if dark else QColor(246, 249, 255, int(142 + 46 * hv)))
         painter.drawPath(path)
-        draw_glass_bevel_rim(painter, rect, 20.0, is_dark=dark, width=1.1 + 0.5 * hv,
-                             alpha_mul=0.38 + 0.62 * hv, tint=accent_light() if hv > 0.2 else None)
+        draw_glass_bevel_rim(
+            painter, rect, 20.0, is_dark=dark, width=1.15 + 0.45 * hv,
+            alpha_mul=0.38 + 0.62 * hv,
+            tint=accent_light() if hv > 0.2 else (None if dark else QColor(90, 110, 148)),
+        )
         painter.save()
         painter.setClipPath(path)
         cover = QRectF(0, 0, self.height(), self.height())
@@ -10248,26 +10734,26 @@ class AmbientBackdrop(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
-        # 1. Deep nocturnal cosmic gradient / crisp pearlescent silk base
+        # 1. Deep nocturnal obsidian gradient / cool misty glacial frost base
         base_grad = QLinearGradient(0.0, 0.0, float(bw), float(bh))
         if self.is_dark:
-            base_grad.setColorAt(0.0, QColor("#060914"))
-            base_grad.setColorAt(0.50, QColor("#0b1020"))
-            base_grad.setColorAt(1.0, QColor("#05070f"))
+            base_grad.setColorAt(0.0, QColor("#03050a"))
+            base_grad.setColorAt(0.50, QColor("#060912"))
+            base_grad.setColorAt(1.0, QColor("#020308"))
         else:
-            base_grad.setColorAt(0.0, QColor("#ebf1fc"))
-            base_grad.setColorAt(0.55, QColor("#f6f8fe"))
-            base_grad.setColorAt(1.0, QColor("#e8eef9"))
+            base_grad.setColorAt(0.0, QColor("#b8c6dc"))
+            base_grad.setColorAt(0.55, QColor("#cad5e8"))
+            base_grad.setColorAt(1.0, QColor("#b4c2d8"))
         p.fillRect(0, 0, bw, bh, QBrush(base_grad))
 
         # 2. Ultra-soft ambient cover diffusion across the entire window backdrop
         if not self._cover_ambient.isNull() and SETTINGS.get("dynamic_color", True):
             p.save()
-            p.setOpacity(0.66 if self.is_dark else 0.26)
+            p.setOpacity(0.46 if self.is_dark else 0.34)
             p.drawPixmap(0, 0, bw, bh, self._cover_ambient)
             p.restore()
-            # Light atmospheric scrim so refracted cover hues shine boldly through Liquid Glass panels
-            scrim = QColor(6, 9, 18, 54) if self.is_dark else QColor(246, 249, 255, 138)
+            # Controlled scrim so glass stays deep in Dark mode & readable in Light mode
+            scrim = QColor(4, 6, 12, 136) if self.is_dark else QColor(186, 198, 220, 134)
             p.fillRect(0, 0, bw, bh, scrim)
 
         # 3. Vibrant flowing aurora color waves & bokeh pools (visibly refracted by glass edges)
@@ -10277,14 +10763,14 @@ class AmbientBackdrop(QWidget):
             pastel_cols = []
             for c in cols:
                 ch, cs, _cv, _ = c.getHsvF()
-                pastel_cols.append(QColor.fromHsvF(max(0.0, ch), min(0.82, max(0.45, cs)), 0.98))
+                pastel_cols.append(QColor.fromHsvF(max(0.0, ch), min(0.85, max(0.52, cs)), 0.80))
             cols = pastel_cols
         orbs = (
-            (0.14 + 0.06 * math.sin(ph * 0.55), 0.18 + 0.07 * math.cos(ph * 0.42), 0.56, cols[0], 178 if self.is_dark else 145),
-            (0.84 + 0.06 * math.cos(ph * 0.48), 0.22 + 0.06 * math.sin(ph * 0.62), 0.54, cols[1], 162 if self.is_dark else 132),
-            (0.24 + 0.07 * math.cos(ph * 0.37), 0.84 + 0.05 * math.sin(ph * 0.51), 0.56, cols[2], 168 if self.is_dark else 136),
-            (0.76 + 0.05 * math.sin(ph * 0.44), 0.78 + 0.06 * math.cos(ph * 0.39), 0.58, cols[3], 152 if self.is_dark else 124),
-            (0.50, 0.46, 0.42, cols[1].lighter(120), 96 if self.is_dark else 84),
+            (0.14 + 0.06 * math.sin(ph * 0.55), 0.18 + 0.07 * math.cos(ph * 0.42), 0.56, cols[0], 116 if self.is_dark else 104),
+            (0.84 + 0.06 * math.cos(ph * 0.48), 0.22 + 0.06 * math.sin(ph * 0.62), 0.54, cols[1], 106 if self.is_dark else 96),
+            (0.24 + 0.07 * math.cos(ph * 0.37), 0.84 + 0.05 * math.sin(ph * 0.51), 0.56, cols[2], 110 if self.is_dark else 98),
+            (0.76 + 0.05 * math.sin(ph * 0.44), 0.78 + 0.06 * math.cos(ph * 0.39), 0.58, cols[3], 98 if self.is_dark else 88),
+            (0.50, 0.46, 0.42, cols[1].lighter(115), 54 if self.is_dark else 58),
         )
         if self.is_dark:
             p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Screen)
@@ -10303,8 +10789,8 @@ class AmbientBackdrop(QWidget):
         # 4. Luminous sweeping silk aurora wave & gentle corner depth vignette
         ribbon = QLinearGradient(0.0, bh * 0.10, bw * 0.94, bh * 0.90)
         rc0 = QColor(cols[0]); rc0.setAlpha(0)
-        rc1 = QColor(cols[1].lighter(130)); rc1.setAlpha(46 if self.is_dark else 64)
-        rc2 = QColor(cols[2].lighter(120)); rc2.setAlpha(0)
+        rc1 = QColor(cols[1].lighter(120)); rc1.setAlpha(28 if self.is_dark else 42)
+        rc2 = QColor(cols[2].lighter(115)); rc2.setAlpha(0)
         ribbon.setColorAt(0.0, rc0)
         ribbon.setColorAt(0.48, rc1)
         ribbon.setColorAt(1.0, rc2)
@@ -10312,7 +10798,7 @@ class AmbientBackdrop(QWidget):
 
         vig = QRadialGradient(bw * 0.5, bh * 0.48, max(bw, bh) * 0.85)
         vig.setColorAt(0.0, QColor(0, 0, 0, 0))
-        vig.setColorAt(1.0, QColor(3, 5, 10, 48 if self.is_dark else 14))
+        vig.setColorAt(1.0, QColor(2, 3, 8, 86 if self.is_dark else 26))
         p.fillRect(0, 0, bw, bh, QBrush(vig))
 
         p.end()
@@ -11449,10 +11935,10 @@ class NowPlayingPlayBar(QFrame):
                 bg_g.setColorAt(0.5, QColor(20, 24, 36, 102))
                 bg_g.setColorAt(1.0, QColor(16, 18, 28, 120))
         else:
-            hi = None
+            hi = QColor(70, 90, 130)
             bg_g = QLinearGradient(r.topLeft(), r.bottomRight())
-            bg_g.setColorAt(0.0, QColor(255, 255, 255, 212))
-            bg_g.setColorAt(1.0, QColor(242, 246, 255, 188))
+            bg_g.setColorAt(0.0, QColor(244, 248, 255, 168))
+            bg_g.setColorAt(1.0, QColor(220, 229, 245, 146))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QBrush(bg_g))
         painter.drawPath(path)
@@ -11774,10 +12260,11 @@ class OxygenMusic(QMainWindow):
         # Centered Now Playing frosted card (left: cover + title + playbar, right: synced lyrics + bottom pill)
         self.np_card = NowPlayingGlassCard(is_dark=self.is_dark_mode, parent=overlay_container)
         npc_main = QHBoxLayout(self.np_card)
-        npc_main.setContentsMargins(28, 22, 28, 20)
-        npc_main.setSpacing(26)
+        npc_main.setContentsMargins(24, 20, 24, 18)
+        npc_main.setSpacing(20)
 
         self.np_left_col = QWidget()
+        self.np_left_col.setMaximumWidth(375)
         npc_l = QVBoxLayout(self.np_left_col)
         npc_l.setContentsMargins(0, 4, 0, 4)
         npc_l.setSpacing(12)
@@ -11804,15 +12291,24 @@ class OxygenMusic(QMainWindow):
         self.np_audio_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.np_audio_badge.setFixedHeight(22)
         self.np_audio_badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-        self.np_audio_badge.setStyleSheet(
-            "font-size: 7.8pt; font-weight: 800; letter-spacing: 0.4px; color: rgba(232, 238, 248, 0.90); "
-            "background: rgba(255, 255, 255, 0.11); border: 1.8px solid rgba(255, 255, 255, 0.24); "
-            "border-radius: 11px; padding: 1px 10px;"
-        )
         self.np_audio_badge.hide()
+
+        self.np_atmos_btn = DolbyAtmosPillButton("◎  Dolby Atmos")
+        self.np_atmos_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.np_atmos_btn.clicked.connect(self.open_atmos_menu)
+
+        badge_row = QHBoxLayout()
+        badge_row.setContentsMargins(0, 2, 0, 0)
+        badge_row.setSpacing(6)
+        badge_row.addStretch(1)
+        badge_row.addWidget(self.np_audio_badge)
+        badge_row.addWidget(self.np_atmos_btn)
+        badge_row.addStretch(1)
+
         tb_l.addWidget(self.np_title_lbl)
         tb_l.addWidget(self.np_artist_lbl)
-        tb_l.addWidget(self.np_audio_badge, 0, Qt.AlignmentFlag.AlignHCenter)
+        tb_l.addLayout(badge_row)
+        self._style_audio_badge()
         npc_l.addWidget(self.np_title_box)
 
         # Frosted rounded playbar container directly beneath cover & title
@@ -11888,7 +12384,7 @@ class OxygenMusic(QMainWindow):
 
         np_bot_row = QHBoxLayout()
         np_bot_row.setContentsMargins(0, 0, 0, 0)
-        np_bot_row.setSpacing(8)
+        np_bot_row.setSpacing(6)
         np_bot_row.addStretch(1)
 
         self.np_sync_pill = QPushButton("⏱ Sync")
@@ -11897,7 +12393,7 @@ class OxygenMusic(QMainWindow):
         self.np_sync_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.np_sync_pill.setStyleSheet(
             "QPushButton { background: rgba(255, 255, 255, 0.12); border: 1.2px solid rgba(255, 255, 255, 0.18); "
-            "border-radius: 17px; padding: 6px 13px; font-size: 8.6pt; font-weight: 800; color: rgba(242, 245, 252, 0.95); } "
+            "border-radius: 14px; padding: 5px 10px; font-size: 8.2pt; font-weight: 800; color: rgba(242, 245, 252, 0.95); } "
             "QPushButton:hover { background: rgba(255, 255, 255, 0.22); border-color: rgba(255, 255, 255, 0.44); }"
         )
         self.np_sync_pill.clicked.connect(self.open_lyrics_sync_menu)
@@ -11909,20 +12405,20 @@ class OxygenMusic(QMainWindow):
         self.np_vibe_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.np_vibe_pill.setStyleSheet(
             "QPushButton { background: rgba(255, 255, 255, 0.12); border: 1.2px solid rgba(255, 255, 255, 0.18); "
-            "border-radius: 17px; padding: 6px 13px; font-size: 8.6pt; font-weight: 800; color: rgba(242, 245, 252, 0.95); } "
+            "border-radius: 14px; padding: 5px 10px; font-size: 8.2pt; font-weight: 800; color: rgba(242, 245, 252, 0.95); } "
             "QPushButton:hover { background: rgba(255, 255, 255, 0.22); border-color: rgba(255, 255, 255, 0.44); }"
         )
         self.np_vibe_pill.clicked.connect(self.open_vibe_menu)
         np_bot_row.addWidget(self.np_vibe_pill)
 
         self.np_source_pill = QPushButton("♫  OxygenMusic  ▾")
-        self.np_source_pill.setMinimumWidth(0)
+        self.np_source_pill.setMinimumWidth(72)
         self.np_source_pill.setCursor(Qt.CursorShape.PointingHandCursor)
         self.np_source_pill.setToolTip("Switch lyrics version or search online lyrics")
-        self.np_source_pill.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.np_source_pill.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.np_source_pill.setStyleSheet(
             "QPushButton { background: rgba(255, 255, 255, 0.12); border: 1.2px solid rgba(255, 255, 255, 0.18); "
-            "border-radius: 17px; padding: 6px 14px; font-size: 8.8pt; font-weight: 800; color: rgba(242, 245, 252, 0.95); } "
+            "border-radius: 14px; padding: 5px 10px; font-size: 8.2pt; font-weight: 800; color: rgba(242, 245, 252, 0.95); } "
             "QPushButton:hover { background: rgba(255, 255, 255, 0.22); border-color: rgba(255, 255, 255, 0.44); }"
         )
         self.np_source_pill.clicked.connect(self.open_lyrics_menu)
@@ -11934,13 +12430,14 @@ class OxygenMusic(QMainWindow):
             "QFrame { background: rgba(255, 255, 255, 0.12); border: 1.2px solid rgba(255, 255, 255, 0.18); border-radius: 17px; }"
         )
         np_util_row = QHBoxLayout(self.np_util_pill)
-        np_util_row.setContentsMargins(8, 2, 8, 2)
-        np_util_row.setSpacing(6)
+        np_util_row.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
+        np_util_row.setContentsMargins(6, 2, 6, 2)
+        np_util_row.setSpacing(2)
         self.np_btn_heart = HeartButton()
         self.np_btn_heart.clicked.connect(self.toggle_like)
         self.np_vol_icon = AnimatedVolumeIcon()
         self.np_vol_slider = FluidVolumeSlider(85)
-        self.np_vol_slider.setFixedSize(64, 22)
+        self.np_vol_slider.setFixedSize(56, 22)
         self.np_vol_slider.valueChanged.connect(self._sync_volume_ui)
         self.np_btn_queue = QueueButton()
         self.np_btn_queue.clicked.connect(self.toggle_queue)
@@ -11952,6 +12449,7 @@ class OxygenMusic(QMainWindow):
         np_util_row.addWidget(self.np_btn_heart)
         np_util_row.addWidget(self.np_vol_icon)
         np_util_row.addWidget(self.np_vol_slider)
+        np_util_row.addSpacing(4)
         np_util_row.addWidget(self.np_btn_search)
         np_util_row.addWidget(self.np_btn_queue)
         np_util_row.addWidget(self.np_btn_fullscreen)
@@ -12002,12 +12500,8 @@ class OxygenMusic(QMainWindow):
 
         self.topbar = QWidget()
         tb = QHBoxLayout(self.topbar)
-        tb.setContentsMargins(24, 12, 24, 4)
-        self.btn_back = QPushButton("‹")
-        self.btn_back.setFixedSize(36, 36)
-        self.btn_back.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_back.setStyleSheet("QPushButton { font-size: 16pt; padding: 0 0 3px 0; border-radius: 18px; border: 2px solid rgba(255, 255, 255, 0.30); }")
-        self.btn_back.setToolTip("Back")
+        tb.setContentsMargins(20, 12, 20, 4)
+        self.btn_back = GlassBackButton("Back")
         self.btn_back.clicked.connect(self.go_back)
         tb.addWidget(self.btn_back)
         tb.addStretch(1)
@@ -12587,25 +13081,25 @@ class OxygenMusic(QMainWindow):
         fam = FONT_FAMILY
         if self.is_dark_mode:
             self.setStyleSheet(f"""
-                QMainWindow {{ background-color: #07080d; }}
-                QWidget#rootCanvas {{ background-color: #07080d; }}
+                QMainWindow {{ background-color: #030408; }}
+                QWidget#rootCanvas {{ background-color: #030408; }}
                 QWidget {{ color: #f1f5f9; font-family: '{fam}', 'SF Pro Text', sans-serif; font-weight: 700; }}
-                QDialog {{ background-color: #11131a; border-radius: 26px; border: 1.5px solid rgba(255, 255, 255, 0.20); }}
-                QLineEdit {{ background: rgba(255, 255, 255, 0.08); border: 1.2px solid rgba(255, 255, 255, 0.15); border-radius: 17px; padding: 6px 14px; min-height: 20px; color: #ffffff; font-weight: 700; }}
+                QDialog {{ background-color: #0c0e15; border-radius: 26px; border: 1.5px solid rgba(255, 255, 255, 0.20); }}
+                QLineEdit {{ background: rgba(255, 255, 255, 0.08); border: 1.2px solid rgba(255, 255, 255, 0.16); border-radius: 16px; padding: 6px 14px; min-height: 20px; color: #ffffff; font-weight: 700; }}
                 QLineEdit:focus {{ border: 1.6px solid {accent_rgba(0.75)}; background: rgba(255, 255, 255, 0.13); }}
-                QPushButton {{ background: rgba(255, 255, 255, 0.09); border: 1.2px solid rgba(255, 255, 255, 0.16); border-radius: 16px; padding: 6px 15px; min-height: 20px; font-weight: 800; }}
-                QPushButton:hover {{ background: rgba(255, 255, 255, 0.18); border: 1.5px solid rgba(255, 255, 255, 0.38); }}
+                QPushButton {{ background: rgba(255, 255, 255, 0.09); border: 1.2px solid rgba(255, 255, 255, 0.17); border-radius: 15px; padding: 6px 15px; min-height: 20px; font-weight: 800; }}
+                QPushButton:hover {{ background: rgba(255, 255, 255, 0.18); border: 1.5px solid rgba(255, 255, 255, 0.40); }}
                 QPushButton:disabled {{ color: rgba(226, 232, 240, 0.35); }}
-                QMenu {{ background: rgba(22, 26, 38, 0.92); border: 1.5px solid rgba(255, 255, 255, 0.24); border-radius: 24px; padding: 8px; font-weight: 700; }}
+                QMenu {{ background: rgba(16, 20, 30, 0.94); border: 1.5px solid rgba(255, 255, 255, 0.22); border-radius: 24px; padding: 8px; font-weight: 700; }}
                 QMenu::item {{ padding: 8px 22px; border-radius: 14px; font-weight: 700; }}
                 QMenu::item:selected {{ background: {accent_rgba(0.42)}; }}
                 QMenu::separator {{ height: 1px; background: rgba(255, 255, 255, 0.12); margin: 5px 8px; }}
                 QTabWidget::pane {{ border: 1.4px solid rgba(255, 255, 255, 0.16); border-radius: 20px; top: -1px; }}
                 QTabBar::tab {{ background: rgba(255, 255, 255, 0.07); border: 1.2px solid rgba(255, 255, 255, 0.14); padding: 7px 16px; border-top-left-radius: 14px; border-top-right-radius: 14px; margin-right: 3px; font-weight: 800; }}
                 QTabBar::tab:selected {{ background: {accent_rgba(0.36)}; border-color: rgba(255, 255, 255, 0.32); }}
-                QComboBox, QFontComboBox {{ background: rgba(255, 255, 255, 0.08); border: 1.2px solid rgba(255, 255, 255, 0.16); border-radius: 16px; padding: 5px 14px; min-height: 22px; font-weight: 700; }}
+                QComboBox, QFontComboBox {{ background: rgba(255, 255, 255, 0.08); border: 1.2px solid rgba(255, 255, 255, 0.16); border-radius: 15px; padding: 5px 14px; min-height: 22px; font-weight: 700; }}
                 QComboBox::drop-down, QFontComboBox::drop-down {{ border: none; background: transparent; width: 22px; padding-right: 6px; }}
-                QComboBox QAbstractItemView {{ background: #141824; selection-background-color: {accent_rgba(0.45)}; border: 1.5px solid rgba(255, 255, 255, 0.22); border-radius: 16px; font-weight: 700; }}
+                QComboBox QAbstractItemView {{ background: #10141f; selection-background-color: {accent_rgba(0.45)}; border: 1.5px solid rgba(255, 255, 255, 0.22); border-radius: 16px; font-weight: 700; }}
                 QCheckBox {{ spacing: 8px; font-weight: 700; }}
                 QListWidget {{ background: rgba(255, 255, 255, 0.05); border: 1.2px solid rgba(255, 255, 255, 0.14); border-radius: 22px; font-weight: 700; }}
                 QSlider::groove:horizontal {{ height: 6px; background: rgba(255, 255, 255, 0.20); border-radius: 3px; }}
@@ -12623,38 +13117,38 @@ class OxygenMusic(QMainWindow):
             """)
         else:
             self.setStyleSheet(f"""
-                QMainWindow {{ background-color: #ecf1fa; }}
-                QWidget#rootCanvas {{ background-color: #ecf1fa; }}
-                QWidget {{ color: #1d1d1f; font-family: '{fam}', 'SF Pro Text', sans-serif; font-weight: 700; }}
-                QDialog {{ background-color: #f5f7fc; border-radius: 26px; border: 1.5px solid rgba(255, 255, 255, 0.90); }}
-                QLineEdit {{ background: rgba(255, 255, 255, 0.72); border: 1.2px solid rgba(255, 255, 255, 0.88); border-radius: 17px; padding: 6px 14px; min-height: 20px; color: #1d1d1f; font-weight: 700; }}
-                QLineEdit:focus {{ border: 1.6px solid {accent_hex()}; background: #ffffff; }}
-                QPushButton {{ background: rgba(255, 255, 255, 0.68); border: 1.2px solid rgba(255, 255, 255, 0.88); border-radius: 16px; padding: 6px 15px; min-height: 20px; font-weight: 800; }}
-                QPushButton:hover {{ background: #ffffff; border: 1.5px solid {accent_rgba(0.50)}; color: {accent_hex()}; }}
-                QPushButton:disabled {{ color: rgba(29, 29, 31, 0.35); }}
-                QMenu {{ background: rgba(255, 255, 255, 0.92); border: 1.5px solid rgba(255, 255, 255, 0.96); border-radius: 24px; padding: 8px; font-weight: 700; }}
-                QMenu::item {{ padding: 8px 22px; border-radius: 14px; font-weight: 700; }}
-                QMenu::item:selected {{ background: {accent_rgba(0.18)}; }}
-                QMenu::separator {{ height: 1px; background: rgba(0, 0, 0, 0.08); margin: 5px 8px; }}
-                QTabWidget::pane {{ border: 1.4px solid rgba(255, 255, 255, 0.82); border-radius: 20px; top: -1px; }}
-                QTabBar::tab {{ background: rgba(255, 255, 255, 0.65); border: 1.2px solid rgba(255, 255, 255, 0.86); padding: 7px 16px; border-top-left-radius: 14px; border-top-right-radius: 14px; margin-right: 3px; font-weight: 800; }}
-                QTabBar::tab:selected {{ background: {accent_rgba(0.20)}; }}
-                QComboBox, QFontComboBox {{ background: rgba(255, 255, 255, 0.80); border: 1.2px solid rgba(255, 255, 255, 0.88); border-radius: 16px; padding: 5px 14px; min-height: 22px; font-weight: 700; }}
+                QMainWindow {{ background-color: #b8c6dc; }}
+                QWidget#rootCanvas {{ background-color: #b8c6dc; }}
+                QWidget {{ color: #111622; font-family: '{fam}', 'SF Pro Text', sans-serif; font-weight: 700; }}
+                QDialog {{ background-color: #d6e0f0; border-radius: 26px; border: 1.5px solid rgba(20, 28, 48, 0.18); }}
+                QLineEdit {{ background: rgba(255, 255, 255, 0.72); border: 1.3px solid rgba(20, 28, 48, 0.20); border-radius: 16px; padding: 6px 14px; min-height: 20px; color: #111622; font-weight: 800; }}
+                QLineEdit:focus {{ border: 1.6px solid {accent_hex()}; background: rgba(255, 255, 255, 0.94); }}
+                QPushButton {{ background: rgba(255, 255, 255, 0.62); color: #111622; border: 1.3px solid rgba(20, 28, 48, 0.18); border-radius: 15px; padding: 6px 15px; min-height: 20px; font-weight: 800; }}
+                QPushButton:hover {{ background: rgba(255, 255, 255, 0.88); border: 1.5px solid {accent_rgba(0.60)}; color: {accent_hex()}; }}
+                QPushButton:disabled {{ color: rgba(17, 22, 34, 0.38); }}
+                QMenu {{ background: rgba(236, 242, 252, 0.96); border: 1.4px solid rgba(20, 28, 48, 0.18); border-radius: 24px; padding: 8px; font-weight: 800; color: #111622; }}
+                QMenu::item {{ padding: 8px 22px; border-radius: 14px; font-weight: 800; }}
+                QMenu::item:selected {{ background: {accent_rgba(0.20)}; }}
+                QMenu::separator {{ height: 1px; background: rgba(17, 22, 34, 0.12); margin: 5px 8px; }}
+                QTabWidget::pane {{ border: 1.4px solid rgba(20, 28, 48, 0.16); border-radius: 20px; top: -1px; }}
+                QTabBar::tab {{ background: rgba(255, 255, 255, 0.54); border: 1.2px solid rgba(20, 28, 48, 0.16); padding: 7px 16px; border-top-left-radius: 14px; border-top-right-radius: 14px; margin-right: 3px; font-weight: 800; }}
+                QTabBar::tab:selected {{ background: {accent_rgba(0.22)}; }}
+                QComboBox, QFontComboBox {{ background: rgba(255, 255, 255, 0.72); color: #111622; border: 1.3px solid rgba(20, 28, 48, 0.18); border-radius: 15px; padding: 5px 14px; min-height: 22px; font-weight: 800; }}
                 QComboBox::drop-down, QFontComboBox::drop-down {{ border: none; background: transparent; width: 22px; padding-right: 6px; }}
-                QComboBox QAbstractItemView {{ background: #ffffff; selection-background-color: {accent_rgba(0.25)}; border: 1.5px solid rgba(255, 255, 255, 0.90); border-radius: 16px; font-weight: 700; }}
-                QCheckBox {{ spacing: 8px; font-weight: 700; }}
-                QListWidget {{ background: rgba(255, 255, 255, 0.72); border: 1.2px solid rgba(255, 255, 255, 0.82); border-radius: 22px; font-weight: 700; }}
-                QSlider::groove:horizontal {{ height: 6px; background: rgba(0, 0, 0, 0.14); border-radius: 3px; }}
+                QComboBox QAbstractItemView {{ background: #eef3fb; color: #111622; selection-background-color: {accent_rgba(0.25)}; border: 1.5px solid rgba(20, 28, 48, 0.22); border-radius: 16px; font-weight: 800; }}
+                QCheckBox {{ spacing: 8px; font-weight: 800; }}
+                QListWidget {{ background: rgba(242, 246, 255, 0.56); border: 1.3px solid rgba(20, 28, 48, 0.16); border-radius: 22px; font-weight: 800; }}
+                QSlider::groove:horizontal {{ height: 6px; background: rgba(17, 22, 34, 0.18); border-radius: 3px; }}
                 QSlider::sub-page:horizontal {{ background: {accent_hex()}; border-radius: 3px; }}
-                QSlider::handle:horizontal {{ background: rgba(255, 255, 255, 0.95); border: 1.6px solid rgba(255, 255, 255, 1.0); width: 20px; height: 14px; margin: -5px 0; border-radius: 7px; }}
-                QSlider::groove:vertical {{ width: 6px; background: rgba(0, 0, 0, 0.14); border-radius: 3px; }}
-                QSlider::handle:vertical {{ background: rgba(255, 255, 255, 0.95); border: 1.6px solid rgba(255, 255, 255, 1.0); width: 14px; height: 20px; margin: 0 -5px; border-radius: 7px; }}
+                QSlider::handle:horizontal {{ background: #ffffff; border: 1.6px solid rgba(20, 28, 48, 0.45); width: 20px; height: 14px; margin: -5px 0; border-radius: 7px; }}
+                QSlider::groove:vertical {{ width: 6px; background: rgba(17, 22, 34, 0.18); border-radius: 3px; }}
+                QSlider::handle:vertical {{ background: #ffffff; border: 1.6px solid rgba(20, 28, 48, 0.45); width: 14px; height: 20px; margin: 0 -5px; border-radius: 7px; }}
                 QScrollBar:vertical {{ background: transparent; width: 8px; margin: 6px 2px 6px 0; }}
-                QScrollBar::handle:vertical {{ background: rgba(30, 36, 52, 0.26); border-radius: 4px; min-height: 28px; }}
-                QScrollBar::handle:vertical:hover {{ background: rgba(30, 36, 52, 0.46); }}
+                QScrollBar::handle:vertical {{ background: rgba(20, 28, 48, 0.30); border-radius: 4px; min-height: 28px; }}
+                QScrollBar::handle:vertical:hover {{ background: rgba(20, 28, 48, 0.52); }}
                 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical, QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ height: 0; background: none; border: none; }}
                 QScrollBar:horizontal {{ background: transparent; height: 8px; margin: 0 6px 2px 6px; }}
-                QScrollBar::handle:horizontal {{ background: rgba(30, 36, 52, 0.26); border-radius: 4px; min-width: 28px; }}
+                QScrollBar::handle:horizontal {{ background: rgba(20, 28, 48, 0.30); border-radius: 4px; min-width: 28px; }}
                 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal, QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ width: 0; background: none; border: none; }}
             """)
 
@@ -12675,14 +13169,14 @@ class OxygenMusic(QMainWindow):
             frame.update()
         self.lyrics_panel.is_dark = self.is_dark_mode
         self.lyrics_panel.update()
-        pill_bg = "rgba(255, 255, 255, 0.14)" if self.is_dark_mode else "rgba(255, 255, 255, 0.84)"
-        pill_hov = "rgba(255, 255, 255, 0.24)" if self.is_dark_mode else "rgba(255, 255, 255, 0.95)"
-        pill_bd = "rgba(255, 255, 255, 0.20)" if self.is_dark_mode else "rgba(255, 255, 255, 0.94)"
-        pill_fg = "rgba(242, 245, 252, 0.96)" if self.is_dark_mode else "rgba(25, 28, 36, 0.94)"
+        pill_bg = "rgba(255, 255, 255, 0.11)" if self.is_dark_mode else "rgba(246, 249, 255, 0.72)"
+        pill_hov = "rgba(255, 255, 255, 0.22)" if self.is_dark_mode else "rgba(255, 255, 255, 0.94)"
+        pill_bd = "rgba(255, 255, 255, 0.18)" if self.is_dark_mode else "rgba(20, 28, 48, 0.20)"
+        pill_fg = "rgba(242, 245, 252, 0.96)" if self.is_dark_mode else "#111622"
         pill_style = (
-            f"QPushButton {{ background: {pill_bg}; border: 1.2px solid {pill_bd}; border-radius: 17px; "
-            f"padding: 6px 13px; font-size: 8.7pt; font-weight: 800; color: {pill_fg}; }} "
-            f"QPushButton:hover {{ background: {pill_hov}; border-color: rgba(255, 255, 255, 0.48); }}"
+            f"QPushButton {{ background: {pill_bg}; border: 1.2px solid {pill_bd}; border-radius: 14px; "
+            f"padding: 5px 10px; font-size: 8.2pt; font-weight: 800; color: {pill_fg}; }} "
+            f"QPushButton:hover {{ background: {pill_hov}; border-color: {'rgba(255,255,255,0.46)' if self.is_dark_mode else accent_hex()}; }}"
         )
         self.np_sync_pill.setStyleSheet(pill_style)
         if hasattr(self, "np_vibe_pill"):
@@ -12690,7 +13184,7 @@ class OxygenMusic(QMainWindow):
         self.np_source_pill.setStyleSheet(pill_style)
         self.update_server_button()
         self.np_util_pill.setStyleSheet(
-            f"QFrame {{ background: {pill_bg}; border: 1.2px solid {pill_bd}; border-radius: 17px; }}"
+            f"QFrame {{ background: {pill_bg}; border: 1.2px solid {pill_bd}; border-radius: 16px; }}"
         )
         self.attached_search.is_dark = self.is_dark_mode
         self.attached_search.outer_frame.is_dark = self.is_dark_mode
@@ -12700,32 +13194,31 @@ class OxygenMusic(QMainWindow):
         self.backdrop.is_dark = self.is_dark_mode
         self.update_library_list_style()
         self.style_nav()
-        for w in (self.page_home, self.page_search, self.page_detail, self.page_prompt, self.page_detail.table):
+        for w in (self.page_home, self.page_search, self.page_detail, self.page_prompt, self.page_albums,
+                  self.page_artists, self.page_playlists, self.page_detail.table):
             w.restyle()
         self.refresh_cover_label()
         self.lib_chips.restyle()
         self.refresh_queue_view()
         self.logo_label.update()
-        sub_c = "rgba(232, 238, 248, 0.86)" if self.is_dark_mode else "rgba(45, 50, 62, 0.84)"
+        sub_c = "rgba(222, 230, 245, 0.86)" if self.is_dark_mode else "rgba(32, 40, 58, 0.90)"
         self.np_artist_lbl.setStyleSheet(f"font-size: 10.8pt; font-weight: 800; color: {sub_c}; background: transparent;")
         if hasattr(self, "np_audio_badge"):
-            badge_bg = "rgba(255, 255, 255, 0.11)" if self.is_dark_mode else "rgba(255, 255, 255, 0.72)"
-            badge_bd = "rgba(255, 255, 255, 0.24)" if self.is_dark_mode else "rgba(255, 255, 255, 0.88)"
-            badge_fg = "rgba(235, 240, 250, 0.92)" if self.is_dark_mode else "rgba(35, 38, 48, 0.90)"
-            self.np_audio_badge.setStyleSheet(
-                f"font-size: 7.8pt; font-weight: 800; letter-spacing: 0.4px; color: {badge_fg}; "
-                f"background: {badge_bg}; border: 1.8px solid {badge_bd}; border-radius: 11px; padding: 1px 10px;"
-            )
-        tm_c = "rgba(225, 232, 244, 0.90)" if self.is_dark_mode else "rgba(45, 50, 62, 0.90)"
+            self._style_audio_badge()
+        tm_c = "rgba(220, 228, 244, 0.90)" if self.is_dark_mode else "rgba(24, 30, 44, 0.92)"
+        pb_tm = "rgba(195, 204, 222, 0.90)" if self.is_dark_mode else "rgba(32, 40, 58, 0.90)"
+        self.lbl_time_curr.setStyleSheet(f"color: {pb_tm}; font-size: 8.6pt; font-weight: 800; background: transparent;")
+        self.lbl_time_total.setStyleSheet(f"color: {pb_tm}; font-size: 8.6pt; font-weight: 800; background: transparent;")
         self.np_lbl_curr.setStyleSheet(f"color: {tm_c}; font-size: 8.6pt; font-weight: 800; background: transparent;")
         self.np_lbl_total.setStyleSheet(f"color: {tm_c}; font-size: 8.6pt; font-weight: 800; background: transparent;")
         for wdg in (self.btn_play, self.btn_prev, self.btn_next,
                     self.slider_progress, self.vol_icon, self.vol_slider, self.sidebar_handle, self.btn_gear,
-                    getattr(self, "btn_account", None), self.stage, self.backdrop,
+                    getattr(self, "btn_account", None), getattr(self, "btn_back", None), self.stage, self.backdrop,
                     self.btn_shuffle, self.btn_repeat, self.btn_fullscreen, self.btn_heart, self.btn_queue_toggle,
                     self.np_btn_play, self.np_btn_prev, self.np_btn_next, self.np_slider_progress,
                     self.np_vol_icon, self.np_vol_slider, self.np_btn_shuffle, self.np_btn_repeat,
                     self.np_btn_search, self.np_btn_fullscreen, self.np_btn_heart, self.np_btn_queue,
+                    getattr(self, "np_atmos_btn", None),
                     self.library_list.viewport(), self.page_home.tiles):
             if wdg is not None:
                 wdg.update()
@@ -12821,6 +13314,8 @@ class OxygenMusic(QMainWindow):
             act.triggered.connect(lambda _=False, k=key: self.quick_viz_style(k))
         vibe_menu = menu.addMenu("✨ Vibe & speed")
         self._populate_vibe_actions(vibe_menu)
+        atmos_menu = menu.addMenu("◎ Dolby Atmos")
+        self._populate_atmos_actions(atmos_menu)
         sleep_menu = menu.addMenu("🌙 Sleep timer")
         self._populate_sleep_actions(sleep_menu)
         menu.addAction("Toggle dark / light   Ctrl+T", self.toggle_theme)
@@ -12944,9 +13439,97 @@ class OxygenMusic(QMainWindow):
         menu = QMenu(self)
         self._populate_vibe_actions(menu)
         menu.addSeparator()
+        atmos_sub = menu.addMenu("◎ Dolby Atmos Spatial")
+        self._populate_atmos_actions(atmos_sub)
         sub = menu.addMenu("🌙 Sleep timer")
         self._populate_sleep_actions(sub)
         menu.exec(self.np_vibe_pill.mapToGlobal(QPoint(0, -menu.sizeHint().height())))
+
+    # ------------------------- Dolby Atmos Spatial Audio -------------------------
+    def _atmos_cfg(self) -> dict:
+        return {
+            "on": bool(SETTINGS.get("atmos_on", False)),
+            "profile": SETTINGS.get("atmos_profile", "music"),
+            "width": float(SETTINGS.get("atmos_width", 1.35)),
+            "elevation": float(SETTINGS.get("atmos_elevation", 0.60)),
+            "bass": bool(SETTINGS.get("atmos_bass", True)),
+        }
+
+    def _style_audio_badge(self):
+        dark = bool(getattr(self, "is_dark_mode", True))
+        atmos_on = bool(SETTINGS.get("atmos_on", False))
+        badge = getattr(self, "np_audio_badge", None)
+        if badge is not None:
+            bg = "rgba(255, 255, 255, 0.11)" if dark else "rgba(246, 249, 255, 0.72)"
+            bd = "rgba(255, 255, 255, 0.24)" if dark else "rgba(20, 28, 48, 0.22)"
+            fg = "rgba(235, 240, 250, 0.92)" if dark else "#111622"
+            badge.setStyleSheet(
+                f"font-size: 7.8pt; font-weight: 800; letter-spacing: 0.4px; color: {fg}; "
+                f"background: {bg}; border: 1.4px solid {bd}; border-radius: 10px; padding: 1px 10px;"
+            )
+        abtn = getattr(self, "np_atmos_btn", None)
+        if abtn is not None:
+            prof = SETTINGS.get("atmos_profile", "music")
+            short_map = {"music": "SPATIAL", "headphone": "BINAURAL", "cinema": "CINEMA", "live": "CONCERT"}
+            lbl = f"◎  DOLBY ATMOS · {short_map.get(prof, 'SPATIAL')}" if atmos_on else "◎  Dolby Atmos"
+            if hasattr(abtn, "set_atmos_state"):
+                abtn.set_atmos_state(atmos_on, lbl)
+            else:
+                abtn.setText(lbl)
+
+    def set_atmos_enabled(self, enabled: bool, announce: bool = True):
+        SETTINGS["atmos_on"] = bool(enabled)
+        save_settings()
+        self._style_audio_badge()
+        self._update_audio_badge()
+        dlg = getattr(self, "_customize", None)
+        if dlg is not None and dlg.isVisible() and hasattr(dlg, "sw_atmos"):
+            dlg.sw_atmos.blockSignals(True)
+            dlg.sw_atmos.setChecked(bool(enabled))
+            dlg.sw_atmos.blockSignals(False)
+            dlg._sync_atmos_labels()
+        self.request_eq_apply(80)
+        if announce:
+            pname = next((t for k, t, _ in ATMOS_PROFILES if k == SETTINGS.get("atmos_profile", "music")), "Music Spatial 3D")
+            self.toast(f"Dolby Atmos {pname} active" if enabled else "Dolby Atmos off", 1800)
+
+    def set_atmos_profile(self, profile_key: str):
+        SETTINGS["atmos_profile"] = profile_key
+        SETTINGS["atmos_on"] = True
+        save_settings()
+        dlg = getattr(self, "_customize", None)
+        if dlg is not None and dlg.isVisible() and hasattr(dlg, "combo_atmos_profile"):
+            idx = dlg.combo_atmos_profile.findData(profile_key)
+            if idx >= 0:
+                dlg.combo_atmos_profile.blockSignals(True)
+                dlg.combo_atmos_profile.setCurrentIndex(idx)
+                dlg.combo_atmos_profile.blockSignals(False)
+        self.set_atmos_enabled(True, announce=True)
+
+    def _populate_atmos_actions(self, menu):
+        on = bool(SETTINGS.get("atmos_on", False))
+        prof = SETTINGS.get("atmos_profile", "music")
+        tog = menu.addAction("Enable Dolby Atmos Spatial")
+        tog.setCheckable(True)
+        tog.setChecked(on)
+        tog.triggered.connect(lambda c: self.set_atmos_enabled(bool(c), announce=True))
+        menu.addSeparator()
+        for key, title, _desc in ATMOS_PROFILES:
+            act = menu.addAction(title)
+            act.setCheckable(True)
+            act.setChecked(on and prof == key)
+            act.triggered.connect(lambda _=False, k=key: self.set_atmos_profile(k))
+        menu.addSeparator()
+        menu.addAction("Spatial Tuning…", lambda: self.open_customize(section="atmos"))
+
+    def open_atmos_menu(self):
+        menu = QMenu(self)
+        self._populate_atmos_actions(menu)
+        btn = getattr(self, "np_atmos_btn", None)
+        if btn is not None:
+            menu.exec(btn.mapToGlobal(QPoint(0, btn.height() + 4)))
+        else:
+            menu.exec()
 
     def set_sleep_timer(self, mode: str, minutes: int = 0):
         self._cancel_sleep_volume_restore()
@@ -13098,7 +13681,7 @@ class OxygenMusic(QMainWindow):
                 self.player.setPlaybackRate(spd)
             except Exception:
                 pass
-        if (SETTINGS["eq_on"] and any(abs(g) > 0.05 for g in gains)) or rvb:
+        if (SETTINGS["eq_on"] and any(abs(g) > 0.05 for g in gains)) or rvb or bool(SETTINGS.get("atmos_on", False)):
             self.apply_equalizer()
 
     def apply_equalizer(self):
@@ -13106,7 +13689,10 @@ class OxygenMusic(QMainWindow):
             return
         gains = [float(g) for g in SETTINGS["eq_gains"]]
         rvb = bool(getattr(self, "_vibe_reverb", False))
-        active = (SETTINGS["eq_on"] and any(abs(g) > 0.05 for g in gains)) or rvb
+        atmos_cfg = self._atmos_cfg()
+        eq_active = SETTINGS["eq_on"] and any(abs(g) > 0.05 for g in gains)
+        atmos_on = bool(atmos_cfg.get("on", False))
+        active = eq_active or rvb or atmos_on
         self.eq_token += 1
         token = self.eq_token
         if self.eq_worker and self.eq_worker.isRunning():
@@ -13116,8 +13702,13 @@ class OxygenMusic(QMainWindow):
                 self.swap_source(self.current_source, "")       # back to the untouched original
             self.set_eq_status("Equalizer off" if not SETTINGS["eq_on"] else "Flat - nothing to apply")
             return
-        self.set_eq_status("Applying equalizer…")
-        worker = EqRenderWorker(self.current_source, gains, token, reverb=rvb)
+        if atmos_on and eq_active:
+            self.set_eq_status("Applying Dolby Atmos Spatial + EQ…")
+        elif atmos_on:
+            self.set_eq_status("Applying Dolby Atmos Spatial…")
+        else:
+            self.set_eq_status("Applying equalizer…")
+        worker = EqRenderWorker(self.current_source, gains, token, reverb=rvb, atmos_cfg=atmos_cfg)
         worker.done.connect(self.on_eq_rendered)
         self._eq_workers = [w for w in self._eq_workers if w.isRunning()] + [worker]
         self.eq_worker = worker
@@ -13132,10 +13723,15 @@ class OxygenMusic(QMainWindow):
                     pass
             return
         if not path:
-            self.set_eq_status("Equalizer could not be applied (is ffmpeg installed?)")
+            self.set_eq_status("Audio DSP could not be applied (is ffmpeg installed?)")
             return
         self.swap_source(path, path)
-        self.set_eq_status("Equalizer active")
+        if SETTINGS.get("atmos_on") and SETTINGS.get("eq_on"):
+            self.set_eq_status("Dolby Atmos Spatial + Equalizer active")
+        elif SETTINGS.get("atmos_on"):
+            self.set_eq_status("Dolby Atmos Spatial Audio active")
+        else:
+            self.set_eq_status("Equalizer active")
 
     def swap_source(self, target: str, processed_file: str):
         """Load `target` into the player at the same position, keeping play/pause state."""
@@ -13269,7 +13865,8 @@ class OxygenMusic(QMainWindow):
     def _apply_cloud_synced_settings(self, synced: dict):
         changed = False
         for k in ("dark", "accent", "font", "glass_fx", "viz_style", "viz_color", "viz_gain",
-                  "eq_on", "eq_preset", "eq_gains", "dynamic_color", "play_white", "dot_cursor", "dl_format"):
+                  "eq_on", "eq_preset", "eq_gains", "atmos_on", "atmos_profile", "atmos_width",
+                  "atmos_elevation", "atmos_bass", "dynamic_color", "play_white", "dot_cursor", "dl_format"):
             if k in synced and k in DEFAULT_SETTINGS and type(synced[k]) == type(DEFAULT_SETTINGS[k]):
                 if SETTINGS.get(k) != synced[k]:
                     SETTINGS[k] = synced[k]
@@ -13843,12 +14440,11 @@ class OxygenMusic(QMainWindow):
         self.select_nav_row(key)
         self.btn_back.setEnabled(bool(self.history))
         if key == "now":
-            was_now = (self.pages.currentIndex() == 0)
             self.pages.setCurrentIndex(0)
             self.topbar.hide()
             self._sync_playbar_visibility()
-            if not was_now:
-                QTimer.singleShot(16, self._animate_now_entrance)
+            if hasattr(self, "np_card") and self.np_card.graphicsEffect() is not None:
+                self.np_card.setGraphicsEffect(None)
             return
         if key == "home":
             self.topbar.hide()
@@ -15232,13 +15828,13 @@ class OxygenMusic(QMainWindow):
                 src_lbl = getattr(self, "current_source_name", "OxygenMusic") or "OxygenMusic"
                 pill_txt = f"♫  {src_lbl}  ▾"
                 rw = self.np_right_col.width() if hasattr(self, "np_right_col") and self.np_right_col.width() > 260 else 560
-                sw = self.np_sync_pill.sizeHint().width() if hasattr(self, "np_sync_pill") else 74
-                vw = self.np_vibe_pill.sizeHint().width() if hasattr(self, "np_vibe_pill") else 84
-                uw = self.np_util_pill.sizeHint().width() if hasattr(self, "np_util_pill") else 210
-                pill_max = max(126, min(250, rw - uw - sw - vw - 44))
+                sw = self.np_sync_pill.sizeHint().width() if hasattr(self, "np_sync_pill") else 70
+                vw = self.np_vibe_pill.sizeHint().width() if hasattr(self, "np_vibe_pill") else 80
+                uw = self.np_util_pill.sizeHint().width() if hasattr(self, "np_util_pill") else 238
+                pill_max = max(76, min(220, rw - uw - sw - vw - 26))
                 pfm = QFontMetrics(self.np_source_pill.font())
                 self.np_source_pill.setText(pfm.elidedText(pill_txt, Qt.TextElideMode.ElideRight, pill_max))
-                self.np_source_pill.setMaximumWidth(max(140, pill_max + 36))
+                self.np_source_pill.setMaximumWidth(max(92, pill_max + 24))
         if getattr(self, "mpris_bridge", None) is not None:
             self.mpris_bridge.push_state(
                 title=text or "No track loaded",
