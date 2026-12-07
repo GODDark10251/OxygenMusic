@@ -17,7 +17,10 @@ import signal
 import base64
 import sqlite3
 import subprocess
+import threading
 import warnings
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from io import BytesIO
 from collections import deque
@@ -1953,6 +1956,578 @@ class AudioAnalysisWorker(QThread):
             if not self._is_stopped:
                 self.analysis_ready.emit(None)
 
+_STREAM_HTTP = requests.Session()
+_STREAM_HTTP.headers.update({
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36",
+})
+try:
+    from requests.adapters import HTTPAdapter
+    _adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+    _STREAM_HTTP.mount("https://", _adapter)
+    _STREAM_HTTP.mount("http://", _adapter)
+except Exception:
+    pass
+
+_RESOLVED_URL_CACHE: dict[str, dict] = {}
+_RESOLVED_URL_LOCK = threading.Lock()
+_YTMUSIC_CLIENT = None
+_YTMUSIC_LOCK = threading.Lock()
+
+
+def _get_ytmusic():
+    global _YTMUSIC_CLIENT
+    with _YTMUSIC_LOCK:
+        if _YTMUSIC_CLIENT is None:
+            from ytmusicapi import YTMusic
+            _YTMUSIC_CLIENT = YTMusic()
+        return _YTMUSIC_CLIENT
+
+
+def saavn_decrypt_url(enc: str, hi320: bool = True) -> str:
+    """Decrypt JioSaavn studio CDN encrypted_media_url locally via single-DES (3DES K*3)."""
+    if not enc:
+        return ""
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, modes
+        from cryptography.hazmat.decrepit.ciphers import algorithms
+        from cryptography.hazmat.primitives import padding
+
+        raw = base64.b64decode(enc)
+        key = b"38346591" * 3
+        dec = Cipher(algorithms.TripleDES(key), modes.ECB()).decryptor()
+        pt = dec.update(raw) + dec.finalize()
+        unp = padding.PKCS7(64).unpadder()
+        url = (unp.update(pt) + unp.finalize()).decode("utf-8").strip()
+        if "_96.mp4" in url:
+            return url.replace("_96.mp4", "_320.mp4" if hi320 else "_160.mp4")
+        if "_160.mp4" in url and hi320:
+            return url.replace("_160.mp4", "_320.mp4")
+        return url
+    except Exception:
+        return ""
+
+
+def _parse_dur_seconds(val) -> int:
+    if isinstance(val, (int, float)):
+        return max(0, int(val))
+    s = str(val or "").strip()
+    if not s:
+        return 0
+    if ":" in s:
+        try:
+            parts = [int(float(p)) for p in s.split(":")]
+            return sum(p * (60 ** k) for k, p in enumerate(reversed(parts)))
+        except Exception:
+            return 0
+    try:
+        return max(0, int(float(s)))
+    except Exception:
+        return 0
+
+
+def _token_relevance(query: str, hay: str) -> int:
+    ql = (query or "").lower()
+    hl = (hay or "").lower()
+    q_tokens = [tok for tok in re.findall(r"[a-z0-9]+", ql) if len(tok) >= 2]
+    if not q_tokens:
+        return 0
+    whole_words = set(re.findall(r"[a-z0-9]+", hl))
+    hits = 0.0
+    for tok in q_tokens:
+        if tok in whole_words:
+            hits += 1.0
+        elif tok in hl:
+            hits += 0.45
+    return int(52 * (hits / float(len(q_tokens))))
+
+
+def _is_video_noise(title: str, channel: str = "", query: str = "") -> bool:
+    tl = (title or "").lower()
+    cl = (channel or "").lower()
+    ql = (query or "").lower()
+    vid_terms = (
+        "video song", "full video", "official video", "official music video", "lyric video",
+        "lyrical video", "making of", "behind the scenes", "jukebox", "whatsapp status",
+        "reaction", "trailer", "teaser", "interview", "status video", "shorts", "8d audio",
+        "slowed", "reverb", "nightcore", "karaoke", "tutorial", "piano cover", "guitar cover",
+    )
+    return any((k in tl or k in cl) and (k not in ql) for k in vid_terms)
+
+
+def _search_jiosaavn_official(query: str, limit: int = 25) -> list[dict]:
+    """Query JioSaavn studio catalog for verified label-licensed 320 kbps original MP4/MP3 tracks."""
+    out = []
+    try:
+        r = _STREAM_HTTP.get(
+            "https://www.jiosaavn.com/api.php",
+            params={
+                "__call": "search.getResults",
+                "_format": "json",
+                "_marker": "0",
+                "api_version": "4",
+                "ctx": "web6dot0",
+                "q": query,
+                "n": str(min(30, max(10, limit))),
+                "p": "1",
+            },
+            timeout=6,
+        )
+        if not r.ok:
+            return []
+        results = (r.json() or {}).get("results") or []
+        for idx, item in enumerate(results, 1):
+            if not isinstance(item, dict):
+                continue
+            mi = item.get("more_info") or {}
+            enc = mi.get("encrypted_media_url") or ""
+            hi320 = str(mi.get("320kbps", "")).lower() == "true"
+            direct = saavn_decrypt_url(enc, hi320=hi320)
+            if not direct:
+                continue
+            raw_title = html.unescape(str(item.get("title") or "")).strip()
+            if not raw_title or _is_video_noise(raw_title, "", query):
+                continue
+            clean_t = _CLEAN_TAG_RE.sub("", raw_title).strip(" -|") or raw_title
+            sub_raw = html.unescape(str(item.get("subtitle") or "")).strip()
+            amap = (mi.get("artistMap") or {}).get("primary_artists") or []
+            artist = ", ".join(html.unescape(str(a.get("name") or "")).strip() for a in amap[:3] if a.get("name"))
+            if not artist and " - " in sub_raw:
+                artist = sub_raw.split(" - ", 1)[0].strip()
+            if not artist:
+                artist = html.unescape(str(mi.get("music") or "Studio Artist")).strip()
+            album = html.unescape(str(mi.get("album") or "")).strip() or clean_t
+            dur = _parse_dur_seconds(mi.get("duration") or item.get("duration"))
+            cov = str(item.get("image") or "").strip()
+            if cov:
+                cov = cov.replace("150x150", "500x500").replace("50x50", "500x500")
+            rel = _token_relevance(query, f"{clean_t} {artist} {album}")
+            if dur and 75 <= dur <= 540:
+                rel += 16
+            elif dur and dur < 45:
+                rel -= 50
+            if ("(live" in raw_title.lower() or "live at" in raw_title.lower()) and "live" not in query.lower():
+                rel -= 28
+            out.append({
+                "id": f"saavn:{item.get('id') or direct}",
+                "track": idx,
+                "title": clean_t,
+                "raw_title": raw_title,
+                "artist": artist or "Official Studio",
+                "channel": html.unescape(str(mi.get("label") or "Studio Release")).strip(),
+                "album": album,
+                "duration": dur,
+                "url": str(item.get("perma_url") or direct),
+                "direct_url": direct,
+                "cover": cov,
+                "thumb": cov,
+                "source": "official",
+                "is_official": True,
+                "official_badge": "STUDIO 320K" if hi320 else "STUDIO AUDIO",
+                "official_score": 152 + rel,
+                "_orig_idx": idx,
+            })
+    except Exception:
+        return []
+    return out
+
+
+def _search_ytmusic_official_songs(query: str, limit: int = 20) -> list[dict]:
+    """Query YouTube Music Song Shelf (filter='songs') for official Art Tracks without video uploads."""
+    out = []
+    try:
+        ytm = _get_ytmusic()
+        items = ytm.search(query, filter="songs", limit=min(25, max(8, limit))) or []
+        for idx, item in enumerate(items, 1):
+            if not isinstance(item, dict):
+                continue
+            vid = item.get("videoId") or ""
+            raw_title = str(item.get("title") or "").strip()
+            if not vid or not raw_title:
+                continue
+            artists = [str(a.get("name") or "").strip() for a in (item.get("artists") or []) if isinstance(a, dict) and a.get("name")]
+            artist = ", ".join(artists[:3]) or "Official Artist"
+            if _is_video_noise(raw_title, artist, query):
+                continue
+            clean_t = _CLEAN_TAG_RE.sub("", raw_title).strip(" -|") or raw_title
+            alb_d = item.get("album") or {}
+            album = str(alb_d.get("name") or "Official Audio").strip() if isinstance(alb_d, dict) else "Official Audio"
+            dur = _parse_dur_seconds(item.get("duration_seconds") or item.get("duration"))
+            thumbs = item.get("thumbnails") or []
+            cov = str(thumbs[-1].get("url") or "") if thumbs else ""
+            if "googleusercontent.com" in cov:
+                cov = re.sub(r"=w\d+-h\d+", "=w544-h544", cov)
+            elif not cov:
+                cov = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+            url = f"https://music.youtube.com/watch?v={vid}"
+            rel = _token_relevance(query, f"{clean_t} {artist} {album}")
+            if dur and 75 <= dur <= 540:
+                rel += 16
+            elif dur and dur < 45:
+                rel -= 50
+            out.append({
+                "id": url,
+                "track": idx,
+                "title": clean_t,
+                "raw_title": raw_title,
+                "artist": artist,
+                "channel": artist,
+                "album": album,
+                "duration": dur,
+                "url": url,
+                "direct_url": "",
+                "cover": cov,
+                "thumb": cov,
+                "source": "official",
+                "is_official": True,
+                "official_badge": "OFFICIAL",
+                "official_score": 148 + rel,
+                "_orig_idx": idx,
+            })
+    except Exception:
+        return []
+    return out
+
+
+class _StreamBufferEntry:
+    """Progressive background HTTP stream downloader feeding RAM + disk cache simultaneously."""
+    def __init__(self, key: str, remote_url: str, ext: str = "m4a", headers: dict | None = None):
+        self.key = key
+        self.remote_url = remote_url
+        self.ext = (ext or "m4a").lstrip(".").lower()
+        self.headers = dict(headers or {})
+        self.cond = threading.Condition()
+        self.data = bytearray()
+        self.total_len: int | None = None
+        self.content_type = self._mime_for(self.ext)
+        self.done = False
+        self.err = ""
+        self._started = False
+        self.cache_path = STREAM_CACHE_DIR / f"{self.key}.{self.ext}"
+
+    @staticmethod
+    def _mime_for(ext: str) -> str:
+        return {
+            "mp3": "audio/mpeg",
+            "m4a": "audio/mp4",
+            "mp4": "audio/mp4",
+            "aac": "audio/aac",
+            "flac": "audio/flac",
+            "ogg": "audio/ogg",
+            "opus": "audio/ogg",
+            "webm": "audio/webm",
+            "wav": "audio/wav",
+        }.get(ext, "audio/mp4")
+
+    def start(self):
+        with self.cond:
+            if self._started:
+                return
+            self._started = True
+        t = threading.Thread(target=self._run, daemon=True)
+        t.start()
+
+    def _run(self):
+        try:
+            STREAM_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            req_headers = dict(self.headers)
+            resp = _STREAM_HTTP.get(self.remote_url, headers=req_headers, stream=True, timeout=(6, 18))
+            resp.raise_for_status()
+            ct = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
+            cl = resp.headers.get("Content-Length")
+            with self.cond:
+                if (ct and "audio" in ct) or ct == "application/octet-stream":
+                    self.content_type = ct if "audio" in ct else self.content_type
+                if cl and cl.isdigit():
+                    self.total_len = int(cl)
+                self.cond.notify_all()
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                with self.cond:
+                    self.data.extend(chunk)
+                    self.cond.notify_all()
+            raw_bytes = bytes(self.data)
+            if len(raw_bytes) > 8192:
+                tmp = STREAM_CACHE_DIR / f"{self.key}.{self.ext}.part"
+                tmp.write_bytes(raw_bytes)
+                tmp.replace(self.cache_path)
+                # Keep cache bounded to 24 most recent streamed tracks
+                try:
+                    files = sorted(
+                        [p for p in STREAM_CACHE_DIR.iterdir() if p.is_file() and not p.name.endswith(".part")],
+                        key=lambda p: p.stat().st_mtime, reverse=True,
+                    )
+                    for old in files[24:]:
+                        old.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            with self.cond:
+                self.total_len = len(raw_bytes)
+                self.done = True
+                self.cond.notify_all()
+        except Exception as e:
+            with self.cond:
+                self.err = str(e)
+                self.done = True
+                self.cond.notify_all()
+
+    def wait_until_complete(self, timeout: float = 12.0, stop_cb=None) -> bool:
+        deadline = time.monotonic() + timeout
+        with self.cond:
+            while not self.done:
+                if stop_cb and stop_cb():
+                    return False
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self.cond.wait(min(0.25, rem))
+            return not self.err and len(self.data) > 4096
+
+
+class _LocalProxyHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        return
+
+    def _handle(self, send_body: bool):
+        path = (self.path or "").split("?", 1)[0]
+        stem = os.path.splitext(os.path.basename(path))[0]
+        proxy = getattr(self.server, "proxy_ref", None)
+        entry = proxy.get_entry(stem) if proxy is not None else None
+        if entry is None:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        # Wait briefly for first chunk / headers (~200ms)
+        deadline = time.monotonic() + 12.0
+        with entry.cond:
+            while not entry.data and not entry.done:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                entry.cond.wait(rem)
+            if entry.err and not entry.data:
+                self.send_response(502)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            total = entry.total_len
+            ctype = entry.content_type
+
+        rng_hdr = self.headers.get("Range") or ""
+        start = 0
+        end = (total - 1) if total is not None else None
+        is_partial = False
+        m = re.match(r"bytes=(\d+)-(\d*)", rng_hdr.strip())
+        if m:
+            is_partial = True
+            start = int(m.group(1))
+            if m.group(2):
+                end = int(m.group(2))
+            if total is not None and end is not None:
+                end = min(end, total - 1)
+
+        # Wait until requested offset is buffered
+        with entry.cond:
+            wait_end = time.monotonic() + 15.0
+            while len(entry.data) <= start and not entry.done:
+                rem = wait_end - time.monotonic()
+                if rem <= 0:
+                    break
+                entry.cond.wait(rem)
+            if is_partial and total is not None and start >= total:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{total}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+        if is_partial and total is not None and end is not None:
+            self.send_response(206)
+            clen = max(0, end - start + 1)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            self.send_header("Content-Length", str(clen))
+            self.send_header("Accept-Ranges", "bytes")
+        else:
+            self.send_response(200)
+            if total is not None and start == 0:
+                self.send_header("Content-Length", str(total))
+            self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Type", ctype)
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if not send_body:
+            return
+
+        pos = start
+        try:
+            while True:
+                with entry.cond:
+                    while len(entry.data) <= pos and not entry.done:
+                        entry.cond.wait(0.5)
+                    avail = len(entry.data)
+                    lim = (end + 1) if (end is not None) else avail
+                    to_read = min(avail, lim)
+                    chunk = bytes(entry.data[pos:to_read]) if to_read > pos else b""
+                    finished = entry.done
+                if chunk:
+                    self.wfile.write(chunk)
+                    pos += len(chunk)
+                elif finished or (end is not None and pos > end):
+                    break
+            self.wfile.flush()
+        except Exception:
+            pass
+
+    def do_HEAD(self):
+        self._handle(send_body=False)
+
+    def do_GET(self):
+        self._handle(send_body=True)
+
+
+class LocalStreamProxy:
+    """In-process localhost HTTP range + progressive SSD cache server for Spotify-speed playback."""
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._entries: dict[str, _StreamBufferEntry] = {}
+        self._srv = None
+        self.port = 0
+
+    def ensure_started(self) -> int:
+        with self._lock:
+            if self._srv is None:
+                srv = ThreadingHTTPServer(("127.0.0.1", 0), _LocalProxyHandler)
+                srv.daemon_threads = True
+                srv.proxy_ref = self
+                self._srv = srv
+                self.port = int(srv.server_address[1])
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+            return self.port
+
+    def get_entry(self, key: str) -> _StreamBufferEntry | None:
+        with self._lock:
+            return self._entries.get(key)
+
+    def find_cached_file(self, key: str) -> str:
+        if not STREAM_CACHE_DIR.exists():
+            return ""
+        for p in sorted(STREAM_CACHE_DIR.glob(f"{key}.*"), key=lambda x: x.stat().st_mtime, reverse=True):
+            if p.is_file() and p.stat().st_size > 16384 and not p.name.endswith((".part", ".ytdl")):
+                return str(p)
+        return ""
+
+    def ensure_entry(self, key: str, remote_url: str, ext: str = "m4a", headers: dict | None = None) -> _StreamBufferEntry:
+        self.ensure_started()
+        with self._lock:
+            ent = self._entries.get(key)
+            if ent is None or (ent.err and not ent.data) or ent.remote_url != remote_url:
+                ent = _StreamBufferEntry(key, remote_url, ext=ext, headers=headers)
+                self._entries[key] = ent
+                if len(self._entries) > 24:
+                    oldest_k = next(iter(self._entries))
+                    if oldest_k != key:
+                        self._entries.pop(oldest_k, None)
+        ent.start()
+        return ent
+
+    def play_url_for(self, key: str, remote_url: str, ext: str = "m4a", headers: dict | None = None) -> str:
+        cached = self.find_cached_file(key)
+        if cached:
+            return cached
+        port = self.ensure_started()
+        self.ensure_entry(key, remote_url, ext=ext, headers=headers)
+        clean_ext = (ext or "m4a").lstrip(".").lower()
+        return f"http://127.0.0.1:{port}/stream/{key}.{clean_ext}"
+
+    def wait_until_cached(self, url_or_key: str, timeout: float = 14.0, stop_cb=None) -> str:
+        stem = os.path.splitext(os.path.basename(str(url_or_key).split("?", 1)[0]))[0]
+        cached = self.find_cached_file(stem)
+        if cached:
+            return cached
+        ent = self.get_entry(stem)
+        if ent is not None and ent.wait_until_complete(timeout=timeout, stop_cb=stop_cb):
+            if ent.cache_path.exists():
+                return str(ent.cache_path)
+        return ""
+
+
+_STREAM_PROXY = None
+_STREAM_PROXY_LOCK = threading.Lock()
+
+
+def get_stream_proxy() -> LocalStreamProxy:
+    global _STREAM_PROXY
+    with _STREAM_PROXY_LOCK:
+        if _STREAM_PROXY is None:
+            _STREAM_PROXY = LocalStreamProxy()
+        return _STREAM_PROXY
+
+
+def resolve_audio_stream(url: str, direct_url: str = "", title: str = "", artist: str = "", cover: str = "") -> tuple[bool, str, str, str, str, str]:
+    """Resolve and progressively start buffering audio URL in <300ms (JioSaavn/Archive) or cached YTMusic."""
+    proxy = get_stream_proxy()
+    src_key_str = direct_url or url
+    key = hashlib.md5(src_key_str.encode("utf-8")).hexdigest()[:16]
+
+    cached = proxy.find_cached_file(key)
+    if cached:
+        return True, cached, title or "Online Stream", cover, artist, ""
+
+    if direct_url:
+        ext = os.path.splitext(direct_url.split("?")[0])[1].lstrip(".").lower() or "m4a"
+        play_target = proxy.play_url_for(key, direct_url, ext=ext)
+        return True, play_target, title or "Studio Audio", cover, artist, ""
+
+    # Check 2-hour resolved CDN URL cache before calling yt-dlp
+    now = time.monotonic()
+    with _RESOLVED_URL_LOCK:
+        hit = _RESOLVED_URL_CACHE.get(url)
+        if hit and (now - hit["ts"]) < 7200:
+            play_target = proxy.play_url_for(key, hit["direct_url"], ext=hit["ext"], headers=hit.get("headers"))
+            return True, play_target, hit["title"] or title, hit["thumb"] or cover, hit["artist"] or artist, ""
+
+    try:
+        import yt_dlp
+        opts = {
+            "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "skip_download": True,
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            if not info:
+                return False, "", "", "", "", "Could not resolve audio stream."
+            audio_url = info.get("url") or ""
+            if not audio_url:
+                fmts = [f for f in (info.get("formats") or []) if f.get("acodec") != "none" and f.get("url")]
+                if fmts:
+                    audio_url = fmts[-1]["url"]
+            if not audio_url:
+                return False, "", "", "", "", "No playable audio format found."
+            ext = str(info.get("ext") or "m4a").lower()
+            hdrs = dict(info.get("http_headers") or {})
+            r_title = str(info.get("title") or title or "Official Audio")
+            r_thumb = str(info.get("thumbnail") or cover or "")
+            if not r_thumb and info.get("thumbnails"):
+                r_thumb = str(info["thumbnails"][-1].get("url") or "")
+            r_artist = str(info.get("artist") or info.get("creator") or info.get("uploader") or artist or "")
+            with _RESOLVED_URL_LOCK:
+                _RESOLVED_URL_CACHE[url] = {
+                    "direct_url": audio_url, "ext": ext, "headers": hdrs,
+                    "title": r_title, "thumb": r_thumb, "artist": r_artist, "ts": time.monotonic(),
+                }
+            play_target = proxy.play_url_for(key, audio_url, ext=ext, headers=hdrs)
+            return True, play_target, r_title, r_thumb, r_artist, ""
+    except Exception as e:
+        return False, "", "", "", "", str(e)
+
+
 class SearchWorker(QThread):
     results_signal = pyqtSignal(bool, list, str)
 
@@ -1962,24 +2537,34 @@ class SearchWorker(QThread):
 
     def run(self):
         try:
-            import yt_dlp
-            search_query = f"ytsearch8:{self.query}"
-            ydl_opts = {'quiet': True, 'extract_flat': True, 'skip_download': True, 'no_warnings': True}
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(search_query, download=False)
-                entries = info.get('entries', []) or []
-                results = []
-                for item in entries:
-                    if not item:
-                        continue
-                    title = item.get('title', 'Unknown Title')
-                    url = item.get('url') or item.get('webpage_url')
-                    if not url and item.get('id'):
-                        url = f"https://www.youtube.com/watch?v={item.get('id')}"
-                    dur = item.get('duration')
-                    dur_str = f"{int(dur)//60}:{int(dur)%60:02d}" if dur else "--:--"
-                    results.append({'title': title, 'url': url, 'duration': dur_str})
-                self.results_signal.emit(True, results, "")
+            saavn = _search_jiosaavn_official(self.query, limit=10)
+            results = []
+            for x in saavn[:10]:
+                dur_s = int(x.get("duration") or 0)
+                dur_str = f"{dur_s//60}:{dur_s%60:02d}" if dur_s else "--:--"
+                results.append({
+                    "title": f"{x['title']} - {x['artist']}".strip(" -"),
+                    "url": x["url"],
+                    "direct_url": x.get("direct_url", ""),
+                    "cover": x.get("cover", ""),
+                    "artist": x.get("artist", ""),
+                    "duration": dur_str,
+                })
+            if len(results) < 5:
+                for x in _search_ytmusic_official_songs(self.query, limit=8):
+                    dur_s = int(x.get("duration") or 0)
+                    dur_str = f"{dur_s//60}:{dur_s%60:02d}" if dur_s else "--:--"
+                    results.append({
+                        "title": f"{x['title']} - {x['artist']}".strip(" -"),
+                        "url": x["url"],
+                        "direct_url": "",
+                        "cover": x.get("cover", ""),
+                        "artist": x.get("artist", ""),
+                        "duration": dur_str,
+                    })
+                    if len(results) >= 10:
+                        break
+            self.results_signal.emit(True, results, "")
         except Exception as e:
             self.results_signal.emit(False, [], str(e))
 
@@ -2060,31 +2645,71 @@ def score_official_search_entry(raw_title: str, channel: str, query: str, source
 
 
 class DiscoverSearchWorker(QThread):
-    """Searches free music catalogs (YouTube Music, SoundCloud, Internet Archive FLAC/MP3)."""
+    """Searches official studio audio catalogs (JioSaavn 320k, YTMusic Art Tracks, SoundCloud, Internet Archive)."""
     results_signal = pyqtSignal(bool, list, str)
 
-    def __init__(self, query: str, source: str = "youtube", limit: int = 35):
+    def __init__(self, query: str, source: str = "official", limit: int = 35):
         super().__init__()
         self.query = (query or "").strip()
-        self.source = source or "youtube"
+        self.source = source or "official"
+        if self.source == "youtube":
+            self.source = "official"
         self.limit = max(10, min(50, int(limit or 35)))
 
     def run(self):
         try:
             if self.source == "archive":
                 self._search_archive()
-            else:
+            elif self.source == "soundcloud":
                 self._search_ytdlp()
+            else:
+                self._search_official_studio()
         except Exception as e:
             self.results_signal.emit(False, [], str(e))
 
-    def _search_ytdlp(self):
+    def _search_official_studio(self):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_saavn = pool.submit(_search_jiosaavn_official, self.query, min(25, self.limit))
+            f_ytm = pool.submit(_search_ytmusic_official_songs, self.query, min(20, self.limit))
+            try:
+                saavn_list = f_saavn.result(timeout=7) or []
+            except Exception:
+                saavn_list = []
+            try:
+                ytm_list = f_ytm.result(timeout=8) or []
+            except Exception:
+                ytm_list = []
+
+        # Merge studio catalogs cleanly, deduplicating by (clean_title, first_artist) keeping instant-play 320k first
+        merged = []
+        seen = set()
+        for item in saavn_list + ytm_list:
+            norm_t = re.sub(r"[^a-z0-9]+", " ", (item.get("title") or "").lower()).strip()
+            norm_a = re.sub(r"[^a-z0-9]+", " ", (item.get("artist") or "").split(",")[0].lower()).strip()
+            key = (norm_t, norm_a[:18]) if norm_t else (item.get("id"), "")
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(item)
+
+        if not merged:
+            # Emergency strict audio-only topic fallback
+            self._search_ytdlp(strict_audio_only=True)
+            return
+
+        merged.sort(key=lambda x: (-int(x.get("official_score", 0)), 0 if x.get("direct_url") else 1, int(x.get("_orig_idx", 0))))
+        for ni, tr in enumerate(merged[: self.limit], 1):
+            tr["track"] = ni
+        self.results_signal.emit(True, merged[: self.limit], "")
+
+    def _search_ytdlp(self, strict_audio_only: bool = False):
         import yt_dlp
         prefix = f"scsearch{self.limit}:" if self.source == "soundcloud" else f"ytsearch{self.limit}:"
-        src_label = "SoundCloud" if self.source == "soundcloud" else "YouTube Music"
+        q_term = f"{self.query} official audio" if strict_audio_only and "audio" not in self.query.lower() else self.query
+        src_label = "SoundCloud" if self.source == "soundcloud" else "Official Audio"
         opts = {'quiet': True, 'extract_flat': True, 'skip_download': True, 'no_warnings': True}
         with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(f"{prefix}{self.query}", download=False)
+            info = ydl.extract_info(f"{prefix}{q_term}", download=False)
             entries = (info or {}).get('entries') or []
             out = []
             for idx, item in enumerate(entries, 1):
@@ -2093,20 +2718,22 @@ class DiscoverSearchWorker(QThread):
                 raw_title = item.get('title') or 'Unknown Title'
                 vid = item.get('id') or ""
                 url = item.get('webpage_url') or item.get('url')
-                if not url and vid and self.source == "youtube":
-                    url = f"https://www.youtube.com/watch?v={vid}"
+                if not url and vid and self.source != "soundcloud":
+                    url = f"https://music.youtube.com/watch?v={vid}"
                 if not url:
                     continue
                 channel = item.get('channel') or item.get('uploader') or item.get('artist') or ""
+                if strict_audio_only and _is_video_noise(raw_title, channel, self.query):
+                    continue
                 dur = int(item.get('duration') or 0)
                 cleaned_raw, topic_artist, is_off, off_badge, off_score = score_official_search_entry(
-                    raw_title, channel, self.query, self.source, dur
+                    raw_title, channel, self.query, "soundcloud" if self.source == "soundcloud" else "youtube", dur
                 )
                 a, clean_t = split_track_title(cleaned_raw)
                 thumb = item.get('thumbnail') or ""
                 if not thumb and item.get('thumbnails'):
                     thumb = item['thumbnails'][-1].get('url') or ""
-                if not thumb and vid and self.source == "youtube":
+                if not thumb and vid and self.source != "soundcloud":
                     thumb = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
                 final_artist = topic_artist or a or channel or src_label
                 out.append({
@@ -2224,53 +2851,14 @@ class StreamUrlWorker(QThread):
         self.meta_cover = cover or ""
 
     def run(self):
-        if self.direct_url:
-            self.cover_meta.emit(self.meta_cover, self.meta_artist)
-            self.stream_ready.emit(True, self.direct_url, self.meta_title or "Online Stream", "")
-            return
-        try:
-            import yt_dlp
-            STREAM_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            key = hashlib.md5(self.url.encode("utf-8")).hexdigest()[:16]
-            cached = sorted(STREAM_CACHE_DIR.glob(f"{key}.*"), key=lambda p: p.stat().st_mtime, reverse=True)
-            for c in cached:
-                if c.is_file() and c.stat().st_size > 16384 and not c.name.endswith((".part", ".ytdl")):
-                    self.cover_meta.emit(self.meta_cover, self.meta_artist)
-                    self.stream_ready.emit(True, str(c), self.meta_title or "Online Stream", "")
-                    return
-
-            ydl_opts = {
-                'format': 'bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best',
-                'outtmpl': str(STREAM_CACHE_DIR / f"{key}.%(ext)s"),
-                'quiet': True,
-                'no_warnings': True,
-                'noplaylist': True,
-            }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(self.url, download=True)
-                local_path = ydl.prepare_filename(info) if info else ""
-                title = (info or {}).get('title') or self.meta_title or 'Online Stream'
-                thumb = (info or {}).get('thumbnail') or self.meta_cover or ""
-                if not thumb and (info or {}).get('thumbnails'):
-                    thumb = info['thumbnails'][-1].get('url') or ""
-                artist = (info or {}).get('artist') or (info or {}).get('creator') or (info or {}).get('uploader') or self.meta_artist or ""
-                if local_path and os.path.exists(local_path) and os.path.getsize(local_path) > 1024:
-                    # Keep stream cache bounded to 12 most recent tracks
-                    try:
-                        all_files = sorted(
-                            [p for p in STREAM_CACHE_DIR.iterdir() if p.is_file()],
-                            key=lambda p: p.stat().st_mtime, reverse=True,
-                        )
-                        for old in all_files[12:]:
-                            old.unlink(missing_ok=True)
-                    except Exception:
-                        pass
-                    self.cover_meta.emit(thumb, artist)
-                    self.stream_ready.emit(True, local_path, title, "")
-                else:
-                    self.stream_ready.emit(False, "", "", "Could not load stream audio.")
-        except Exception as e:
-            self.stream_ready.emit(False, "", "", str(e))
+        ok, play_target, r_title, r_thumb, r_artist, err = resolve_audio_stream(
+            self.url, self.direct_url, self.meta_title, self.meta_artist, self.meta_cover
+        )
+        if ok:
+            self.cover_meta.emit(r_thumb, r_artist)
+            self.stream_ready.emit(True, play_target, r_title, "")
+        else:
+            self.stream_ready.emit(False, "", "", err or "Could not load stream audio.")
 
 
 class DownloadWorker(QThread):
@@ -2340,12 +2928,18 @@ class DownloadWorker(QThread):
             src_ext = os.path.splitext(self.direct_url.split("?")[0])[1].lstrip(".").lower() or target_ext
             tmp_src = str(APP_DIR / f"{safe}.{src_ext}")
             out_path = str(APP_DIR / f"{safe}.{target_ext}")
-            with requests.get(self.direct_url, stream=True, timeout=25) as r:
-                r.raise_for_status()
-                with open(tmp_src, "wb") as f:
-                    for chunk in r.iter_content(chunk_size=65536):
-                        if chunk:
-                            f.write(chunk)
+            key = hashlib.md5((self.direct_url or self.url).encode("utf-8")).hexdigest()[:16]
+            cached = get_stream_proxy().find_cached_file(key)
+            if cached and os.path.exists(cached):
+                shutil.copy2(cached, tmp_src)
+                src_ext = os.path.splitext(cached)[1].lstrip(".").lower() or src_ext
+            else:
+                with _STREAM_HTTP.get(self.direct_url, stream=True, timeout=25) as r:
+                    r.raise_for_status()
+                    with open(tmp_src, "wb") as f:
+                        for chunk in r.iter_content(chunk_size=65536):
+                            if chunk:
+                                f.write(chunk)
             if src_ext != target_ext:
                 cmd = ['ffmpeg', '-y', '-nostats', '-loglevel', 'quiet', '-i', tmp_src, '-vn']
                 if target_ext == 'mp3':
@@ -4368,12 +4962,21 @@ class EqRenderWorker(QThread):
     def run(self):
         out = None
         try:
+            src_input = str(self.source or "")
+            if src_input.startswith("http://127.0.0.1:"):
+                cached = get_stream_proxy().wait_until_cached(
+                    src_input, timeout=24.0, stop_cb=lambda: self._stopped
+                )
+                if self._stopped:
+                    return
+                if cached and os.path.exists(cached):
+                    src_input = cached
             EQ_CACHE_DIR.mkdir(parents=True, exist_ok=True)
             out = EQ_CACHE_DIR / f"eq_{self.token}_{int(time.time() * 1000)}.wav"
             sr = "48000" if self.atmos_cfg.get("on") else "44100"
             for safe in (False, True):          # second pass fallback only if an optional filter fails
                 af = self.build_filter(self.gains, safe, self.reverb, self.atmos_cfg)
-                cmd = ['ffmpeg', '-y', '-nostats', '-loglevel', 'error', '-i', self.source, '-vn',
+                cmd = ['ffmpeg', '-y', '-nostats', '-loglevel', 'error', '-i', src_input, '-vn',
                        '-af', af, '-ar', sr, '-ac', '2', '-c:a', 'pcm_s16le', str(out)]
                 self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                              stdin=subprocess.DEVNULL, **_subproc_popen_kwargs())
@@ -6554,7 +7157,10 @@ class _CoverTask(QRunnable):
                                    self.size, self.size)
         except Exception:
             img = None
-        self.signals.done.emit(self.key, img)
+        try:
+            self.signals.done.emit(self.key, img)
+        except RuntimeError:
+            pass
 
 class CoverLoader(QObject):
     """Downloads cover art in a small thread pool, caches it on disk and in memory."""
@@ -7553,7 +8159,7 @@ class MixCard(QAbstractButton):
     triggered = pyqtSignal(str, str, str, bool)  # query, source, label, auto_play
 
     def __init__(self, title: str, subtitle: str, query: str, badge: str, c1: str, c2: str,
-                 accent_badge: str = "#38bdf8", source: str = "youtube", tag: str = "",
+                 accent_badge: str = "#38bdf8", source: str = "official", tag: str = "",
                  request_cover=None, art_url: str = ""):
         super().__init__()
         self.title = title
@@ -7761,7 +8367,7 @@ class ArtistSpotCard(QAbstractButton):
     """Circular ColorOS 17 Liquid Glass artist/singer portrait card on Home."""
     triggered = pyqtSignal(str, str, bool)  # artist_name, source, auto_play
 
-    def __init__(self, name: str, c1: str, c2: str, source: str = "youtube", role: str = "Artist",
+    def __init__(self, name: str, c1: str, c2: str, source: str = "official", role: str = "Artist",
                  request_cover=None, art_url: str = ""):
         super().__init__()
         self.name = name
@@ -7925,38 +8531,38 @@ class ArtistSpotCard(QAbstractButton):
 class HomePage(SmoothWheelMixin, QScrollArea):
     SECTIONS = []
     MIXES = [
-        ("Hot Hits Tamil", "Anirudh Ravichander, Sai Abhyankkar, G.V. Prakash", "Hot Hits Tamil songs", "Hot Hits", "#0e7490", "#1e1b4b", "#22d3ee", "youtube", "01"),
-        ("Anirudh Banger Mix", "Vikram, Jailer, Leo, Coolie & Vidaamuyarchi", "Anirudh Ravichander Tamil hits", "Daily Mix", "#4f46e5", "#1e1b4b", "#818cf8", "youtube", "02"),
-        ("Yuvan Drugs Mix", "Yuvan Shankar Raja - Mankatha, 7G, Paiyaa", "Yuvan Shankar Raja Tamil hits", "Daily Mix", "#9333ea", "#311042", "#facc15", "youtube", "03"),
-        ("A.R. Rahman Classics", "Roja, Alaipayuthey, Vinnaithaandi Varuvaayaa", "A R Rahman Tamil hits", "Classics", "#047857", "#0f172a", "#34d399", "youtube", "04"),
-        ("Tamil Kuthu & Mass", "Dhanush, HipHop Tamizha, Santhosh Narayanan", "Rowdy Baby Dhanush Yuvan", "Kuthu", "#c2410c", "#1e1b4b", "#fb923c", "youtube", "05"),
-        ("Tamil Melody & Lofi", "Sid Sriram, Pradeep Kumar, Harris Jayaraj", "Mudhal Nee Mudivum Nee Darbuka Siva", "Melody", "#0284c7", "#0f172a", "#38bdf8", "youtube", "06"),
-        ("Ilaiyaraaja Gold", "90s & 80s Evergreen Tamil Classics", "Ilaiyaraaja Tamil classics", "Retro", "#b45309", "#1c1917", "#fcd34d", "youtube", "90"),
-        ("Phonk & Night Drive", "Instrumental Drift Phonk & Bass Boost", "Phonk Drift Night", "Phonk", "#be123c", "#18181b", "#fb7185", "youtube", "PX"),
+        ("Hot Hits Tamil", "Anirudh Ravichander, Sai Abhyankkar, G.V. Prakash", "Hot Hits Tamil", "Hot Hits", "#0e7490", "#1e1b4b", "#22d3ee", "official", "01"),
+        ("Anirudh Banger Mix", "Vikram, Jailer, Leo, Coolie & Vidaamuyarchi", "Anirudh Ravichander Tamil", "Daily Mix", "#4f46e5", "#1e1b4b", "#818cf8", "official", "02"),
+        ("Yuvan Drugs Mix", "Yuvan Shankar Raja - Mankatha, 7G, Paiyaa", "Yuvan Shankar Raja Tamil", "Daily Mix", "#9333ea", "#311042", "#facc15", "official", "03"),
+        ("A.R. Rahman Classics", "Roja, Alaipayuthey, Vinnaithaandi Varuvaayaa", "A R Rahman Tamil", "Classics", "#047857", "#0f172a", "#34d399", "official", "04"),
+        ("Tamil Kuthu & Mass", "Dhanush, HipHop Tamizha, Santhosh Narayanan", "Rowdy Baby Dhanush Yuvan", "Kuthu", "#c2410c", "#1e1b4b", "#fb923c", "official", "05"),
+        ("Tamil Melody & Lofi", "Sid Sriram, Pradeep Kumar, Harris Jayaraj", "Sid Sriram Pradeep Kumar Tamil", "Melody", "#0284c7", "#0f172a", "#38bdf8", "official", "06"),
+        ("Ilaiyaraaja Gold", "90s & 80s Evergreen Tamil Classics", "Ilaiyaraaja Tamil", "Retro", "#b45309", "#1c1917", "#fcd34d", "official", "90"),
+        ("Phonk & Night Drive", "Instrumental Drift Phonk & Bass Boost", "Phonk Drift Night", "Phonk", "#be123c", "#18181b", "#fb7185", "official", "PX"),
     ]
     GENRE_MIXES = [
-        ("Phonk & Drift", "Aggressive Brazilian Phonk, Drift & Bass", "Phonk Drift Night Drive songs", "Phonk", "#be123c", "#18181b", "#fb7185", "youtube", "PH"),
-        ("Pop & Synthwave", "Chart-Topping Pop Anthems & Neon Synths", "Pop Synthwave Top Hits songs", "Pop", "#2563eb", "#1e1b4b", "#60a5fa", "youtube", "PP"),
-        ("Hip-Hop & Rap", "Hard-Hitting Rap, Trap & Urban Flow", "Hip Hop Rap Top Bangers", "Hip-Hop", "#d97706", "#1c1917", "#fbbf24", "youtube", "HH"),
-        ("Lo-Fi & Chill Beats", "Warm Tape Study Beats & Late Night Vibes", "Lofi Chill Study Beats", "Lo-Fi", "#0d9488", "#0f172a", "#5eead4", "youtube", "LF"),
-        ("EDM & House", "Festival Drops, Progressive & Future Bass", "EDM Electronic House Top Hits", "EDM", "#7c3aed", "#1e1b4b", "#c4b5fd", "youtube", "ED"),
-        ("Rock & Indie", "Electric Guitars, Alt-Rock & Stadium Anthems", "Classic Alternative Rock Hits", "Rock", "#dc2626", "#18181b", "#f87171", "youtube", "RK"),
-        ("R&B & Soul", "Velvet Vocals, Smooth Grooves & Neo-Soul", "Smooth R&B Soul Top Songs", "R&B", "#9333ea", "#311042", "#e879f9", "youtube", "RB"),
-        ("Acoustic Unplugged", "Stripped-Back Guitars & Intimate Live Sets", "Acoustic Unplugged Covers Hits", "Acoustic", "#059669", "#064e3b", "#6ee7b7", "youtube", "AC"),
-        ("Classical & Piano", "Orchestral Scores & Expressive Piano Solos", "Classical Piano Instrumental Music", "Classic", "#b45309", "#292524", "#fcd34d", "youtube", "CL"),
-        ("Jazz & Lounge", "Late Night Saxophone, Brass & Cafe Jazz", "Smooth Jazz Lounge Cafe Music", "Jazz", "#0284c7", "#0f172a", "#38bdf8", "youtube", "JZ"),
+        ("Phonk & Drift", "Aggressive Brazilian Phonk, Drift & Bass", "Phonk Drift Night Drive", "Phonk", "#be123c", "#18181b", "#fb7185", "official", "PH"),
+        ("Pop & Synthwave", "Chart-Topping Pop Anthems & Neon Synths", "The Weeknd Dua Lipa Pop", "Pop", "#2563eb", "#1e1b4b", "#60a5fa", "official", "PP"),
+        ("Hip-Hop & Rap", "Hard-Hitting Rap, Trap & Urban Flow", "Kendrick Lamar Travis Scott", "Hip-Hop", "#d97706", "#1c1917", "#fbbf24", "official", "HH"),
+        ("Lo-Fi & Chill Beats", "Warm Tape Study Beats & Late Night Vibes", "Lofi Chill Study Beats", "Lo-Fi", "#0d9488", "#0f172a", "#5eead4", "official", "LF"),
+        ("EDM & House", "Festival Drops, Progressive & Future Bass", "Calvin Harris Alan Walker", "EDM", "#7c3aed", "#1e1b4b", "#c4b5fd", "official", "ED"),
+        ("Rock & Indie", "Electric Guitars, Alt-Rock & Stadium Anthems", "Queen Imagine Dragons Rock", "Rock", "#dc2626", "#18181b", "#f87171", "official", "RK"),
+        ("R&B & Soul", "Velvet Vocals, Smooth Grooves & Neo-Soul", "SZA Khalid Smooth R&B", "R&B", "#9333ea", "#311042", "#e879f9", "official", "RB"),
+        ("Acoustic Unplugged", "Stripped-Back Guitars & Intimate Live Sets", "Ed Sheeran John Mayer Acoustic", "Acoustic", "#059669", "#064e3b", "#6ee7b7", "official", "AC"),
+        ("Classical & Piano", "Orchestral Scores & Expressive Piano Solos", "Ludovico Einaudi Chopin Piano", "Classic", "#b45309", "#292524", "#fcd34d", "official", "CL"),
+        ("Jazz & Lounge", "Late Night Saxophone, Brass & Cafe Jazz", "Miles Davis Smooth Jazz", "Jazz", "#0284c7", "#0f172a", "#38bdf8", "official", "JZ"),
     ]
     LANGUAGE_MIXES = [
-        ("English Global Hits", "Billboard Pop, Electronic & Global Anthems", "Global English Pop Top Songs", "English", "#0284c7", "#0f172a", "#38bdf8", "youtube", "EN"),
-        ("Tamil Chartbusters", "Trending Kollywood Hits, Melody & Kuthu", "Latest Tamil Hit Songs", "Tamil", "#e11d48", "#3b0764", "#fb7185", "youtube", "TA"),
-        ("Hindi Bollywood", "Arijit Singh, Pritam & Trending Romantic Hits", "Trending Hindi Bollywood Songs", "Hindi", "#ea580c", "#1e1b4b", "#fb923c", "youtube", "HI"),
-        ("Malayalam Melodies", "Sushin Shyam, Hesham Abdul Wahab & Classics", "Malayalam Hit Melody Songs", "Malayalam", "#059669", "#064e3b", "#34d399", "youtube", "ML"),
-        ("Telugu Mass & Beats", "Devi Sri Prasad, Thaman & Tollywood Bangers", "Latest Telugu Hit Songs", "Telugu", "#d97706", "#451a03", "#fbbf24", "youtube", "TE"),
-        ("Punjabi Bangers", "AP Dhillon, Diljit Dosanjh & High Bass Hits", "Punjabi Hit Songs Trends", "Punjabi", "#7c3aed", "#1e1b4b", "#a78bfa", "youtube", "PA"),
-        ("Korean K-Pop", "High-Energy K-Pop Choreo & Viral Hits", "Top K-Pop Hit Songs", "Korean", "#db2777", "#3b0764", "#f472b6", "youtube", "KO"),
-        ("Japanese Anime & J-Pop", "YOASOBI, Ado, LiSA & Iconic Anime Openings", "Popular Japanese J-Pop Anime Songs", "Japanese", "#4f46e5", "#1e1b4b", "#818cf8", "youtube", "JP"),
-        ("Spanish & Latin Pop", "Reggaeton, Latin Rhythms & Global Dance", "Spanish Latin Pop Hits", "Spanish", "#c2410c", "#1c1917", "#fdba74", "youtube", "ES"),
-        ("Kannada Hits", "Sandalwood Chartbusters & Fresh Melodies", "Latest Kannada Hit Songs", "Kannada", "#0d9488", "#0f172a", "#2dd4bf", "youtube", "KN"),
+        ("English Global Hits", "Billboard Pop, Electronic & Global Anthems", "Global English Pop Hits", "English", "#0284c7", "#0f172a", "#38bdf8", "official", "EN"),
+        ("Tamil Chartbusters", "Trending Kollywood Hits, Melody & Kuthu", "Latest Tamil Hits", "Tamil", "#e11d48", "#3b0764", "#fb7185", "official", "TA"),
+        ("Hindi Bollywood", "Arijit Singh, Pritam & Trending Romantic Hits", "Arijit Singh Pritam Hindi", "Hindi", "#ea580c", "#1e1b4b", "#fb923c", "official", "HI"),
+        ("Malayalam Melodies", "Sushin Shyam, Hesham Abdul Wahab & Classics", "Sushin Shyam Malayalam", "Malayalam", "#059669", "#064e3b", "#34d399", "official", "ML"),
+        ("Telugu Mass & Beats", "Devi Sri Prasad, Thaman & Tollywood Bangers", "Anirudh Thaman Telugu", "Telugu", "#d97706", "#451a03", "#fbbf24", "official", "TE"),
+        ("Punjabi Bangers", "AP Dhillon, Diljit Dosanjh & High Bass Hits", "Diljit Dosanjh AP Dhillon", "Punjabi", "#7c3aed", "#1e1b4b", "#a78bfa", "official", "PA"),
+        ("Korean K-Pop", "High-Energy K-Pop Choreo & Viral Hits", "BTS BLACKPINK NewJeans", "Korean", "#db2777", "#3b0764", "#f472b6", "official", "KO"),
+        ("Japanese Anime & J-Pop", "YOASOBI, Ado, LiSA & Iconic Anime Openings", "YOASOBI Ado LiSA", "Japanese", "#4f46e5", "#1e1b4b", "#818cf8", "official", "JP"),
+        ("Spanish & Latin Pop", "Reggaeton, Latin Rhythms & Global Dance", "Bad Bunny Shakira Latin", "Spanish", "#c2410c", "#1c1917", "#fdba74", "official", "ES"),
+        ("Kannada Hits", "Sandalwood Chartbusters & Fresh Melodies", "Latest Kannada Hits", "Kannada", "#0d9488", "#0f172a", "#2dd4bf", "official", "KN"),
     ]
     FEATURED_ARTISTS = [
         ("Anirudh Ravichander", "#4f46e5", "#0f172a"),
@@ -8041,11 +8647,11 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         tb.setSpacing(10)
         self.src_chips = ChipBar([
             ("All", "all"),
-            ("YouTube", "youtube"),
+            ("Official", "official"),
             ("SoundCloud", "soundcloud"),
             ("FLAC", "archive"),
         ], height=38)
-        self.src_chips.setFixedWidth(342)
+        self.src_chips.setFixedWidth(346)
         self.src_chips.changed.connect(lambda _k: self.search_edit.text().strip() and self.run_search())
         self.search_edit = QLineEdit()
         self.search_edit.setFixedHeight(38)
@@ -8131,7 +8737,7 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         for nm, c1, c2 in self.FEATURED_SINGERS:
             art_u = f"{cloud_base}/api/art?kind=singer&name={quote(nm)}" if cloud_base else ""
             sc = ArtistSpotCard(nm, c1, c2, role="Singer", request_cover=win.request_cover, art_url=art_u)
-            sc.triggered.connect(lambda n, s, ap: self._open_artist(f"{n} Tamil songs", s, ap))
+            sc.triggered.connect(lambda n, s, ap: self._open_artist(n, s, ap))
             sng_row.addWidget(sc)
         sng_row.addStretch(1)
         sng_scroll.setWidget(sng_inner)
@@ -8240,7 +8846,7 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         for nm, c1, c2 in items[:12]:
             art_u = f"{cloud_base}/api/art?kind=artist&name={quote(nm)}" if cloud_base else ""
             ac = ArtistSpotCard(nm, c1, c2, request_cover=self.win.request_cover, art_url=art_u)
-            ac.triggered.connect(lambda n, s, ap: self._open_artist(f"{n} Tamil songs", s, ap))
+            ac.triggered.connect(lambda n, s, ap: self._open_artist(n, s, ap))
             self.artist_row.addWidget(ac)
         self.artist_row.addStretch(1)
 
@@ -8267,9 +8873,9 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         self.win.navigate("collection", {
             "kind": "playlist",
             "name": label,
-            "subtitle": "Curated Mix | HD Stream & Lossless",
+            "subtitle": "Curated Mix | Official Studio & Lossless",
             "query": query,
-            "source": source or "youtube",
+            "source": source or "official",
             "cover": cov,
             "auto_play": bool(auto_play),
         })
@@ -8282,9 +8888,9 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         self.win.navigate("collection", {
             "kind": "singer" if is_singer else "artist_songs",
             "name": clean_lbl,
-            "subtitle": "Tamil Playback Singer" if is_singer else "Tamil Music Director & Artist",
+            "subtitle": "Playback Singer" if is_singer else "Music Director & Artist",
             "query": name,
-            "source": source or "youtube",
+            "source": source or "official",
             "cover": cov,
             "auto_play": bool(auto_play),
         })
@@ -8321,7 +8927,7 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         self.songs = list(res or [])
         self.table.set_songs(self.songs)
         self.table.setMinimumHeight(max(320, min(560, len(self.songs) * 50 + 44)))
-        self.status.setText(f"{len(self.songs)} tracks ready · Double-click to play or right-click to download." if self.songs else "No tracks found.")
+        self.status.setText(f"{len(self.songs)} tracks ready | Double-click to play or right-click to download." if self.songs else "No tracks found.")
         if autoplay and self.songs:
             self.play_row(0)
 
@@ -8345,18 +8951,14 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         if not (0 <= row < len(self.songs)):
             return
         tr = self.songs[row]
-        lp = tr.get("local_path")
-        if lp:
-            self.win.play_local_file(lp, raw_title=tr.get("title") or "")
-            self.table.mark_playing(tr.get("id"))
-        else:
-            self.win.play_discover_row(self.songs, row)
+        self.win.play_songs(self.songs, row)
+        self.table.mark_playing(tr.get("id"))
 
     def download_track(self, tr: dict):
-        if not tr or not tr.get("url"):
+        if not tr or not (tr.get("url") or tr.get("direct_url")):
             return
         self.win.download_track_from_url(
-            tr["url"],
+            tr.get("url") or tr.get("direct_url"),
             dl_format=self.current_format(),
             custom_title=f"{tr.get('artist', '')} - {tr.get('title', 'Track')}".strip(" -"),
             cover_url=tr.get("cover", ""),
@@ -8371,7 +8973,12 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         menu = QMenu(self)
         if row >= 0:
             menu.addAction("▶  Play Now", lambda: self.play_row(row))
-        if s.get("url"):
+        else:
+            menu.addAction("▶  Play Now", lambda: self.win.play_songs(list(songs), 0))
+        menu.addAction("⏭  Play next", lambda: self.win.add_to_queue(list(songs), next_up=True))
+        menu.addAction("＋  Add to queue", lambda: self.win.add_to_queue(list(songs)))
+        if s.get("url") or s.get("direct_url"):
+            menu.addSeparator()
             fmt_lbl = self.fmt_combo.currentText()
             menu.addAction(f"⬇  Download ({fmt_lbl})", lambda: self.download_track(s))
         menu.exec(global_pos)
@@ -8634,11 +9241,12 @@ class TopResultCard(QFrame):
         top_fg = QColor(245, 248, 255, 235) if dark else QColor(25, 28, 38, 230)
         draw_pill("TOP RESULT", top_bg, top_fg, QColor(255, 255, 255, 42) if dark else QColor(0, 0, 0, 22))
 
+        raw_badge = str(self.song.get("official_badge") or "").strip()
         if self.song.get("is_official"):
-            draw_pill("✓  OFFICIAL", QColor(16, 185, 129, 44), QColor(110, 247, 192) if dark else QColor(6, 120, 82), QColor(52, 211, 153, 130))
-        elif self.song.get("official_badge"):
-            badge_lbl = str(self.song.get("official_badge"))
-            draw_pill(badge_lbl, QColor(accent_light().red(), accent_light().green(), accent_light().blue(), 42),
+            lbl = raw_badge if raw_badge.startswith("✓") else (f"✓  {raw_badge}" if raw_badge else "✓  OFFICIAL")
+            draw_pill(lbl, QColor(16, 185, 129, 44), QColor(110, 247, 192) if dark else QColor(6, 120, 82), QColor(52, 211, 153, 130))
+        elif raw_badge:
+            draw_pill(raw_badge, QColor(accent_light().red(), accent_light().green(), accent_light().blue(), 42),
                       QColor(255, 255, 255, 235) if dark else accent(), accent_light(100))
 
         dur_s = int(self.song.get("duration") or 0)
@@ -8654,13 +9262,13 @@ class TopResultCard(QFrame):
         title_txt = QFontMetrics(tf).elidedText(self.song.get("title") or "", Qt.TextElideMode.ElideRight, int(tw))
         p.drawText(QRectF(tx, art_r.top() + 31.0, tw, 36.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title_txt)
 
-        # Bold Subtitle (Artist · Album / Source)
+        # Bold Subtitle (Artist | Album / Source)
         sf = QFont(FONT_FAMILY); sf.setPointSizeF(10.8); sf.setWeight(QFont.Weight.Bold)
         p.setFont(sf)
         sub_txt = self.song.get("artist") or ""
         alb_txt = self.song.get("album") or ""
         if alb_txt and alb_txt.lower() not in sub_txt.lower():
-            sub_txt = f"{sub_txt}  ·  {alb_txt}" if sub_txt else alb_txt
+            sub_txt = f"{sub_txt}  |  {alb_txt}" if sub_txt else alb_txt
         p.setPen(QColor(220, 226, 240, 208) if dark else QColor(65, 70, 84, 215))
         sub_el = QFontMetrics(sf).elidedText(sub_txt, Qt.TextElideMode.ElideRight, int(tw))
         p.drawText(QRectF(tx, art_r.top() + 69.0, tw, 26.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, sub_el)
@@ -8807,10 +9415,13 @@ class SearchSongDelegate(QStyledItemDelegate):
         sub_y = r.center().y() + 5.0
         badge = ""
         is_off = bool(tr.get("is_official"))
-        if is_off:
+        raw_b = str(tr.get("official_badge") or "").strip()
+        if is_off and raw_b:
+            badge = raw_b if raw_b.startswith("✓") else f"✓ {raw_b}"
+        elif is_off:
             badge = "✓ OFFICIAL"
-        elif tr.get("official_badge"):
-            badge = str(tr.get("official_badge"))
+        elif raw_b:
+            badge = raw_b
         elif tr.get("local_path"):
             badge = "OFFLINE"
 
@@ -8837,7 +9448,7 @@ class SearchSongDelegate(QStyledItemDelegate):
         painter.setFont(sf)
         art_txt = str(tr.get("artist") or "")
         alb_txt = str(tr.get("album") or "")
-        sub_txt = f"{art_txt}  ·  {alb_txt}" if (art_txt and alb_txt and alb_txt.lower() not in art_txt.lower()) else (art_txt or alb_txt)
+        sub_txt = f"{art_txt}  |  {alb_txt}" if (art_txt and alb_txt and alb_txt.lower() not in art_txt.lower()) else (art_txt or alb_txt)
         painter.setPen(QColor(196, 204, 220, 210) if dark else QColor(88, 94, 108, 220))
         s_el = QFontMetrics(sf).elidedText(sub_txt, Qt.TextElideMode.ElideRight, int(max(30.0, tx + tw - sub_x)))
         painter.drawText(QRectF(sub_x, sub_y, max(30.0, tx + tw - sub_x), 20.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, s_el)
@@ -12305,6 +12916,16 @@ class OxygenMusic(QMainWindow):
         self._sleep_pre_vol = None
         self._sleep_timer = QTimer(self)
         self._sleep_timer.timeout.connect(self._sleep_tick)
+        self._prefetch_token = 0
+        self._prefetch_timer = QTimer(self)
+        self._prefetch_timer.setSingleShot(True)
+        self._prefetch_timer.timeout.connect(self._prefetch_upcoming)
+        self._stall_timer = QTimer(self)
+        self._stall_timer.setSingleShot(True)
+        self._stall_timer.timeout.connect(self._recover_if_stalled)
+        self._stall_attempts = 0
+        self._stall_last_pos = -1
+        self._play_started_monot = 0.0
         self._workers = set()
         self._stream_token = 0
         self._mpris_art_uri = ""
@@ -13046,6 +13667,12 @@ class OxygenMusic(QMainWindow):
             self.stage.cover_in_card = True
 
     def _sync_pos_ui(self, pos: int):
+        if int(pos) != getattr(self, "_stall_last_pos", -1):
+            self._stall_last_pos = int(pos)
+            self._stall_attempts = 0
+            if (hasattr(self, "_stall_timer") and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+                    and self.player.source().toString().startswith("http")):
+                self._stall_timer.start(2600)
         txt = self.fmt(pos)
         self.lbl_time_curr.setText(txt)
         self.slider_progress.sync_hardware_pos(pos)
@@ -14239,61 +14866,8 @@ class OxygenMusic(QMainWindow):
         )
 
     def play_discover_row(self, songs, row: int):
-        if not songs or not (0 <= row < len(songs)):
-            return
-        self._discover_list = list(songs)
-        self._discover_row = int(row)
-        tr = self._discover_list[self._discover_row]
-        if tr.get("local_path"):
-            self.play_local_file(tr["local_path"], raw_title=tr.get("raw_title") or tr.get("title") or "")
-            self.page_home.table.mark_playing(tr.get("id"))
-            return
-        url = tr.get("url") or ""
-        if not url:
-            self.toast("Track has no playable source", 2000)
-            return
-        self.record_recent_pick({
-            "id": str(tr.get("id") or url),
-            "name": tr.get("title") or tr.get("raw_title") or "Stream",
-            "artist": tr.get("artist") or "",
-            "cover": tr.get("cover") or tr.get("thumb") or "",
-            "track_data": {
-                "id": tr.get("id") or url,
-                "title": tr.get("title") or "Stream",
-                "artist": tr.get("artist") or "",
-                "album": tr.get("album") or "",
-                "url": url,
-                "direct_url": tr.get("direct_url") or "",
-                "cover": tr.get("cover") or tr.get("thumb") or "",
-                "duration": int(tr.get("duration") or 0),
-                "source": tr.get("source") or "youtube",
-            },
-        })
-        self._stream_page_url = url
-        self._stream_token += 1
-        tok = self._stream_token
-        self._pending_stream_meta = (tr.get("cover", ""), tr.get("artist", ""))
-        self._pending_stream_raw_meta = (tr.get("raw_title") or tr.get("title") or "", int(tr.get("duration") or 0) * 1000)
-        self.page_home.table.mark_playing(tr.get("id"))
-        self.page_detail.table.mark_playing(tr.get("id"))
-        self.toast(f"Loading {tr.get('title', 'track')}…", 1800)
-
-        w = StreamUrlWorker(
-            url,
-            direct_url=tr.get("direct_url", ""),
-            title=tr.get("title", "Online Stream"),
-            artist=tr.get("artist", ""),
-            cover=tr.get("cover", ""),
-        )
-        w.cover_meta.connect(lambda tu, ar, t=tok: setattr(self, "_pending_stream_meta", (tu, ar)) if t == self._stream_token else None)
-        w.stream_ready.connect(
-            lambda s, su, t, e, tok=tok, tr=tr: self.handle_stream_ready(
-                s, su, tr.get("title") or t, e, mode="discover", artist_override=tr.get("artist", ""), token=tok
-            )
-        )
-        self._keep_worker(w)
-        self.stream_worker = w
-        w.start()
+        """Play online/offline song slice through the unified queue so Next/Prev & Queue Drawer stay in sync."""
+        self.play_songs(songs, row)
 
     def run_api(self, fn, on_ok, on_err=None):
         """Run a blocking server call in a worker thread; callbacks arrive on the UI thread."""
@@ -14404,9 +14978,15 @@ class OxygenMusic(QMainWindow):
         if client:
             self.toast("Connected to " + re.sub(r"^https?://", "", client.url))
         else:
-            if self.playback_mode == "queue":
-                self.player.stop()
-            self.clear_queue()
+            # Keep local offline and online tracks in the unified queue when disconnecting a Subsonic server
+            keep = [e for e in self.queue if e.get("local_path") or e.get("url") or e.get("direct_url")]
+            if not keep:
+                if self.playback_mode == "queue":
+                    self.player.stop()
+                self.clear_queue()
+            elif len(keep) != len(self.queue):
+                self.queue = keep
+                self.refresh_queue_view()
         self.set_library_chip("playlists" if client else "offline")
         self.navigate("home", push=False)
 
@@ -14615,10 +15195,31 @@ class OxygenMusic(QMainWindow):
     def toggle_like(self):
         if self.playback_mode == "queue":
             i = self.queue_index()
-            if i < 0 or not self.client:
+            if i < 0:
                 self.toast("Play a song first to like it")
                 return
-            entry, client = self.queue[i], self.client
+            entry = self.queue[i]
+            if entry.get("local_path"):
+                fp = entry["local_path"]
+                new = not is_local_track_liked(fp)
+                set_local_track_liked(fp, new)
+                entry["starred"] = new
+                self._sync_heart_ui(new, animate=True)
+                self._update_track_list_like_icon(fp, new)
+                self.toast("Added to Liked Songs" if new else "Removed from Liked Songs", 1600)
+                return
+            if entry.get("url") or entry.get("direct_url"):
+                key = entry.get("url") or entry.get("direct_url") or self.current_source
+                new = not is_stream_liked(key)
+                set_stream_liked(key, entry.get("title") or self.current_title, new)
+                entry["starred"] = new
+                self._sync_heart_ui(new, animate=True)
+                self.toast("Added to Liked Songs" if new else "Removed from Liked Songs", 1600)
+                return
+            if not self.client:
+                self.toast("Play a song first to like it")
+                return
+            client = self.client
             new = not entry.get("starred")
             entry["starred"] = new
             self._sync_heart_ui(new, animate=True)
@@ -14777,9 +15378,9 @@ class OxygenMusic(QMainWindow):
             self.play_track_at_row(row)
             self.navigate("now")
         else:
-            self.open_discover_topic("Hot Hits Tamil songs", "youtube", auto_play=True)
+            self.open_discover_topic("Hot Hits Tamil", "official", auto_play=True)
 
-    def open_discover_topic(self, query: str, source: str = "youtube", auto_play: bool = False,
+    def open_discover_topic(self, query: str, source: str = "official", auto_play: bool = False,
                             name: str = "", cover: str = ""):
         cb = self.cloud_base_url() if hasattr(self, "cloud_base_url") else ""
         label = name or query
@@ -14787,9 +15388,9 @@ class OxygenMusic(QMainWindow):
         self.navigate("collection", {
             "kind": "playlist",
             "name": label,
-            "subtitle": "Tamil Mix · Free HD Stream & MP3 / FLAC",
+            "subtitle": "Studio Mix | Official Audio & MP3 / FLAC",
             "query": query,
-            "source": source or "youtube",
+            "source": source or "official",
             "cover": cov,
             "auto_play": bool(auto_play),
         })
@@ -14937,13 +15538,13 @@ class OxygenMusic(QMainWindow):
         # 4. Fill remaining slots up to 8 with diverse curated mixes
         cb = self.cloud_base_url() if hasattr(self, "cloud_base_url") else ""
         fill = [
-            {"id": "mix:hothits", "name": "Hot Hits Tamil", "query": "Hot Hits Tamil songs", "source": "youtube"},
-            {"id": "mix:english", "name": "English Global Hits", "query": "Global English Pop Top Songs", "source": "youtube"},
-            {"id": "mix:phonk", "name": "Phonk & Drift", "query": "Phonk Drift Night Drive songs", "source": "youtube"},
-            {"id": "mix:hindi", "name": "Hindi Bollywood", "query": "Trending Hindi Bollywood Songs", "source": "youtube"},
-            {"id": "mix:lofi", "name": "Lo-Fi & Chill Beats", "query": "Lofi Chill Study Beats", "source": "youtube"},
-            {"id": "mix:kpop", "name": "Korean K-Pop", "query": "Top K-Pop Hit Songs", "source": "youtube"},
-            {"id": "mix:anirudh", "name": "Anirudh Banger Mix", "query": "Anirudh Ravichander Tamil hits", "source": "youtube"},
+            {"id": "mix:hothits", "name": "Hot Hits Tamil", "query": "Hot Hits Tamil", "source": "official"},
+            {"id": "mix:english", "name": "English Global Hits", "query": "Global English Pop Hits", "source": "official"},
+            {"id": "mix:phonk", "name": "Phonk & Drift", "query": "Phonk Drift Night Drive", "source": "official"},
+            {"id": "mix:hindi", "name": "Hindi Bollywood", "query": "Arijit Singh Pritam Hindi", "source": "official"},
+            {"id": "mix:lofi", "name": "Lo-Fi & Chill Beats", "query": "Lofi Chill Study Beats", "source": "official"},
+            {"id": "mix:kpop", "name": "Korean K-Pop", "query": "BTS BLACKPINK NewJeans", "source": "official"},
+            {"id": "mix:anirudh", "name": "Anirudh Banger Mix", "query": "Anirudh Ravichander Tamil", "source": "official"},
         ]
         for c in fill:
             if len(quick) >= 8:
@@ -15078,7 +15679,7 @@ class OxygenMusic(QMainWindow):
         name = payload.get("name") or payload.get("title") or payload.get("query") or "Playlist"
         subtitle = payload.get("subtitle") or ""
         query = payload.get("query") or ""
-        source = payload.get("source") or "youtube"
+        source = payload.get("source") or "official"
         cover = payload.get("cover") or payload.get("thumb") or ""
         local_songs = payload.get("songs")
         auto_play = bool(payload.get("auto_play", False))
@@ -15171,7 +15772,7 @@ class OxygenMusic(QMainWindow):
                 "direct_url": it.get("direct_url") or "",
                 "thumb": cov,
                 "cover": cov or info.get("cover") or "",
-                "source": it.get("source") or info.get("source") or "youtube",
+                "source": it.get("source") or info.get("source") or "official",
             })
         merged = dict(info)
         if not merged.get("cover") and tracks and tracks[0].get("thumb"):
@@ -15188,11 +15789,7 @@ class OxygenMusic(QMainWindow):
         songs = pg.songs or []
         if not songs or not (0 <= row < len(songs)):
             return
-        tr = songs[row]
-        if tr.get("url") or tr.get("local_path") or tr.get("source"):
-            self.play_discover_row(songs, row)
-        else:
-            self.play_songs(songs, row)
+        self.play_songs(songs, row)
 
     def open_detail(self, kind, entry):
         pg, client = self.page_detail, self.client
@@ -15239,23 +15836,6 @@ class OxygenMusic(QMainWindow):
         def act(songs):
             songs = list(songs)
             if not songs:
-                return
-            if any(s.get("url") or s.get("local_path") or s.get("source") for s in songs):
-                if enqueue:
-                    if not self._discover_list:
-                        self._discover_list = list(songs)
-                        self._discover_row = 0
-                        if self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
-                            self.play_discover_row(self._discover_list, 0)
-                            return
-                    else:
-                        self._discover_list.extend(songs)
-                    n = len(songs)
-                    self.toast("Added to queue: " + (songs[0].get("title", "track") if n == 1 else f"{n} songs"), 1800)
-                    return
-                if shuffle:
-                    random.shuffle(songs)
-                self.play_discover_row(songs, 0)
                 return
             if shuffle:
                 random.shuffle(songs)
@@ -15329,8 +15909,8 @@ class OxygenMusic(QMainWindow):
             self.run_api(lambda: client.search(q), lambda res: self._search_loaded(token, res),
                          lambda msg: None)
 
-        # 3. Search Official Online Catalog in parallel so Official Art Tracks & metadata always appear cleanly
-        online_src = "youtube" if src == "all" else src
+        # 3. Search Official Online Catalog in parallel so Studio MP4/MP3 & Art Tracks always appear first
+        online_src = "official" if src == "all" else src
         w = DiscoverSearchWorker(q, source=online_src, limit=35)
         w.results_signal.connect(lambda ok, res, err, t=token, s_lbl=online_src: self._search_online_done(t, ok, res, err, s_lbl))
         self._keep_worker(w)
@@ -15347,13 +15927,14 @@ class OxygenMusic(QMainWindow):
                 seen.add(key)
                 merged.append(tr)
         lbl = {
-            "youtube": "Songs · Official & YouTube Music",
-            "soundcloud": "Songs · SoundCloud",
-            "archive": "Songs · Internet Archive FLAC / Lossless",
-        }.get(online_src, "Songs · Official & Streaming")
+            "official": "Songs | Official Studio & Art Tracks",
+            "youtube": "Songs | Official Studio & Art Tracks",
+            "soundcloud": "Songs | SoundCloud",
+            "archive": "Songs | Internet Archive FLAC / Lossless",
+        }.get(online_src, "Songs | Official Audio")
         pg.set_online_songs(merged, label=lbl)
 
-    def _search_online_done(self, token: int, ok: bool, res: list, err: str, online_src: str = "youtube"):
+    def _search_online_done(self, token: int, ok: bool, res: list, err: str, online_src: str = "official"):
         if token != self._search_token:
             return
         pg = self.page_search
@@ -15368,11 +15949,7 @@ class OxygenMusic(QMainWindow):
         songs = self.page_search.offline_table.songs
         if not (0 <= row < len(songs)):
             return
-        fp = songs[row].get("local_path") or ""
-        for i in range(self.track_list.count()):
-            if self.track_list.item(i).data(Qt.ItemDataRole.UserRole) == fp:
-                self.play_track_at_row(i)
-                return
+        self.play_songs(songs, row)
 
     def _offline_table_menu(self, songs, pos):
         if not songs:
@@ -15380,18 +15957,20 @@ class OxygenMusic(QMainWindow):
         menu = QMenu(self)
         menu.addAction("▶  Play Now", lambda: self._play_offline_table_row(
             next((i for i, s in enumerate(self.page_search.offline_table.songs) if s is songs[0]), 0)))
+        menu.addAction("⏭  Play next", lambda: self.add_to_queue(songs, next_up=True))
+        menu.addAction("＋  Add to queue", lambda: self.add_to_queue(songs))
         menu.exec(pos)
 
     def _play_search_song_dict(self, tr: dict):
         if not tr:
             return
         if tr.get("local_path"):
-            for i in range(self.track_list.count()):
-                if self.track_list.item(i).data(Qt.ItemDataRole.UserRole) == tr.get("local_path"):
-                    self.play_track_at_row(i)
-                    self.navigate("now")
-                    return
-            self.play_local_file(tr["local_path"], raw_title=tr.get("title") or "")
+            off = self.page_search.offline_table.songs
+            idx = next((i for i, x in enumerate(off) if x.get("local_path") == tr.get("local_path")), -1)
+            if idx >= 0:
+                self.play_songs(off, idx)
+            else:
+                self.play_songs([tr], 0)
             self.navigate("now")
             return
         onl = self.page_search.table.songs
@@ -15399,16 +15978,14 @@ class OxygenMusic(QMainWindow):
             if x is tr or x.get("id") == tr.get("id"):
                 self._play_search_song_row(idx)
                 return
-        if tr.get("source"):
-            self.play_discover_row([tr], 0)
-        else:
-            self.play_songs([tr], 0)
+        queue_list = [tr] + [x for x in onl if x is not tr][:19]
+        self.play_songs(queue_list, 0)
 
     def _download_search_song_dict(self, tr: dict):
-        if not tr or not tr.get("url"):
+        if not tr or not (tr.get("url") or tr.get("direct_url")):
             return
         self.download_track_from_url(
-            tr["url"],
+            tr.get("url") or tr.get("direct_url"),
             dl_format=self.page_home.current_format(),
             custom_title=f"{tr.get('artist', '')} - {tr.get('title', 'Track')}".strip(" -"),
             cover_url=tr.get("cover") or tr.get("thumb") or "",
@@ -15424,10 +16001,7 @@ class OxygenMusic(QMainWindow):
         songs = self.page_search.table.songs
         if not (0 <= row < len(songs)):
             return
-        if songs[row].get("source"):
-            self.play_discover_row(songs, row)
-        else:
-            self.play_songs(songs, row)
+        self.play_songs(songs, row)
 
     def _search_song_menu(self, songs, pos):
         if not songs:
@@ -15436,10 +16010,13 @@ class OxygenMusic(QMainWindow):
         if tr.get("local_path") and not tr.get("url") and not tr.get("source"):
             self._offline_table_menu(songs, pos)
             return
-        if tr.get("source"):
+        if tr.get("source") or tr.get("url") or tr.get("direct_url"):
             menu = QMenu(self)
             menu.addAction("▶  Play Now", lambda: self._play_search_song_dict(tr))
-            if tr.get("url"):
+            menu.addAction("⏭  Play next", lambda: self.add_to_queue(songs, next_up=True))
+            menu.addAction("＋  Add to queue", lambda: self.add_to_queue(songs))
+            if tr.get("url") or tr.get("direct_url"):
+                menu.addSeparator()
                 fmt_lbl = self.page_home.fmt_combo.currentText()
                 menu.addAction(f"⬇  Download ({fmt_lbl})", lambda: self._download_search_song_dict(tr))
             menu.exec(pos)
@@ -15464,7 +16041,7 @@ class OxygenMusic(QMainWindow):
         self._search_srv_songs = srv_songs
         if srv_songs or res.get("artists") or res.get("albums"):
             existing = [s for s in pg._all_online if s.get("source")]
-            self._merge_search_online("youtube", existing)
+            self._merge_search_online("official", existing)
             pg.status.setText("")
         elif pg._all_offline or pg._all_online:
             pg.refresh_organized_view()
@@ -15490,22 +16067,18 @@ class OxygenMusic(QMainWindow):
                 })
             return
         if entry.get("track_data"):
-            td = dict(entry["track_data"])
-            if td.get("url") or td.get("source"):
-                self.play_discover_row([td], 0)
-                self.navigate("now")
-            elif self.client and td.get("id"):
-                self.play_songs([td], 0)
-                self.navigate("now")
+            self.play_songs([dict(entry["track_data"])], 0)
+            self.navigate("now")
             return
         if entry.get("query"):
             self.open_discover_topic(
-                entry["query"], entry.get("source", "youtube"),
+                entry["query"], entry.get("source", "official"),
                 auto_play=False, name=entry.get("name", ""), cover=entry.get("cover", "")
             )
             return
         if entry.get("local_path"):
-            self.play_local_file(entry["local_path"], raw_title=entry.get("local_title") or entry.get("name") or "")
+            sd = self._local_song_dict(entry["local_path"], raw_title=entry.get("local_title") or entry.get("name") or "")
+            self.play_songs([sd], 0)
             self.navigate("now")
             return
         self.navigate(kind, entry)
@@ -15519,22 +16092,19 @@ class OxygenMusic(QMainWindow):
                 liked = [s for s in off_songs if is_local_track_liked(s.get("local_path", ""))]
                 target = liked or off_songs
                 if target:
-                    self.play_local_file(target[0]["local_path"], raw_title=target[0].get("raw_title") or "")
+                    self.play_songs(target, 0)
                 else:
                     self.toast("Like or download a song first!", 1800)
             return
         if entry.get("track_data"):
-            td = dict(entry["track_data"])
-            if td.get("url") or td.get("source"):
-                self.play_discover_row([td], 0)
-            elif self.client and td.get("id"):
-                self.play_songs([td], 0)
+            self.play_songs([dict(entry["track_data"])], 0)
             return
         if entry.get("query"):
-            self.open_discover_topic(entry["query"], entry.get("source", "youtube"), auto_play=True)
+            self.open_discover_topic(entry["query"], entry.get("source", "official"), auto_play=True)
             return
         if entry.get("local_path"):
-            self.play_local_file(entry["local_path"], raw_title=entry.get("local_title") or entry.get("name") or "")
+            sd = self._local_song_dict(entry["local_path"], raw_title=entry.get("local_title") or entry.get("name") or "")
+            self.play_songs([sd], 0)
             return
         self.fetch_songs_for(entry, kind, lambda songs: self.play_songs(songs, 0))
 
@@ -15551,86 +16121,63 @@ class OxygenMusic(QMainWindow):
         if not songs:
             return
         s0 = songs[0]
-        is_col = any(s.get("url") or s.get("local_path") or s.get("source") for s in songs)
         menu = QMenu(self)
-        if is_col:
-            def _play_now():
-                pg_songs = self.page_detail.songs if self.pages.currentWidget() is self.page_detail else []
-                if len(songs) == 1 and pg_songs:
-                    sid = s0.get("id")
-                    for idx, tr in enumerate(pg_songs):
-                        if (sid and tr.get("id") == sid) or tr is s0:
-                            self.play_discover_row(pg_songs, idx)
-                            return
-                self.play_discover_row(list(songs), 0)
 
-            def _enqueue(next_up=False):
-                if not self._discover_list:
-                    self._discover_list = list(songs)
-                    self._discover_row = 0
-                    if self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
-                        self.play_discover_row(self._discover_list, 0)
+        def _play_now():
+            pg_songs = self.page_detail.songs if self.pages.currentWidget() is self.page_detail else []
+            if len(songs) == 1 and pg_songs:
+                sid = s0.get("id")
+                for idx, tr in enumerate(pg_songs):
+                    if (sid and tr.get("id") == sid) or tr is s0:
+                        self.play_songs(pg_songs, idx)
                         return
-                elif next_up:
-                    at = max(0, self._discover_row + 1)
-                    self._discover_list[at:at] = list(songs)
-                else:
-                    self._discover_list.extend(songs)
-                n = len(songs)
-                self.toast(("Playing next: " if next_up else "Added to queue: ") + (s0.get("title", "track") if n == 1 else f"{n} songs"), 1800)
+            self.play_songs(list(songs), 0)
 
-            menu.addAction("▶  Play", _play_now)
-            menu.addAction("⏭  Play next", lambda: _enqueue(True))
-            menu.addAction("＋  Add to queue", lambda: _enqueue(False))
-            if len(songs) == 1:
-                if s0.get("url") or s0.get("direct_url"):
-                    menu.addSeparator()
-                    menu.addAction(
-                        "⬇  Download MP3 (320 kbps)",
-                        lambda s=s0: self.download_track_from_url(
-                            s.get("url") or s.get("direct_url"), "mp3_320",
-                            custom_title=s.get("title", ""), cover_url=s.get("thumb") or s.get("cover", ""),
-                            direct_url=s.get("direct_url", ""),
-                        ),
-                    )
-                    menu.addAction(
-                        "✦  Download FLAC (Lossless)",
-                        lambda s=s0: self.download_track_from_url(
-                            s.get("url") or s.get("direct_url"), "flac",
-                            custom_title=s.get("title", ""), cover_url=s.get("thumb") or s.get("cover", ""),
-                            direct_url=s.get("direct_url", ""),
-                        ),
-                    )
-                    key = s0.get("url") or s0.get("direct_url")
-                    liked = is_stream_liked(key)
-
-                    def _tog_stream(k=key, t=s0.get("title", ""), nl=not liked):
-                        set_stream_liked(k, t, nl)
-                        self.toast("Added to Liked Songs" if nl else "Removed from Liked Songs", 1600)
-
-                    menu.addAction("♡  Remove from Liked Songs" if liked else "♥  Save to Liked Songs", _tog_stream)
-                elif s0.get("local_path"):
-                    fp = s0["local_path"]
-                    liked = is_local_track_liked(fp)
-
-                    def _tog_local(p=fp, nl=not liked):
-                        set_local_track_liked(p, nl)
-                        self._update_track_list_like_icon(p, nl)
-                        self.toast("Added to Liked Songs" if nl else "Removed from Liked Songs", 1600)
-
-                    menu.addSeparator()
-                    menu.addAction("♡  Remove from Liked Songs" if liked else "♥  Save to Liked Songs", _tog_local)
-            menu.exec(pos)
-            return
-
-        menu.addAction("▶  Play", lambda: self.play_songs(songs, 0))
+        menu.addAction("▶  Play", _play_now)
         menu.addAction("⏭  Play next", lambda: self.add_to_queue(songs, next_up=True))
         menu.addAction("＋  Add to queue", lambda: self.add_to_queue(songs))
-        if len(songs) == 1 and self.client:
-            s = songs[0]
-            menu.addSeparator()
-            label = "♡  Remove from Liked Songs" if s.get("starred") else "♥  Save to Liked Songs"
-            menu.addAction(label, lambda s=s: self.toggle_song_favorite(s))
+        if len(songs) == 1:
+            if s0.get("url") or s0.get("direct_url"):
+                menu.addSeparator()
+                menu.addAction(
+                    "⬇  Download MP3 (320 kbps)",
+                    lambda s=s0: self.download_track_from_url(
+                        s.get("url") or s.get("direct_url"), "mp3_320",
+                        custom_title=s.get("title", ""), cover_url=s.get("thumb") or s.get("cover", ""),
+                        direct_url=s.get("direct_url", ""),
+                    ),
+                )
+                menu.addAction(
+                    "✦  Download FLAC (Lossless)",
+                    lambda s=s0: self.download_track_from_url(
+                        s.get("url") or s.get("direct_url"), "flac",
+                        custom_title=s.get("title", ""), cover_url=s.get("thumb") or s.get("cover", ""),
+                        direct_url=s.get("direct_url", ""),
+                    ),
+                )
+                key = s0.get("url") or s0.get("direct_url")
+                liked = is_stream_liked(key)
+
+                def _tog_stream(k=key, t=s0.get("title", ""), nl=not liked):
+                    set_stream_liked(k, t, nl)
+                    self.toast("Added to Liked Songs" if nl else "Removed from Liked Songs", 1600)
+
+                menu.addAction("♡  Remove from Liked Songs" if liked else "♥  Save to Liked Songs", _tog_stream)
+            elif s0.get("local_path"):
+                fp = s0["local_path"]
+                liked = is_local_track_liked(fp)
+
+                def _tog_local(p=fp, nl=not liked):
+                    set_local_track_liked(p, nl)
+                    self._update_track_list_like_icon(p, nl)
+                    self.toast("Added to Liked Songs" if nl else "Removed from Liked Songs", 1600)
+
+                menu.addSeparator()
+                menu.addAction("♡  Remove from Liked Songs" if liked else "♥  Save to Liked Songs", _tog_local)
+            elif self.client:
+                menu.addSeparator()
+                label = "♡  Remove from Liked Songs" if s0.get("starred") else "♥  Save to Liked Songs"
+                menu.addAction(label, lambda s=s0: self.toggle_song_favorite(s))
         menu.exec(pos)
 
     def fetch_songs_for(self, entry, kind, callback):
@@ -15652,10 +16199,36 @@ class OxygenMusic(QMainWindow):
         self.run_api(fn, lambda songs: callback(songs) if songs else self.toast("Nothing to play here"))
 
     # ===================== play queue =====================
+    def _local_song_dict(self, path: str, raw_title: str = "") -> dict:
+        """Build a normalized song dictionary for a local offline audio track."""
+        title = raw_title or os.path.splitext(os.path.basename(path))[0]
+        artist, clean_t = split_track_title(title)
+        base = os.path.splitext(path)[0]
+        cov = next((base + ext for ext in (".jpg", ".jpeg", ".png", ".webp") if os.path.exists(base + ext)), "")
+        return {
+            "id": f"local:{path}",
+            "title": clean_t or title,
+            "raw_title": title,
+            "artist": _humanize_name(artist) or "Offline",
+            "album": "Offline Library",
+            "duration": 0,
+            "local_path": path,
+            "cover": cov or (f"local://{path}" if path else ""),
+            "local_cover": cov,
+            "source": "offline",
+            "starred": is_local_track_liked(path),
+        }
+
     def new_queue_entry(self, song):
         self.queue_qid += 1
-        e = dict(song)
+        e = self._local_song_dict(song) if isinstance(song, str) else dict(song)
         e["qid"] = self.queue_qid
+        if not e.get("title"):
+            e["title"] = e.get("raw_title") or "Track"
+        if not e.get("id"):
+            e["id"] = e.get("url") or e.get("direct_url") or e.get("local_path") or f"q:{self.queue_qid}"
+        if not e.get("cover"):
+            e["cover"] = e.get("thumb") or e.get("local_cover") or ""
         return e
 
     def queue_index(self):
@@ -15666,13 +16239,14 @@ class OxygenMusic(QMainWindow):
         return self.queue[i]["id"] if i >= 0 else None
 
     def play_songs(self, songs, start=0):
-        if not songs:
+        valid = [s for s in (songs or []) if s]
+        if not valid:
             return
-        self.queue = [self.new_queue_entry(s) for s in songs]
-        self.play_queue_index(max(0, min(start, len(self.queue) - 1)))
+        self.queue = [self.new_queue_entry(s) for s in valid]
+        self.play_queue_index(max(0, min(int(start), len(self.queue) - 1)))
 
     def add_to_queue(self, songs, next_up=False):
-        songs = list(songs or [])
+        songs = [s for s in (songs or []) if s]
         if not songs:
             return
         entries = [self.new_queue_entry(s) for s in songs]
@@ -15683,25 +16257,168 @@ class OxygenMusic(QMainWindow):
                 self.play_queue_index(0)
                 return
         elif next_up:
-            at = self.queue_index() + 1
+            cur_i = self.queue_index()
+            at = (cur_i + 1) if cur_i >= 0 else 0
             self.queue[at:at] = entries
         else:
             self.queue.extend(entries)
         self.refresh_queue_view()
+        if hasattr(self, "_prefetch_timer"):
+            self._prefetch_timer.start(250)
         n = len(entries)
-        self.toast(("Playing next: " if next_up else "Added to queue: ") + (songs[0]["title"] if n == 1 else f"{n} songs"))
+        first_title = entries[0].get("title", "track")
+        self.toast(("Playing next: " if next_up else "Added to queue: ") + (first_title if n == 1 else f"{n} songs"))
+
+    def _play_online_song_entry(self, tr: dict, qid: int | None = None):
+        """Resolve and start an online track with sub-300ms local cache/HTTP range fast-path."""
+        url = tr.get("url") or ""
+        direct_url = tr.get("direct_url") or ""
+        if not url and not direct_url:
+            self.toast("Track has no playable source", 2000)
+            return
+        url = url or direct_url
+        cov = tr.get("cover") or tr.get("thumb") or ""
+        artist = tr.get("artist") or ""
+        title = tr.get("title") or tr.get("raw_title") or "Official Audio"
+        mode = "queue" if qid is not None else "discover"
+
+        self.record_recent_pick({
+            "id": str(tr.get("id") or url),
+            "name": title,
+            "artist": artist,
+            "cover": cov,
+            "track_data": {
+                "id": tr.get("id") or url,
+                "title": title,
+                "artist": artist,
+                "album": tr.get("album") or "",
+                "url": url,
+                "direct_url": direct_url,
+                "cover": cov,
+                "duration": int(tr.get("duration") or 0),
+                "source": tr.get("source") or "official",
+            },
+        })
+        self._stream_page_url = url
+        self._stream_token += 1
+        tok = self._stream_token
+        self._pending_stream_meta = (cov, artist)
+        self._pending_stream_raw_meta = (tr.get("raw_title") or title, int(tr.get("duration") or 0) * 1000)
+
+        proxy = get_stream_proxy()
+        key = hashlib.md5((direct_url or url).encode("utf-8")).hexdigest()[:16]
+        cached = proxy.find_cached_file(key)
+        if cached:
+            self.handle_stream_ready(True, cached, title, "", mode=mode, artist_override=artist, token=tok, qid=qid)
+            return
+        if direct_url:
+            ext = os.path.splitext(direct_url.split("?")[0])[1].lstrip(".").lower() or "m4a"
+            play_target = proxy.play_url_for(key, direct_url, ext=ext)
+            self.handle_stream_ready(True, play_target, title, "", mode=mode, artist_override=artist, token=tok, qid=qid)
+            return
+        now = time.monotonic()
+        with _RESOLVED_URL_LOCK:
+            hit = _RESOLVED_URL_CACHE.get(url)
+            if hit and (now - hit["ts"]) < 7200:
+                play_target = proxy.play_url_for(key, hit["direct_url"], ext=hit["ext"], headers=hit.get("headers"))
+                self.handle_stream_ready(
+                    True, play_target, hit["title"] or title, "", mode=mode,
+                    artist_override=hit["artist"] or artist, token=tok, qid=qid
+                )
+                return
+
+        self.toast(f"Loading {title}…", 1600)
+        w = StreamUrlWorker(url, direct_url=direct_url, title=title, artist=artist, cover=cov)
+        w.cover_meta.connect(lambda tu, ar, t=tok: setattr(self, "_pending_stream_meta", (tu, ar)) if t == self._stream_token else None)
+        w.stream_ready.connect(
+            lambda s, su, t, e, tok=tok, m=mode, ar=artist, tt=title, q=qid: self.handle_stream_ready(
+                s, su, tt if tt else t, e, mode=m, artist_override=ar, token=tok, qid=q
+            )
+        )
+        self._keep_worker(w)
+        self.stream_worker = w
+        w.start()
+
+    def _prefetch_upcoming(self):
+        """Warm URLs and SSD range caches for the next 2 tracks in queue for zero-wait Next clicks."""
+        if self.playback_mode != "queue" or not self.queue:
+            return
+        cur = self.queue_index()
+        if cur < 0:
+            return
+        n = len(self.queue)
+        if n <= 1:
+            return
+        upcoming = []
+        for offset in (1, 2):
+            idx = (cur + offset) % n
+            if idx == cur:
+                continue
+            cand = self.queue[idx]
+            if cand.get("url") or cand.get("direct_url"):
+                upcoming.append(dict(cand))
+        if not upcoming:
+            return
+        self._prefetch_token += 1
+        tok = self._prefetch_token
+
+        def _warm():
+            proxy = get_stream_proxy()
+            for item in upcoming:
+                if tok != self._prefetch_token:
+                    return
+                du = item.get("direct_url") or ""
+                u = item.get("url") or du
+                key = hashlib.md5((du or u).encode("utf-8")).hexdigest()[:16]
+                if proxy.find_cached_file(key):
+                    continue
+                if du:
+                    ext = os.path.splitext(du.split("?")[0])[1].lstrip(".").lower() or "m4a"
+                    proxy.ensure_entry(key, du, ext=ext)
+                else:
+                    resolve_audio_stream(u, "", item.get("title", ""), item.get("artist", ""), item.get("cover", ""))
+
+        threading.Thread(target=_warm, daemon=True).start()
 
     def play_queue_index(self, i):
-        if not self.client or not (0 <= i < len(self.queue)):
+        if not (0 <= i < len(self.queue)):
             return
         e = self.queue[i]
         self.queue_current = e["qid"]
         self.playback_mode = "queue"
+        self._stall_attempts = 0
+        self._prefetch_token += 1
+        if self.audio_worker and self.audio_worker.isRunning():
+            self.audio_worker.stop()
+            self.audio_worker.wait(50)
+
+        if e.get("local_path") and os.path.exists(e["local_path"]):
+            self._stream_token += 1
+            self._start_local_source(
+                e["local_path"], raw_title=e.get("raw_title") or e.get("title") or "", keep_queue=True
+            )
+            self.refresh_queue_view()
+            self.mark_current_song()
+            self._prefetch_timer.start(350)
+            return
+
+        if e.get("url") or e.get("direct_url"):
+            self._play_online_song_entry(e, qid=e["qid"])
+            self.refresh_queue_view()
+            self.mark_current_song()
+            self._prefetch_timer.start(350)
+            return
+
+        if not self.client:
+            self.toast("Connect OxygenCloud / server to play cloud tracks", 2200)
+            return
+        self._stream_token += 1
         self.current_filepath = ""
         self._reset_track_progress()
         url = self.client.stream_url(e["id"])
         self.player.setSource(QUrl(url))
         self.player.play()
+        self._play_started_monot = time.monotonic()
         self.on_new_source(url)
         self.current_source_name = "Library"
         self.set_display_title(e["title"], e.get("artist", ""))
@@ -15713,9 +16430,6 @@ class OxygenMusic(QMainWindow):
         self.set_now_cover(None)
         if e.get("cover"):
             self.request_cover(e["cover"], 400, lambda pm, q=e["qid"]: self.set_now_cover(pm) if (pm is not None and self.queue_current == q) else None)
-        if self.audio_worker and self.audio_worker.isRunning():
-            self.audio_worker.stop()
-            self.audio_worker.wait(50)
         self.start_audio_analysis(url)
         self.refresh_queue_view()
         self.mark_current_song()
@@ -15726,6 +16440,7 @@ class OxygenMusic(QMainWindow):
             "cover": e.get("cover") or "",
             "track_data": dict(e),
         })
+        self._prefetch_timer.start(350)
         QTimer.singleShot(30000, lambda q=e["qid"], sid=e["id"]: self._scrobble_if_current(q, sid))
 
     def _scrobble_if_current(self, qid, song_id):
@@ -15734,7 +16449,7 @@ class OxygenMusic(QMainWindow):
             self.run_api(lambda: c.scrobble(song_id), lambda _r: None, lambda _m: None)
 
     def on_non_queue_playback(self, mode):
-        """An offline-library or streamed (YouTube) song started: leave queue mode."""
+        """A standalone song started outside the queue: switch mode cleanly."""
         self.playback_mode = mode
         self.queue_current = None
         self._sync_heart_enabled(True)
@@ -15856,7 +16571,7 @@ class OxygenMusic(QMainWindow):
         ql.clear()
         for e in self.queue:
             playing = e["qid"] == self.queue_current
-            it = QListWidgetItem(f"{'▶  ' if playing else ''}{e['title']}\n{e.get('artist', '')}  ·  {fmt_duration(e.get('duration'))}")
+            it = QListWidgetItem(f"{'▶  ' if playing else ''}{e['title']}\n{e.get('artist', '')}  |  {fmt_duration(e.get('duration'))}")
             it.setData(Qt.ItemDataRole.UserRole, e)
             it.setSizeHint(QSize(0, 54))
             if playing:
@@ -16249,12 +16964,20 @@ class OxygenMusic(QMainWindow):
 
     def _cleanup_on_exit(self):
         try:
+            self._prefetch_token += 1
+            self._stream_token += 1
+            if hasattr(self, "_prefetch_timer"):
+                self._prefetch_timer.stop()
+            if hasattr(self, "_stall_timer"):
+                self._stall_timer.stop()
             self.player.stop()
             if getattr(self, "mpris_bridge", None) is not None:
                 self.mpris_bridge.stop_loop()
                 self.mpris_bridge.wait(300)
             if getattr(self, "cloud_server", None) is not None:
                 self.cloud_server.stop()
+            if hasattr(self, "covers") and getattr(self.covers, "pool", None) is not None:
+                self.covers.pool.waitForDone(350)
             if self.audio_worker and self.audio_worker.isRunning():
                 self.audio_worker.stop()
             for w in list(getattr(self, "_workers", ())):
@@ -16296,6 +17019,8 @@ class OxygenMusic(QMainWindow):
         self.player.durationChanged.connect(self._sync_dur_ui)
         self.player.playbackStateChanged.connect(self._on_playback_state_changed)
         self.player.mediaStatusChanged.connect(self.on_media_status_changed)
+        if hasattr(self.player, "errorOccurred"):
+            self.player.errorOccurred.connect(self._on_player_error)
         self.slider_progress.position_seek.connect(self.seek_to)
         if hasattr(self, "np_slider_progress"):
             self.np_slider_progress.position_seek.connect(self.seek_to)
@@ -16303,6 +17028,11 @@ class OxygenMusic(QMainWindow):
 
     def _on_playback_state_changed(self, st):
         playing = (st == QMediaPlayer.PlaybackState.PlayingState)
+        if hasattr(self, "_stall_timer"):
+            if playing and self.player.source().toString().startswith("http"):
+                self._stall_timer.start(2600)
+            else:
+                self._stall_timer.stop()
         self.btn_play.set_playing(playing)
         if hasattr(self, "np_btn_play"):
             self.np_btn_play.set_playing(playing)
@@ -16321,8 +17051,15 @@ class OxygenMusic(QMainWindow):
         item = self.track_list.itemAt(pos)
         if not item:
             return
-        menu = QMenu(self)
+        row = self.track_list.row(item)
         path = item.data(Qt.ItemDataRole.UserRole)
+        raw_t = item.data(Qt.ItemDataRole.ToolTipRole) or item.text().replace("♫  ", "").replace("♥  ", "")
+        sd = self._local_song_dict(path, raw_title=raw_t)
+        menu = QMenu(self)
+        menu.addAction("▶  Play Now", lambda: self.play_track_at_row(row))
+        menu.addAction("⏭  Play next", lambda s=sd: self.add_to_queue([s], next_up=True))
+        menu.addAction("＋  Add to queue", lambda s=sd: self.add_to_queue([s]))
+        menu.addSeparator()
         liked = is_local_track_liked(path)
         like_action = QAction("♡  Remove from Liked Songs" if liked else "♥  Save to Liked Songs", self)
         like_action.triggered.connect(lambda: self.toggle_local_item_like(item))
@@ -16346,7 +17083,7 @@ class OxygenMusic(QMainWindow):
         new = not is_local_track_liked(path)
         set_local_track_liked(path, new)
         self._update_track_list_like_icon(path, new)
-        if self.playback_mode == "library" and self.current_filepath == path:
+        if self.current_filepath == path:
             self._sync_heart_ui(new, animate=True)
         self.toast("Added to Liked Songs" if new else "Removed from Liked Songs", 1600)
 
@@ -16409,22 +17146,79 @@ class OxygenMusic(QMainWindow):
                     self.player.setPlaybackRate(spd)
                 except Exception:
                     pass
-        if self._eq_swap and status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
-            pos, was_playing = self._eq_swap       # equalizer source swap finished: resume exactly where we were
+        if status == QMediaPlayer.MediaStatus.StalledMedia:
+            if hasattr(self, "_stall_timer"):
+                self._stall_last_pos = int(self.player.position())
+                self._stall_timer.start(450)
+        elif status == QMediaPlayer.MediaStatus.BufferedMedia:
+            self._stall_attempts = 0
+            if hasattr(self, "_stall_timer") and not self.player.source().toString().startswith("http"):
+                self._stall_timer.stop()
+
+        ready_for_swap = (
+            status == QMediaPlayer.MediaStatus.BufferedMedia
+            or (status == QMediaPlayer.MediaStatus.LoadedMedia and self.player.source().isLocalFile())
+        )
+        if self._eq_swap and ready_for_swap:
+            pos, was_playing = self._eq_swap       # source swap ready: resume cleanly at exact position
             self._eq_swap = None
-            self.player.setPosition(pos)
+            if pos > 0:
+                self.player.setPosition(pos)
             if was_playing:
                 self.player.play()
+                QTimer.singleShot(80, lambda: self.player.play() if self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState and not self._eq_swap else None)
             self.cleanup_eq_cache()
         elif status == QMediaPlayer.MediaStatus.EndOfMedia:
+            if hasattr(self, "_stall_timer"):
+                self._stall_timer.stop()
             self.on_track_finished()
+
+    def _recover_if_stalled(self):
+        """Automatically unstick Qt6 FFmpeg HTTP streams or hot-swap to completed local SSD cache."""
+        if self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState and self.player.mediaStatus() != QMediaPlayer.MediaStatus.StalledMedia:
+            return
+        cur_src = self.player.source().toString()
+        if not cur_src.startswith("http"):
+            return
+        if self._stall_attempts >= 4:
+            return
+        cur_pos = int(self.player.position())
+        stalled_state = (self.player.mediaStatus() == QMediaPlayer.MediaStatus.StalledMedia)
+        if not stalled_state and cur_pos > self._stall_last_pos:
+            self._stall_last_pos = cur_pos
+            self._stall_timer.start(2600)
+            return
+
+        self._stall_attempts += 1
+        if cur_src.startswith("http://127.0.0.1:"):
+            stem = os.path.splitext(os.path.basename(cur_src.split("?", 1)[0]))[0]
+            cached = get_stream_proxy().find_cached_file(stem)
+            if cached and os.path.exists(cached):
+                self._eq_swap = (max(0, cur_pos), True)
+                self.player.setSource(QUrl.fromLocalFile(cached))
+                return
+        # Equivalent of the manual Pause -> Play kick so FFmpeg resumes immediately
+        self.player.pause()
+        QTimer.singleShot(45, self.player.play)
+        self._stall_timer.start(1000)
+
+    def _on_player_error(self, error, err_str: str = ""):
+        if error == QMediaPlayer.Error.NoError:
+            return
+        page_url = getattr(self, "_stream_page_url", "")
+        if page_url:
+            with _RESOLVED_URL_LOCK:
+                _RESOLVED_URL_CACHE.pop(page_url, None)
+        if err_str:
+            self.toast(f"Stream warning: {err_str[:80]}", 2200)
 
     def fmt(self, ms):
         s = ms // 1000
         m, s = divmod(s, 60)
         return f"{m}:{s:02d}"
 
-    def play_local_file(self, path: str, raw_title: str = ""):
+    def _start_local_source(self, path: str, raw_title: str = "", keep_queue: bool = False):
+        """Start local file playback, syncing library highlight, cover art, lyrics, and recent picks."""
         if not path or not os.path.exists(path):
             return
         title = raw_title or os.path.splitext(os.path.basename(path))[0]
@@ -16435,13 +17229,20 @@ class OxygenMusic(QMainWindow):
                 break
         self.current_filepath = path
         self._reset_track_progress()
+        self._stall_attempts = 0
         self.player.setSource(QUrl.fromLocalFile(path))
         self.player.play()
+        self._play_started_monot = time.monotonic()
         self.on_new_source(path)
         artist, clean_t = split_track_title(title)
         self.current_source_name = "Offline"
         self.set_display_title(clean_t or title, artist)
-        self.on_non_queue_playback("library")
+        if keep_queue:
+            self.playback_mode = "queue"
+            self._sync_heart_enabled(True)
+            self.set_now_cover(None)
+        else:
+            self.on_non_queue_playback("library")
         self._sync_heart_ui(is_local_track_liked(path))
         self.fetch_song_cover(path)
         self.fetch_lyrics_for_track(clean_t or title, artist, source=path, source_label="Offline", raw_title=title)
@@ -16457,13 +17258,20 @@ class OxygenMusic(QMainWindow):
             "local_cover": cov,
         })
 
+    def play_local_file(self, path: str, raw_title: str = ""):
+        self._start_local_source(path, raw_title=raw_title, keep_queue=False)
+
     def play_track_at_row(self, row: int):
-        if 0 <= row < self.track_list.count():
-            self.track_list.setCurrentRow(row)
-            item = self.track_list.item(row)
+        n = self.track_list.count()
+        if not (0 <= row < n):
+            return
+        lib_songs = []
+        for k in range(n):
+            item = self.track_list.item(k)
             path = item.data(Qt.ItemDataRole.UserRole)
             title = item.data(Qt.ItemDataRole.ToolTipRole) or item.text().replace("♫  ", "").replace("♥  ", "")
-            self.play_local_file(path, raw_title=title)
+            lib_songs.append(self._local_song_dict(path, raw_title=title))
+        self.play_songs(lib_songs, row)
 
     def start_audio_analysis(self, source: str):
         self.audio_token += 1
@@ -16498,14 +17306,13 @@ class OxygenMusic(QMainWindow):
                 self.play_track_at_row(0)
 
     def play_next(self):
-        if self.playback_mode == "discover" and getattr(self, "_discover_list", None):
-            j = next_queue_position(self._discover_row, len(self._discover_list), SETTINGS["shuffle"], SETTINGS["repeat"])
-            if j is not None:
-                self.play_discover_row(self._discover_list, j)
-            return
-        if self.playback_mode == "queue" and self.queue:
+        if self.queue:
             rep_mode = "all" if SETTINGS["repeat"] == "one" else SETTINGS["repeat"]
-            j = next_queue_position(self.queue_index(), len(self.queue), SETTINGS["shuffle"], rep_mode)
+            cur = self.queue_index()
+            if cur < 0:
+                self.play_queue_index(0)
+                return
+            j = next_queue_position(cur, len(self.queue), SETTINGS["shuffle"], rep_mode)
             if j is not None:
                 self.play_queue_index(j)
             return
@@ -16516,14 +17323,11 @@ class OxygenMusic(QMainWindow):
             self.play_track_at_row(0)
 
     def play_previous(self):
-        if self.playback_mode == "discover" and getattr(self, "_discover_list", None):
-            if self.player.position() > 3000 or self._discover_row <= 0:
-                self.seek_to(0)
-            else:
-                self.play_discover_row(self._discover_list, self._discover_row - 1)
-            return
-        if self.playback_mode == "queue" and self.queue:
+        if self.queue:
             i = self.queue_index()
+            if i < 0:
+                self.play_queue_index(0)
+                return
             if self.player.position() > 3000 or i <= 0:
                 self.seek_to(0)
             else:
@@ -16578,33 +17382,42 @@ class OxygenMusic(QMainWindow):
             return
         self.attached_search.animate_dropdown(False)
         self.attached_search.search_input.setText("Loading stream...")
-        self._stream_page_url = url
-        self._stream_token += 1
-        tok = self._stream_token
-        self._pending_stream_meta = ("", "")
+        self.play_songs([{
+            "id": url,
+            "title": title,
+            "raw_title": title,
+            "url": url,
+            "source": "official",
+        }], 0)
 
-        w = StreamUrlWorker(url, title=title)
-        w.cover_meta.connect(lambda tu, ar, t=tok: setattr(self, "_pending_stream_meta", (tu, ar)) if t == self._stream_token else None)
-        w.stream_ready.connect(lambda s, su, t, e, tok=tok: self.handle_stream_ready(s, su, title if title != "Online Stream" else t, e, token=tok))
-        self._keep_worker(w)
-        self.stream_worker = w
-        w.start()
-
-    def handle_stream_ready(self, success, stream_url, title, err, mode="stream", artist_override="", token=None):
+    def handle_stream_ready(self, success, stream_url, title, err, mode="stream", artist_override="", token=None, qid=None):
         if token is not None and token != self._stream_token:
             return
         if success and stream_url:
             self.current_filepath = ""
             self._reset_track_progress()
+            self._stall_attempts = 0
+            self._play_started_monot = time.monotonic()
             src_qurl = QUrl.fromLocalFile(stream_url) if os.path.exists(str(stream_url)) else QUrl(stream_url)
             self.player.setSource(src_qurl)
             self.player.play()
             self.on_new_source(stream_url)
             thumb_url, uploader = getattr(self, "_pending_stream_meta", ("", ""))
             a, clean_t = split_track_title(title)
-            self.current_source_name = "Home" if mode == "discover" else "Stream"
+            in_queue = (qid is not None and self.queue_current == qid)
+            if in_queue:
+                self.playback_mode = "queue"
+                self.current_source_name = "Official Audio"
+            else:
+                self.current_source_name = "Home" if mode == "discover" else "Stream"
             self.set_display_title(clean_t or title, artist_override or a or uploader)
-            self.on_non_queue_playback(mode)
+            if in_queue:
+                self._sync_heart_enabled(True)
+                self.set_now_cover(None)
+                self.refresh_queue_view()
+                self.mark_current_song()
+            else:
+                self.on_non_queue_playback(mode)
             key = self._stream_page_url or stream_url
             self._sync_heart_ui(is_stream_liked(key))
             if thumb_url:

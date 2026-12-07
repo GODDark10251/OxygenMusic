@@ -1,6 +1,6 @@
 pkgbase = oxygen-music
 	pkgdesc = Native Linux music player with ColorOS 17 Liquid Glass UI, built-in OxygenCloud server, synced lyrics, spatial visualizers, and HD MP3/FLAC streaming
-	pkgver = 2.5.3
+	pkgver = 2.6.0
 	pkgrel = 1
 	url = https://github.com/GODDark10251/OxygenMusic
 	arch = any
@@ -12,6 +12,8 @@ pkgbase = oxygen-music
 	depends = ffmpeg
 	depends = yt-dlp
 	depends = python-requests
+	depends = python-cryptography
+	depends = python-ytmusicapi
 	optdepends = python-mutagen: embedded cover art and tag inspection for OxygenCloud
 	optdepends = python-dbus: MPRIS v2 D-Bus integration for Hyprland/Quickshell/Waybar
 	source = oxygen_music.py

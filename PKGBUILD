@@ -1,12 +1,12 @@
 # Maintainer: Chetham Gladwin <chethamgladwin@gmail.com>
 pkgname=oxygen-music
-pkgver=2.5.3
+pkgver=2.6.0
 pkgrel=1
 pkgdesc="Native Linux music player with ColorOS 17 Liquid Glass UI, built-in OxygenCloud server, synced lyrics, spatial visualizers, and HD MP3/FLAC streaming"
 arch=("any")
 url="https://github.com/GODDark10251/OxygenMusic"
 license=("MIT")
-depends=("python" "python-pyqt6" "python-scipy" "python-numpy" "ffmpeg" "yt-dlp" "python-requests")
+depends=("python" "python-pyqt6" "python-scipy" "python-numpy" "ffmpeg" "yt-dlp" "python-requests" "python-cryptography" "python-ytmusicapi")
 optdepends=(
     "python-mutagen: embedded cover art and tag inspection for OxygenCloud"
     "python-dbus: MPRIS v2 D-Bus integration for Hyprland/Quickshell/Waybar"
