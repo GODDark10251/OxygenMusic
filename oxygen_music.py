@@ -14,6 +14,8 @@ from urllib.parse import urlencode, quote
 import glob
 import math
 import signal
+import tarfile
+import zipfile
 import base64
 import sqlite3
 import subprocess
@@ -103,7 +105,7 @@ from PyQt6.QtWidgets import (
     QStackedWidget, QAbstractButton, QSystemTrayIcon, QMenu, QInputDialog, QDialog,
     QTabWidget, QCheckBox, QComboBox, QFontComboBox, QColorDialog, QStyledItemDelegate, QStyle, QListView,
     QAbstractItemView, QTableWidget, QTableWidgetItem, QHeaderView, QScrollArea, QSizePolicy, QGridLayout,
-    QGraphicsOpacityEffect, QStylePainter, QStyleOptionButton, QSpacerItem, QLayout, QTextEdit
+    QGraphicsOpacityEffect, QStylePainter, QStyleOptionButton, QSpacerItem, QLayout, QTextEdit, QProgressBar
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
 try:
@@ -138,8 +140,24 @@ SETTINGS_PATH = APP_DIR / "settings.json"
 EQ_CACHE_DIR = APP_DIR / "eq_cache"
 COVER_DIR = APP_DIR / "covers"
 STREAM_CACHE_DIR = APP_DIR / "stream_cache"
+UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
+
+APP_VERSION = "2.8.0"
+GITHUB_REPO = "GODDark10251/OxygenMusic"
+
+
+def _parse_semver(ver: str) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", str(ver or ""))[:4]]
+    return tuple(nums) if nums else (0,)
+
+
+def _is_newer_version(remote_ver: str, local_ver: str = APP_VERSION) -> bool:
+    rt = _parse_semver(remote_ver)
+    lt = _parse_semver(local_ver)
+    mlen = max(len(rt), len(lt))
+    return (rt + (0,) * (mlen - len(rt))) > (lt + (0,) * (mlen - len(lt)))
 
 EQ_BANDS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
 EQ_BAND_LABELS = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"]
@@ -182,6 +200,9 @@ DEFAULT_SETTINGS = {
     "ai_profile": "studio",        # studio / vocal / bass / hires
     "ai_strength": 0.72,           # 0.25 .. 1.0 AI mastering intensity
     "assistant_tts": False,        # optional spoken reply via espeak-ng
+    "auto_update_check": True,     # check GitHub for newer OxygenMusic releases on startup
+    "auto_download_update": False, # automatically download & stage new releases in background
+    "skipped_version": "",
     "atmos_on": False,
     "atmos_profile": "music",      # music / headphone / cinema / live
     "atmos_width": 1.35,           # 1.0 .. 1.8 spatial stereo soundstage width
@@ -3085,6 +3106,245 @@ class DownloadWorker(QThread):
         except Exception as e:
             self.finished_signal.emit(False, str(e), "")
 
+
+class UpdateCheckWorker(QThread):
+    """Checks GitHub releases, git tags & PKGBUILD for the newest OxygenMusic version."""
+    checked = pyqtSignal(bool, dict, str)
+
+    def run(self):
+        hdrs = {"User-Agent": f"OxygenMusic/{APP_VERSION}", "Accept": "application/vnd.github+json"}
+        latest_ver = APP_VERSION
+        tag_name = f"v{APP_VERSION}"
+        notes = ""
+        pkg_asset_url = ""
+        tar_url = ""
+        html_url = f"https://github.com/{GITHUB_REPO}"
+        got_any = False
+
+        try:
+            r_rel = requests.get(
+                f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+                headers=hdrs, timeout=6,
+            )
+            if r_rel.ok:
+                rel = r_rel.json() or {}
+                t = str(rel.get("tag_name") or "").strip()
+                if t:
+                    got_any = True
+                    latest_ver = t.lstrip("vV")
+                    tag_name = t
+                    notes = str(rel.get("body") or "").strip()
+                    tar_url = str(rel.get("tarball_url") or rel.get("zipball_url") or "")
+                    html_url = str(rel.get("html_url") or html_url)
+                    for a in (rel.get("assets") or []):
+                        nm = str(a.get("name") or "").lower()
+                        if nm.endswith((".pkg.tar.zst", ".pkg.tar.xz")):
+                            pkg_asset_url = str(a.get("browser_download_url") or "")
+                            break
+        except Exception:
+            pass
+
+        try:
+            r_tags = requests.get(
+                f"https://api.github.com/repos/{GITHUB_REPO}/tags?per_page=10",
+                headers=hdrs, timeout=6,
+            )
+            if r_tags.ok:
+                tags = r_tags.json() or []
+                for tg in tags:
+                    tn = str((tg or {}).get("name") or "").strip()
+                    if not tn:
+                        continue
+                    got_any = True
+                    v = tn.lstrip("vV")
+                    if _is_newer_version(v, latest_ver) or not tar_url:
+                        if _is_newer_version(v, latest_ver) or (not notes and v == latest_ver):
+                            latest_ver = v
+                            tag_name = tn
+                            tar_url = str(tg.get("tarball_url") or tg.get("zipball_url") or tar_url)
+        except Exception:
+            pass
+
+        try:
+            r_pkg = requests.get(
+                f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/PKGBUILD",
+                headers={"User-Agent": hdrs["User-Agent"]}, timeout=5,
+            )
+            if r_pkg.ok:
+                got_any = True
+                m = re.search(r"(?m)^pkgver=([^\s#]+)", r_pkg.text)
+                if m:
+                    pv = m.group(1).strip().strip('"\'')
+                    if _is_newer_version(pv, latest_ver):
+                        latest_ver = pv
+                        tag_name = f"v{pv}"
+                        tar_url = f"https://github.com/{GITHUB_REPO}/archive/refs/heads/main.tar.gz"
+        except Exception:
+            pass
+
+        if not got_any:
+            self.checked.emit(False, {}, "Could not reach GitHub update servers.")
+            return
+
+        if not tar_url:
+            tar_url = f"https://github.com/{GITHUB_REPO}/archive/refs/tags/{quote(tag_name)}.tar.gz"
+
+        info = {
+            "current_version": APP_VERSION,
+            "latest_version": latest_ver,
+            "tag": tag_name,
+            "has_update": _is_newer_version(latest_ver, APP_VERSION),
+            "notes": notes or f"Official release {tag_name} from github.com/{GITHUB_REPO}",
+            "pkg_asset_url": pkg_asset_url,
+            "source_tar_url": tar_url,
+            "html_url": html_url,
+        }
+        self.checked.emit(True, info, "")
+
+
+class UpdateDownloadWorker(QThread):
+    """Downloads release archive/package, verifies Python syntax compilation & builds Arch .pkg.tar.zst."""
+    progress = pyqtSignal(int, str)
+    finished_update = pyqtSignal(bool, dict, str)
+
+    def __init__(self, info: dict):
+        super().__init__()
+        self.info = dict(info or {})
+
+    def run(self):
+        try:
+            ver = str(self.info.get("latest_version") or "latest")
+            stage_dir = UPDATE_CACHE_DIR / f"v{ver}"
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            stage_dir.mkdir(parents=True, exist_ok=True)
+
+            pkg_asset = str(self.info.get("pkg_asset_url") or "").strip()
+            tar_url = str(self.info.get("source_tar_url") or "").strip()
+            hdrs = {"User-Agent": f"OxygenMusic/{APP_VERSION}"}
+            built_pkg = ""
+            src_dir = ""
+
+            if pkg_asset:
+                self.progress.emit(12, f"Downloading Arch package v{ver}…")
+                dest = stage_dir / os.path.basename(pkg_asset.split("?")[0])
+                with requests.get(pkg_asset, headers=hdrs, stream=True, timeout=25) as r:
+                    r.raise_for_status()
+                    tot = int(r.headers.get("Content-Length") or 0)
+                    got = 0
+                    with open(dest, "wb") as f:
+                        for chunk in r.iter_content(65536):
+                            if not chunk:
+                                continue
+                            f.write(chunk)
+                            got += len(chunk)
+                            if tot > 0:
+                                self.progress.emit(min(92, 12 + int(80 * got / tot)), f"Downloading package ({got // 1024} KB)…")
+                built_pkg = str(dest)
+            elif tar_url:
+                self.progress.emit(12, f"Downloading OxygenMusic v{ver} source…")
+                arc = stage_dir / "source.tar.gz"
+                with requests.get(tar_url, headers=hdrs, stream=True, timeout=25) as r:
+                    r.raise_for_status()
+                    tot = int(r.headers.get("Content-Length") or 0)
+                    got = 0
+                    with open(arc, "wb") as f:
+                        for chunk in r.iter_content(65536):
+                            if not chunk:
+                                continue
+                            f.write(chunk)
+                            got += len(chunk)
+                            if tot > 0:
+                                self.progress.emit(min(55, 12 + int(43 * got / tot)), f"Downloading v{ver} ({got // 1024} KB)…")
+                self.progress.emit(60, "Extracting & verifying files…")
+                ext_dir = stage_dir / "extracted"
+                ext_dir.mkdir(parents=True, exist_ok=True)
+                with tarfile.open(arc, "r:*") as tf:
+                    for member in tf.getmembers():
+                        p = (ext_dir / member.name).resolve()
+                        if ext_dir.resolve() in p.parents or p == ext_dir.resolve():
+                            tf.extract(member, ext_dir)
+                cand = [d for d in ext_dir.iterdir() if d.is_dir()]
+                src_p = cand[0] if cand else ext_dir
+                src_dir = str(src_p)
+                py_main = src_p / "oxygen_music.py"
+                py_srv = src_p / "oxygencloud_server.py"
+                if not py_main.exists():
+                    raise RuntimeError("Downloaded archive missing oxygen_music.py")
+                chk = subprocess.run(
+                    [sys.executable, "-m", "py_compile", str(py_main)] + ([str(py_srv)] if py_srv.exists() else []),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20, **_subproc_run_kwargs()
+                )
+                if chk.returncode != 0:
+                    raise RuntimeError(f"Package syntax check failed: {chk.stderr[:160]}")
+
+                if shutil.which("makepkg") and (src_p / "PKGBUILD").exists():
+                    self.progress.emit(75, "Building verified Arch Linux package…")
+                    mk = subprocess.run(
+                        ["makepkg", "-fc"], cwd=src_dir,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120, **_subproc_run_kwargs()
+                    )
+                    if mk.returncode == 0:
+                        pkgs = sorted(src_p.glob("*.pkg.tar.zst"), key=lambda x: x.stat().st_mtime, reverse=True)
+                        if pkgs:
+                            built_pkg = str(pkgs[0])
+            else:
+                raise RuntimeError("No downloadable release archive found.")
+
+            self.progress.emit(100, f"OxygenMusic v{ver} downloaded and ready to install.")
+            self.finished_update.emit(True, {"version": ver, "pkg_path": built_pkg, "src_dir": src_dir}, "")
+        except Exception as e:
+            self.finished_update.emit(False, {}, str(e))
+
+
+class UpdateInstallWorker(QThread):
+    """Applies verified downloaded update either directly in-place or via Polkit `pkexec pacman -U`."""
+    finished_install = pyqtSignal(bool, bool, str)  # ok, needs_restart, message
+
+    def __init__(self, artifact: dict):
+        super().__init__()
+        self.artifact = dict(artifact or {})
+
+    def run(self):
+        try:
+            ver = str(self.artifact.get("version") or "latest")
+            pkg_path = str(self.artifact.get("pkg_path") or "")
+            src_dir = str(self.artifact.get("src_dir") or "")
+            cur_dir = Path(__file__).resolve().parent
+
+            # User-writable install (e.g. git workspace / portable folder) -> update directly in place
+            if src_dir and os.access(str(cur_dir), os.W_OK):
+                s_p = Path(src_dir)
+                for fn in ("oxygen_music.py", "oxygencloud_server.py", "oxygenmusic.desktop", "oxygenmusic.svg"):
+                    sp = s_p / fn
+                    if sp.exists():
+                        shutil.copy2(sp, cur_dir / fn)
+                self.finished_install.emit(True, True, f"Updated directly to v{ver}. Click Restart App to launch the new version.")
+                return
+
+            # System Arch Linux package -> install cleanly via official Polkit GUI authentication
+            if pkg_path and os.path.exists(pkg_path) and shutil.which("pacman"):
+                if os.geteuid() == 0:
+                    cmd = ["pacman", "-U", "--noconfirm", pkg_path]
+                elif shutil.which("pkexec"):
+                    cmd = ["pkexec", "pacman", "-U", "--noconfirm", pkg_path]
+                else:
+                    self.finished_install.emit(False, False, f"Package ready at:\n{pkg_path}\nRun: sudo pacman -U \"{pkg_path}\"")
+                    return
+                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180, **_subproc_run_kwargs())
+                if proc.returncode == 0:
+                    self.finished_install.emit(True, True, f"OxygenMusic v{ver} installed! Click Restart App now.")
+                else:
+                    self.finished_install.emit(
+                        False, False,
+                        f"Install canceled or requires terminal permission.\nPackage built at: {pkg_path}\nRun: sudo pacman -U \"{pkg_path}\""
+                    )
+                return
+
+            self.finished_install.emit(False, False, "No writable app path or Arch package found to install.")
+        except Exception as e:
+            self.finished_install.emit(False, False, str(e))
+
 # -------------------------------------------------------------------------
 # CUSTOM DRAWN CIRCLED DOWNLOAD BUTTON
 # -------------------------------------------------------------------------
@@ -5825,6 +6085,13 @@ class SettingsNavButton(QAbstractButton):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(fg)
             p.drawEllipse(QPointF(cx, cy), 1.6, 1.6)
+        elif self.glyph == "updates":
+            p.setPen(QPen(fg, 1.75, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawLine(QPointF(cx, cy - 6.0), QPointF(cx, cy + 3.2))
+            p.drawLine(QPointF(cx - 3.6, cy + 0.2), QPointF(cx, cy + 4.0))
+            p.drawLine(QPointF(cx + 3.6, cy + 0.2), QPointF(cx, cy + 4.0))
+            p.drawLine(QPointF(cx - 5.2, cy + 6.4), QPointF(cx + 5.2, cy + 6.4))
         else:  # layout
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(fg)
@@ -6465,6 +6732,7 @@ class CustomizeDialog(LiquidGlassDialog):
         ("equalizer",  "equalizer",  "Equalizer",       "10-band studio frequency shaping & presets"),
         ("atmos",      "atmos",      "Dolby Atmos",     "3D spatial soundstage, binaural HRTF & overhead depth"),
         ("layout",     "layout",     "Layout & Audio",  "Workspace panels, playbar controls & audio quality"),
+        ("updates",    "updates",    "Updates",         "Check GitHub for latest version, auto-update & release notes"),
     ]
 
     def __init__(self, win, section: str = ""):
@@ -6542,6 +6810,7 @@ class CustomizeDialog(LiquidGlassDialog):
             "equalizer": self._tab_equalizer,
             "atmos": self._tab_atmos,
             "layout": self._tab_layout,
+            "updates": self._tab_updates,
         }
         for idx, (key, _g, _t, _d) in enumerate(self.SECTIONS):
             self._section_index[key] = idx
@@ -7357,6 +7626,109 @@ class CustomizeDialog(LiquidGlassDialog):
     def show_everything(self):
         for key, _, _ in self.LAYOUT_ITEMS:
             self.layout_checks[key].setChecked(True)
+
+    # ---------- Updates & Auto-Update Section ----------
+    def _tab_updates(self):
+        page, v = self._scroll_page()
+
+        hero = self._register_card(SettingsGlassCard("OXYGENMUSIC SOFTWARE UPDATE"))
+        ver_row = QWidget()
+        vh = QHBoxLayout(ver_row)
+        vh.setContentsMargins(0, 0, 0, 0)
+        vh.setSpacing(8)
+        self.upd_btn_check = GlassCapsuleButton("Check for Updates", variant="glass", height=34)
+        self.upd_btn_check.clicked.connect(lambda: self.win.check_for_updates(manual=True))
+        self.upd_btn_install = GlassCapsuleButton("Download & Install", variant="accent", height=34)
+        self.upd_btn_install.clicked.connect(lambda: self.win.download_and_install_update())
+        self.upd_btn_restart = GlassCapsuleButton("Restart App", variant="pearl", height=34)
+        self.upd_btn_restart.clicked.connect(self.win.restart_application)
+        self.upd_btn_restart.hide()
+        vh.addWidget(self.upd_btn_check)
+        vh.addWidget(self.upd_btn_install)
+        vh.addWidget(self.upd_btn_restart)
+        hero.add_row(
+            f"Installed Version: v{APP_VERSION}",
+            f"Source: github.com/{GITHUB_REPO}",
+            ver_row,
+            add_divider=False,
+        )
+        self.upd_status_lbl = QLabel("Click Check for Updates to fetch the latest release.")
+        self.upd_status_lbl.setObjectName("sgRowSub")
+        self.upd_status_lbl.setWordWrap(True)
+        hero.body_layout().addWidget(self.upd_status_lbl)
+
+        self.upd_prog = QProgressBar()
+        self.upd_prog.setRange(0, 100)
+        self.upd_prog.setValue(0)
+        self.upd_prog.setTextVisible(False)
+        self.upd_prog.setFixedHeight(8)
+        self.upd_prog.setStyleSheet(
+            f"QProgressBar {{ background: rgba(255,255,255,0.14); border: none; border-radius: 4px; }} "
+            f"QProgressBar::chunk {{ background: {accent_hex()}; border-radius: 4px; }}"
+        )
+        self.upd_prog.hide()
+        hero.body_layout().addWidget(self.upd_prog)
+
+        self.upd_notes = QTextEdit()
+        self.upd_notes.setReadOnly(True)
+        self.upd_notes.setMaximumHeight(130)
+        self.upd_notes.setStyleSheet("border-radius: 16px; font-size: 9pt; padding: 8px;")
+        self.upd_notes.hide()
+        hero.body_layout().addWidget(self.upd_notes)
+        v.addWidget(hero)
+
+        auto_card = self._register_card(SettingsGlassCard("AUTO-UPDATE PREFERENCES"))
+        self.sw_upd_check = LiquidToggleSwitch(bool(SETTINGS.get("auto_update_check", True)))
+        self.sw_upd_check.toggled.connect(lambda c: self.set_setting("auto_update_check", bool(c)))
+        auto_card.add_row(
+            "Auto-Check on Startup",
+            "Automatically check GitHub for newer OxygenMusic versions in the background",
+            self.sw_upd_check,
+            add_divider=False,
+        )
+        self.sw_upd_dl = LiquidToggleSwitch(bool(SETTINGS.get("auto_download_update", False)))
+        self.sw_upd_dl.toggled.connect(lambda c: self.set_setting("auto_download_update", bool(c)))
+        auto_card.add_row(
+            "Auto-Download Latest Release",
+            "Automatically download & verify new packages when a newer version is released",
+            self.sw_upd_dl,
+        )
+        v.addWidget(auto_card)
+
+        self.sync_update_state()
+        v.addStretch(1)
+        return page
+
+    def sync_update_state(self):
+        if not hasattr(self, "upd_status_lbl"):
+            return
+        st = getattr(self.win, "_update_state", {}) or {}
+        info = st.get("info") or {}
+        busy = bool(st.get("busy", False))
+        self.upd_btn_check.setEnabled(not busy)
+        self.upd_btn_install.setEnabled(not busy)
+        if st.get("status"):
+            self.upd_status_lbl.setText(str(st["status"]))
+        elif info:
+            lv = info.get("latest_version") or APP_VERSION
+            if info.get("has_update"):
+                self.upd_status_lbl.setText(f"Update available: v{lv} (current v{APP_VERSION})")
+            else:
+                self.upd_status_lbl.setText(f"You are on the latest version (v{APP_VERSION})")
+        if info.get("has_update"):
+            self.upd_btn_install.setText(f"Download & Install v{info.get('latest_version')}")
+        else:
+            self.upd_btn_install.setText("Reinstall Latest Release")
+        if info.get("notes"):
+            self.upd_notes.setPlainText(str(info["notes"]))
+            self.upd_notes.show()
+        pct = int(st.get("progress", 0) or 0)
+        if busy or pct > 0:
+            self.upd_prog.setValue(pct)
+            self.upd_prog.setVisible(busy or 0 < pct < 100)
+        else:
+            self.upd_prog.hide()
+        self.upd_btn_restart.setVisible(bool(st.get("needs_restart", False)))
 
     def reset_all(self):
         ask = QMessageBox.question(self, "Reset", "Reset all customization to the defaults?",
@@ -8902,6 +9274,9 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         top_row.addStretch(1)
         self.btn_hero_play = GlassCapsuleButton("Play Offline Mix", variant="pearl", height=36)
         self.btn_hero_play.clicked.connect(win.play_offline_mix)
+        self.btn_hero_update = GlassCapsuleButton("Update Available", variant="accent", height=36)
+        self.btn_hero_update.clicked.connect(lambda: win.open_update_dialog())
+        self.btn_hero_update.hide()
         self.btn_hero_ai = GlassCapsuleButton("AI Assistant", variant="glass", height=36)
         self.btn_hero_ai.clicked.connect(win.open_assistant_dialog)
         self.btn_hero_alexa = GlassCapsuleButton("Alexa", variant="glass", height=36)
@@ -8911,6 +9286,7 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         self.btn_hero_account = GlassCapsuleButton("Sign In", variant="glass", height=36)
         self.btn_hero_account.clicked.connect(win.open_account_or_settings)
         top_row.addWidget(self.btn_hero_play)
+        top_row.addWidget(self.btn_hero_update)
         top_row.addWidget(self.btn_hero_ai)
         top_row.addWidget(self.btn_hero_alexa)
         top_row.addWidget(self.btn_hero_server)
@@ -9295,7 +9671,7 @@ class HomePage(SmoothWheelMixin, QScrollArea):
             f"padding: 6px 16px; color: {sb_fg}; font-size: 9.8pt; font-weight: 800; }} "
             f"QLineEdit:focus {{ border: 1.6px solid {accent_rgba(0.85)}; background: {'rgba(255,255,255,0.14)' if dark else 'rgba(255,255,255,0.92)'}; }}"
         )
-        for btn in (self.btn_hero_play, getattr(self, "btn_hero_ai", None), getattr(self, "btn_hero_alexa", None), self.btn_hero_server, self.btn_search, self.btn_play_sel, self.btn_dl_sel):
+        for btn in (self.btn_hero_play, getattr(self, "btn_hero_update", None), getattr(self, "btn_hero_ai", None), getattr(self, "btn_hero_alexa", None), self.btn_hero_server, self.btn_search, self.btn_play_sel, self.btn_dl_sel):
             if btn is not None:
                 btn.update()
         self.update_account_pill(getattr(self.win, "auth_user", None))
@@ -13634,6 +14010,9 @@ class OxygenMusic(QMainWindow):
         self._sync_playbar_visibility()
         if self.client:                                   # connected -> open on Home like Spotify
             QTimer.singleShot(0, lambda: self.navigate("home", push=False))
+        self._update_state = {"info": None, "artifact": None, "busy": False, "status": "", "progress": 0, "needs_restart": False}
+        if SETTINGS.get("auto_update_check", True):
+            QTimer.singleShot(2500, lambda: self.check_for_updates(manual=False))
 
     def _keep_worker(self, w):
         """Retain background QThread references until finished to avoid GC destruction crashes."""
@@ -14864,6 +15243,7 @@ class OxygenMusic(QMainWindow):
         menu.addAction(fs_label, self.toggle_fullscreen)
         menu.addSeparator()
         menu.addAction("🎨 Customize…   Ctrl+,", self.open_customize)
+        menu.addAction("⬇ Check for Updates…", self.open_update_dialog)
         sub = menu.addMenu("Visualizer style")
         for label, key in CustomizeDialog.VIZ_STYLES:
             act = sub.addAction(label)
@@ -17719,6 +18099,7 @@ class OxygenMusic(QMainWindow):
         menu = QMenu()
         menu.addAction("Toggle Dark / Light (Ctrl+T)", self.toggle_theme)
         menu.addAction("Customize… (Ctrl+,)", self.open_customize)
+        menu.addAction("Check for Updates…", self.open_update_dialog)
         menu.addAction("Show / Hide", lambda: self.setVisible(not self.isVisible()))
         menu.addAction("Quit", QApplication.instance().quit)
         self.tray.setContextMenu(menu)
@@ -18362,6 +18743,157 @@ class OxygenMusic(QMainWindow):
         self._alexa_dlg = AlexaSetupDialog(self)
         self._alexa_dlg.show()
 
+    # ---- In-App Updater & Auto-Update ----
+    def _sync_update_ui(self):
+        st = getattr(self, "_update_state", {}) or {}
+        info = st.get("info") or {}
+        if hasattr(self, "page_home") and hasattr(self.page_home, "btn_hero_update"):
+            btn = self.page_home.btn_hero_update
+            if info.get("has_update"):
+                btn.setText(f"Update v{info.get('latest_version')}")
+                btn.show()
+            else:
+                btn.hide()
+        dlg = getattr(self, "_customize", None)
+        if dlg is not None and dlg.isVisible() and hasattr(dlg, "sync_update_state"):
+            dlg.sync_update_state()
+
+    def open_update_dialog(self, _checked=False, auto_check: bool = True):
+        self.open_customize(section="updates")
+        if auto_check and not (self._update_state or {}).get("busy"):
+            self.check_for_updates(manual=True)
+
+    def check_for_updates(self, manual: bool = False):
+        if self._update_state.get("busy"):
+            return
+        self._update_state["busy"] = True
+        self._update_state["status"] = "Checking GitHub for updates…"
+        self._sync_update_ui()
+
+        w = UpdateCheckWorker()
+        w.checked.connect(lambda ok, info, err, m=manual: self._on_update_checked(ok, info, err, m))
+        self._keep_worker(w)
+        w.start()
+
+    def _on_update_checked(self, ok: bool, info: dict, err: str, manual: bool):
+        self._update_state["busy"] = False
+        if not ok:
+            self._update_state["status"] = err or "Update check failed."
+            self._sync_update_ui()
+            if manual:
+                self.toast(self._update_state["status"], 2400)
+            return
+        self._update_state["info"] = info
+        lv = info.get("latest_version") or APP_VERSION
+        if info.get("has_update"):
+            self._update_state["status"] = f"Update available: v{lv} (installed: v{APP_VERSION})"
+            self._sync_update_ui()
+            if SETTINGS.get("auto_download_update", False) and not self._update_state.get("artifact"):
+                self.download_and_install_update(install_after=False)
+            elif manual or SETTINGS.get("skipped_version") != lv:
+                self.toast(f"OxygenMusic v{lv} is available — open Settings -> Updates to install", 3200)
+        else:
+            self._update_state["status"] = f"OxygenMusic v{APP_VERSION} is up to date."
+            self._sync_update_ui()
+            if manual:
+                self.toast(self._update_state["status"], 2000)
+
+    def download_and_install_update(self, install_after: bool = True):
+        if self._update_state.get("busy"):
+            return
+        info = self._update_state.get("info")
+        if not info:
+            self._update_state["busy"] = True
+            self._update_state["status"] = "Fetching latest release info…"
+            self._sync_update_ui()
+            w = UpdateCheckWorker()
+            w.checked.connect(lambda ok, inf, err: (
+                self._update_state.update({"busy": False, "info": inf if ok else None}),
+                self.download_and_install_update(install_after) if ok and inf else (
+                    self._update_state.update({"status": err or "Could not fetch update info."}),
+                    self._sync_update_ui()
+                )
+            ))
+            self._keep_worker(w)
+            w.start()
+            return
+
+        art = self._update_state.get("artifact") or {}
+        if (
+            install_after
+            and art
+            and str(art.get("version") or "") == str(info.get("latest_version") or "")
+            and (
+                (art.get("pkg_path") and os.path.exists(str(art["pkg_path"])))
+                or (art.get("src_dir") and os.path.isdir(str(art["src_dir"])))
+            )
+        ):
+            self._update_state["busy"] = True
+            self._update_state["progress"] = 100
+            self._update_state["status"] = f"Installing verified v{art.get('version', 'latest')}…"
+            self._sync_update_ui()
+            iw = UpdateInstallWorker(art)
+            iw.finished_install.connect(self._on_update_installed)
+            self._keep_worker(iw)
+            iw.start()
+            return
+
+        self._update_state["busy"] = True
+        self._update_state["progress"] = 5
+        self._update_state["status"] = f"Downloading v{info.get('latest_version', 'latest')}…"
+        self._sync_update_ui()
+
+        dw = UpdateDownloadWorker(info)
+        dw.progress.connect(lambda pct, msg: (
+            self._update_state.update({"progress": pct, "status": msg}),
+            self._sync_update_ui()
+        ))
+        dw.finished_update.connect(lambda ok, art, err, inst=install_after: self._on_update_downloaded(ok, art, err, inst))
+        self._keep_worker(dw)
+        dw.start()
+
+    def _on_update_downloaded(self, ok: bool, artifact: dict, err: str, install_after: bool):
+        if not ok:
+            self._update_state["busy"] = False
+            self._update_state["progress"] = 0
+            self._update_state["status"] = f"Download failed: {err}"
+            self._sync_update_ui()
+            self.toast(self._update_state["status"], 2800)
+            return
+        self._update_state["artifact"] = artifact
+        ver = artifact.get("version") or "latest"
+        if not install_after:
+            self._update_state["busy"] = False
+            self._update_state["progress"] = 100
+            self._update_state["status"] = f"v{ver} downloaded and verified — click Download & Install to apply."
+            self._sync_update_ui()
+            self.toast(f"Update v{ver} downloaded and ready!", 2600)
+            return
+
+        self._update_state["status"] = f"Installing v{ver}…"
+        self._sync_update_ui()
+        iw = UpdateInstallWorker(artifact)
+        iw.finished_install.connect(self._on_update_installed)
+        self._keep_worker(iw)
+        iw.start()
+
+    def _on_update_installed(self, ok: bool, needs_restart: bool, msg: str):
+        self._update_state["busy"] = False
+        self._update_state["needs_restart"] = bool(ok and needs_restart)
+        self._update_state["status"] = msg
+        self._sync_update_ui()
+        if ok:
+            self.toast(msg, 3200)
+        else:
+            pkg = (self._update_state.get("artifact") or {}).get("pkg_path")
+            if pkg:
+                QApplication.clipboard().setText(f'sudo pacman -U "{pkg}"')
+            self.toast("Install ready — command copied or run shown command", 3200)
+
+    def restart_application(self):
+        self._cleanup_on_exit()
+        os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)])
+
     def execute_ai_command(self, text: str, callback=None) -> str:
         """Parse and execute an Alexa-style song or playback command on OxygenMusic."""
         raw = str(text or "").strip()
@@ -18378,6 +18910,15 @@ class OxygenMusic(QMainWindow):
         if any(k in ql for k in ("open alexa", "alexa setup", "alexa skill", "connect alexa")):
             self.open_alexa_dialog()
             return _done("Opening Official Amazon Alexa Skill setup.")
+
+        if any(k in ql for k in ("download update", "install update", "install latest update")):
+            self.open_update_dialog(auto_check=False)
+            self.download_and_install_update()
+            return _done("Downloading the latest OxygenMusic update.")
+
+        if any(k in ql for k in ("check update", "check for update", "update app", "auto update", "latest version", "update oxygen")):
+            self.open_update_dialog(auto_check=True)
+            return _done("Checking GitHub for OxygenMusic updates.")
 
         if ql in ("what song is playing", "what's playing", "current song", "song info"):
             t = self.current_title if self.current_title and self.current_title != "No track loaded" else ""
