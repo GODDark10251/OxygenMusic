@@ -40,8 +40,14 @@ LEGACY_DB_PATH = APP_DIR / "library.db"
 AUDIO_EXTS = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".webm"}
 _SYNC_LOCK = threading.Lock()
 _AUTH_LOCK = threading.Lock()
+_ALEXA_LOCK = threading.Lock()
 _ART_LOCKS: dict[str, threading.Lock] = {}
 _ART_LOCKS_GUARD = threading.Lock()
+ALEXA_CONFIG_PATH = APP_DIR / "alexa_config.json"
+ALEXA_EXPORT_DIR = APP_DIR / "alexa_skill_package"
+_ALEXA_CERT_CACHE: dict[str, object] = {}
+_ALEXA_PLAYBACK_STATE: dict[str, dict] = {}
+_ALEXA_STREAM_TOKENS: dict[str, dict] = {}
 
 
 def ensure_cloud_dirs():
@@ -568,7 +574,7 @@ def rescan_cloud_library() -> int:
             tid = "trk_" + hashlib.md5(fp.encode("utf-8")).hexdigest()[:12]
             art, clean_t = _split_meta_from_filename(raw_title or Path(fp).stem)
             prev = existing.get(fp)
-            liked = int(bool(leg_liked or (prev[1] if prev else 0)))
+            liked = int(bool(leg_liked)) if fp in legacy_meta else int(prev[1] if prev else 0)
             plays = int(prev[2] if prev else 0)
             dur = int(prev[3] if (prev and prev[3] > 0) else _probe_duration_sec(fp))
             cov = _find_sidecar_cover(fp)
@@ -583,7 +589,7 @@ def rescan_cloud_library() -> int:
                     album = excluded.album,
                     duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE cloud_tracks.duration END,
                     cover_path = excluded.cover_path,
-                    liked = MAX(cloud_tracks.liked, excluded.liked)
+                    liked = excluded.liked
                 """,
                 (tid, clean_t, art, album, fp, dur, liked, plays, cov, now),
             )
@@ -591,6 +597,591 @@ def rescan_cloud_library() -> int:
         count = cur.execute("SELECT COUNT(*) FROM cloud_tracks").fetchone()[0]
         conn.close()
         return int(count)
+
+
+def sync_track_like(filepath: str = "", sid: str = "", liked: bool = True):
+    """Keep liked state & 'Liked Cloud Tracks' album synchronized across library.db and oxygencloud.db."""
+    val = 1 if liked else 0
+    album = "Liked Cloud Tracks" if val else "OxygenCloud Library"
+    init_cloud_db()
+    with _SYNC_LOCK:
+        target_fp = filepath or ""
+        conn = sqlite3.connect(CLOUD_DB_PATH, timeout=10)
+        try:
+            if sid:
+                row = conn.cursor().execute("SELECT filepath FROM cloud_tracks WHERE id = ?", (sid,)).fetchone()
+                if row and not target_fp:
+                    target_fp = row[0] or ""
+                conn.cursor().execute("UPDATE cloud_tracks SET liked = ?, album = ? WHERE id = ?", (val, album, sid))
+            elif target_fp:
+                conn.cursor().execute("UPDATE cloud_tracks SET liked = ?, album = ? WHERE filepath = ?", (val, album, target_fp))
+            conn.commit()
+        finally:
+            conn.close()
+        if target_fp and LEGACY_DB_PATH.exists():
+            try:
+                lconn = sqlite3.connect(LEGACY_DB_PATH, timeout=5)
+                lconn.cursor().execute("UPDATE songs SET liked = ? WHERE filepath = ?", (val, target_fp))
+                lconn.commit()
+                lconn.close()
+            except Exception:
+                pass
+
+
+# =========================================================================
+# Official Amazon Alexa Custom Skill + AudioPlayer API Integration
+# =========================================================================
+def _saavn_quick_search(query: str, limit: int = 8) -> list[dict]:
+    """Resolve official 320 kbps studio tracks for Alexa AudioPlayer or OxygenCloud."""
+    out = []
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, modes
+        from cryptography.hazmat.decrepit.ciphers import algorithms
+        from cryptography.hazmat.primitives import padding
+
+        r = requests.get(
+            "https://www.jiosaavn.com/api.php",
+            params={
+                "__call": "search.getResults", "_format": "json", "_marker": "0",
+                "api_version": "4", "ctx": "web6dot0", "q": query,
+                "n": str(max(5, min(20, limit))), "p": "1",
+            },
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=6,
+        )
+        if not r.ok:
+            return []
+        for item in (r.json() or {}).get("results") or []:
+            if not isinstance(item, dict):
+                continue
+            mi = item.get("more_info") or {}
+            enc = mi.get("encrypted_media_url") or ""
+            if not enc:
+                continue
+            dec = Cipher(algorithms.TripleDES(b"38346591" * 3), modes.ECB()).decryptor()
+            pt = dec.update(base64.b64decode(enc)) + dec.finalize()
+            unp = padding.PKCS7(64).unpadder()
+            url = (unp.update(pt) + unp.finalize()).decode("utf-8").strip().replace("http://", "https://")
+            if "_96.mp4" in url:
+                url = url.replace("_96.mp4", "_320.mp4" if str(mi.get("320kbps", "")).lower() == "true" else "_160.mp4")
+            title = html.unescape(str(item.get("title") or "")).strip()
+            amap = (mi.get("artistMap") or {}).get("primary_artists") or []
+            artist = ", ".join(html.unescape(str(a.get("name") or "")).strip() for a in amap[:2] if a.get("name")) or "Studio Artist"
+            cov = str(item.get("image") or "").replace("150x150", "500x500").replace("50x50", "500x500")
+            if title and url:
+                out.append({
+                    "id": f"saavn_{item.get('id') or len(out)}",
+                    "title": title,
+                    "artist": artist,
+                    "album": html.unescape(str(mi.get("album") or "")).strip() or title,
+                    "stream_url": url,
+                    "cover_url": cov,
+                    "liked": 0,
+                })
+    except Exception:
+        return []
+    return out
+
+
+def alexa_get_config() -> dict:
+    ensure_cloud_dirs()
+    with _ALEXA_LOCK:
+        cfg = {
+            "enabled": True,
+            "public_url": "",
+            "skill_id": "",
+            "verify_signature": True,
+            "hmac_secret": "",
+        }
+        if ALEXA_CONFIG_PATH.exists():
+            try:
+                loaded = json.loads(ALEXA_CONFIG_PATH.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cfg.update({k: loaded[k] for k in cfg if k in loaded})
+            except Exception:
+                pass
+        if not cfg.get("hmac_secret"):
+            cfg["hmac_secret"] = secrets.token_hex(32)
+            ALEXA_CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        return cfg
+
+
+def alexa_save_config(updates: dict) -> dict:
+    cur = alexa_get_config()
+    with _ALEXA_LOCK:
+        for k in ("enabled", "public_url", "skill_id", "verify_signature"):
+            if k in updates:
+                cur[k] = updates[k]
+        cur["public_url"] = str(cur.get("public_url") or "").strip().rstrip("/")
+        cur["skill_id"] = str(cur.get("skill_id") or "").strip()
+        ALEXA_CONFIG_PATH.write_text(json.dumps(cur, indent=2), encoding="utf-8")
+    return cur
+
+
+def _alexa_sign_params(token_id: str, expires_ts: int, secret: str) -> str:
+    msg = f"{token_id}|{int(expires_ts)}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def alexa_verify_stream_sig(token_id: str, exp_str: str, sig: str) -> bool:
+    if not token_id or not exp_str or not sig:
+        return False
+    try:
+        exp = int(exp_str)
+    except ValueError:
+        return False
+    if exp < int(time.time()):
+        return False
+    cfg = alexa_get_config()
+    expected = _alexa_sign_params(token_id, exp, cfg["hmac_secret"])
+    return hmac.compare_digest(expected, str(sig))
+
+
+def alexa_build_stream_url(track: dict, base_url: str) -> str:
+    """Return an Echo-playable HTTPS stream URL for local or remote tracks."""
+    direct = str(track.get("stream_url") or "").strip()
+    if direct.startswith("https://"):
+        return direct
+    cfg = alexa_get_config()
+    root = (cfg.get("public_url") or base_url or "").strip().rstrip("/")
+    tok_id = str(track.get("id") or "")
+    exp = int(time.time()) + 43200  # 12h stream grant
+    sig = _alexa_sign_params(tok_id, exp, cfg["hmac_secret"])
+    if track.get("filepath"):
+        _ALEXA_STREAM_TOKENS[tok_id] = {"filepath": track["filepath"]}
+    return f"{root}/api/alexa/stream/{quote(tok_id)}?exp={exp}&sig={sig}"
+
+
+def _verify_alexa_request(headers: dict, raw_body: bytes, cfg: dict) -> tuple[bool, str]:
+    """Official Alexa Skills Kit HTTP request verifier (CertChainUrl, RSA signature, timestamp)."""
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        return False, "Invalid JSON payload"
+
+    req_obj = payload.get("request") or {}
+    skill_id = cfg.get("skill_id") or ""
+    if skill_id:
+        app_id = (
+            ((payload.get("session") or {}).get("application") or {}).get("applicationId")
+            or (((payload.get("context") or {}).get("System") or {}).get("application") or {}).get("applicationId")
+            or ""
+        )
+        if app_id and app_id != skill_id:
+            return False, "ApplicationId mismatch"
+
+    if not cfg.get("verify_signature", True):
+        return True, ""
+
+    cert_url = ""
+    sig_b64 = ""
+    for hk, hv in (headers or {}).items():
+        lk = hk.lower()
+        if lk == "signaturecertchainurl":
+            cert_url = str(hv).strip()
+        elif lk == "signature":
+            sig_b64 = str(hv).strip()
+
+    if not cert_url or not sig_b64:
+        return False, "Missing Alexa signature headers (disable signature verification for local testing)"
+
+    # Verify timestamp <= 150s per Alexa specification
+    ts_str = str(req_obj.get("timestamp") or "").strip()
+    if ts_str:
+        try:
+            from datetime import datetime, timezone
+            dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+            if abs((datetime.now(timezone.utc) - dt).total_seconds()) > 150:
+                return False, "Alexa request timestamp expired (>150s)"
+        except Exception:
+            return False, "Invalid request timestamp"
+
+    try:
+        from urllib.parse import urlparse as _up
+        pu = _up(cert_url)
+        if pu.scheme.lower() != "https" or (pu.hostname or "").lower() != "s3.amazonaws.com" or not pu.path.startswith("/echo.api/"):
+            return False, "Untrusted SignatureCertChainUrl host/path"
+        if pu.port not in (None, 443):
+            return False, "Invalid SignatureCertChainUrl port"
+
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding as apad
+        from datetime import datetime, timezone
+
+        cert = _ALEXA_CERT_CACHE.get(cert_url)
+        if cert is None:
+            cr = requests.get(cert_url, timeout=6)
+            cr.raise_for_status()
+            cert = x509.load_pem_x509_certificate(cr.content)
+            _ALEXA_CERT_CACHE[cert_url] = cert
+
+        now_utc = datetime.now(timezone.utc)
+        nbf = getattr(cert, "not_valid_before_utc", None) or cert.not_valid_before.replace(tzinfo=timezone.utc)
+        naf = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after.replace(tzinfo=timezone.utc)
+        if now_utc < nbf or now_utc > naf:
+            return False, "Alexa signing certificate expired"
+
+        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        dns_names = san.get_values_for_type(x509.DNSName)
+        if "echo-api.amazon.com" not in dns_names:
+            return False, "SAN missing echo-api.amazon.com"
+
+        sig_bytes = base64.b64decode(sig_b64)
+        pub = cert.public_key()
+        try:
+            pub.verify(sig_bytes, raw_body, apad.PKCS1v15(), hashes.SHA256())
+        except Exception:
+            pub.verify(sig_bytes, raw_body, apad.PKCS1v15(), hashes.SHA1())
+        return True, ""
+    except Exception as e:
+        return False, f"Alexa signature verification failed: {e}"
+
+
+def _alexa_search_tracks(query: str, liked_only: bool = False) -> list[dict]:
+    """Search OxygenCloud + Local DB + Liked Streams + Official Studio 320k for Alexa AudioPlayer."""
+    init_cloud_db()
+    ql = (query or "").lower().strip()
+    local_hits = []
+    conn = sqlite3.connect(CLOUD_DB_PATH, timeout=10)
+    rows = conn.cursor().execute(
+        "SELECT id, title, artist, album, filepath, duration, liked, plays, cover_path, added_at "
+        "FROM cloud_tracks ORDER BY liked DESC, plays DESC, added_at DESC LIMIT 400"
+    ).fetchall()
+    conn.close()
+    for s in _rows_to_songs(rows):
+        if liked_only and not s.get("liked"):
+            continue
+        hay = f"{s['title']} {s['artist']} {s['album']}".lower()
+        if not ql or all(w in hay for w in ql.split() if len(w) >= 2) or ql in hay:
+            local_hits.append(s)
+
+    if liked_only and LEGACY_DB_PATH.exists():
+        try:
+            lconn = sqlite3.connect(LEGACY_DB_PATH, timeout=5)
+            for t_key, title_val, meta_raw in lconn.cursor().execute(
+                "SELECT track_key, title, COALESCE(meta, '') FROM liked_tracks ORDER BY liked_at DESC LIMIT 100"
+            ).fetchall():
+                try:
+                    m = json.loads(meta_raw) if meta_raw else {}
+                except Exception:
+                    m = {}
+                du = m.get("direct_url") or (t_key if str(t_key).startswith("https://") else "")
+                if du and ("saavncdn" in du or du.endswith((".mp3", ".mp4", ".m4a", ".aac"))):
+                    local_hits.append({
+                        "id": f"stream_{hashlib.md5(du.encode()).hexdigest()[:10]}",
+                        "title": m.get("title") or title_val or "Liked Track",
+                        "artist": m.get("artist") or "OxygenMusic",
+                        "album": "Liked Songs",
+                        "stream_url": du,
+                        "cover_url": m.get("cover") or "",
+                        "liked": 1,
+                    })
+            lconn.close()
+        except Exception:
+            pass
+
+    if (not liked_only) and len(local_hits) < 3 and query:
+        local_hits.extend(_saavn_quick_search(query, limit=10))
+    return local_hits
+
+
+def _alexa_play_directive(track: dict, base_url: str, behavior: str = "REPLACE_ALL",
+                          offset_ms: int = 0, expected_prev_token: str = "") -> dict:
+    url = alexa_build_stream_url(track, base_url)
+    tok = f"{track['id']}|{int(time.time())}"
+    cov = str(track.get("cover_url") or "")
+    cfg = alexa_get_config()
+    root = (cfg.get("public_url") or base_url or "").strip().rstrip("/")
+    if not cov and track.get("id") and root.startswith("https://"):
+        cov = f"{root}/api/art?id={quote(str(track['id']))}"
+    stream_obj = {
+        "url": url,
+        "token": tok,
+        "offsetInMilliseconds": max(0, int(offset_ms)),
+    }
+    if expected_prev_token and behavior == "ENQUEUE":
+        stream_obj["expectedPreviousToken"] = expected_prev_token
+    meta = {
+        "title": track.get("title") or "OxygenMusic Track",
+        "subtitle": track.get("artist") or "OxygenMusic Official Audio",
+    }
+    if cov.startswith("https://"):
+        img_obj = {"sources": [{"url": cov}]}
+        meta["art"] = img_obj
+        meta["backgroundImage"] = img_obj
+    return {
+        "type": "AudioPlayer.Play",
+        "playBehavior": behavior,
+        "audioItem": {"stream": stream_obj, "metadata": meta},
+    }
+
+
+def _alexa_resp(speech: str = "", directives: list = None, end_session: bool = True, reprompt: str = "") -> dict:
+    body: dict = {"shouldEndSession": bool(end_session)}
+    if speech:
+        body["outputSpeech"] = {"type": "PlainText", "text": speech}
+    if reprompt:
+        body["reprompt"] = {"outputSpeech": {"type": "PlainText", "text": reprompt}}
+    if directives:
+        body["directives"] = list(directives)
+    return {
+        "version": "1.0",
+        "sessionAttributes": {},
+        "response": body,
+    }
+
+
+def handle_alexa_rpc(payload: dict, base_url: str = "") -> dict:
+    """Process an official Amazon Alexa Custom Skill / AudioPlayer JSON request."""
+    req = payload.get("request") or {}
+    rtype = str(req.get("type") or "")
+    sys_ctx = (payload.get("context") or {}).get("System") or {}
+    dev_id = str((sys_ctx.get("device") or {}).get("deviceId") or ((sys_ctx.get("user") or {}).get("userId")) or "default")
+    st = _ALEXA_PLAYBACK_STATE.setdefault(dev_id, {"queue": [], "idx": 0, "offset": 0, "shuffle": False, "loop": False, "token": ""})
+
+    if rtype == "LaunchRequest":
+        return _alexa_resp(
+            "Welcome to Oxygen Music. Say play followed by any song, artist, or playlist, or say play liked songs.",
+            end_session=False,
+            reprompt="What song should Oxygen Music play?",
+        )
+
+    if rtype == "AudioPlayer.PlaybackStarted":
+        st["token"] = str(req.get("token") or st.get("token") or "")
+        st["offset"] = int(req.get("offsetInMilliseconds") or 0)
+        return {"version": "1.0", "response": {}}
+
+    if rtype in ("AudioPlayer.PlaybackStopped", "AudioPlayer.PlaybackFinished"):
+        st["offset"] = int(req.get("offsetInMilliseconds") or 0)
+        return {"version": "1.0", "response": {}}
+
+    if rtype == "AudioPlayer.PlaybackNearlyFinished":
+        q = st.get("queue") or []
+        if not q:
+            return {"version": "1.0", "response": {}}
+        nxt = (st["idx"] + 1) % len(q) if st.get("loop") or (st["idx"] + 1 < len(q)) else None
+        if nxt is None:
+            return {"version": "1.0", "response": {}}
+        st["idx"] = nxt
+        prev_tok = str(req.get("token") or st.get("token") or "")
+        d = _alexa_play_directive(q[nxt], base_url, behavior="ENQUEUE", offset_ms=0, expected_prev_token=prev_tok)
+        st["token"] = d["audioItem"]["stream"]["token"]
+        return _alexa_resp(directives=[d], end_session=True)
+
+    if rtype == "SessionEndedRequest" or rtype == "System.ExceptionEncountered":
+        return {"version": "1.0", "response": {}}
+
+    if rtype == "IntentRequest":
+        intent = req.get("intent") or {}
+        iname = str(intent.get("name") or "")
+        slots = intent.get("slots") or {}
+        q_slot = ""
+        for sk in ("query", "song", "SongName", "artist", "playlist"):
+            v = ((slots.get(sk) or {}).get("value") or "").strip()
+            if v:
+                q_slot = v
+                break
+
+        if iname == "PlayLikedIntent" or (iname == "PlayMusicIntent" and q_slot.lower() in ("liked songs", "my liked songs", "favorites", "liked")):
+            tracks = _alexa_search_tracks("", liked_only=True)
+            if not tracks:
+                return _alexa_resp("You do not have any liked songs saved in Oxygen Music yet.")
+            st["queue"] = tracks
+            st["idx"] = 0
+            st["offset"] = 0
+            d = _alexa_play_directive(tracks[0], base_url, behavior="REPLACE_ALL")
+            st["token"] = d["audioItem"]["stream"]["token"]
+            return _alexa_resp(f"Playing your liked songs on Oxygen Music. Starting with {tracks[0]['title']}.", directives=[d])
+
+        if iname in ("PlayMusicIntent", "QueueSongIntent"):
+            if not q_slot:
+                return _alexa_resp("Which song or artist would you like me to play?", end_session=False)
+            tracks = _alexa_search_tracks(q_slot, liked_only=False)
+            if not tracks:
+                return _alexa_resp(f"Sorry, I could not find {q_slot} in Oxygen Music.")
+            if iname == "QueueSongIntent" and st.get("queue"):
+                st["queue"].append(tracks[0])
+                prev_tok = st.get("token") or ""
+                d = _alexa_play_directive(tracks[0], base_url, behavior="ENQUEUE", expected_prev_token=prev_tok)
+                return _alexa_resp(f"Added {tracks[0]['title']} by {tracks[0]['artist']} to your Oxygen Music queue.", directives=[d])
+            st["queue"] = tracks
+            st["idx"] = 0
+            st["offset"] = 0
+            d = _alexa_play_directive(tracks[0], base_url, behavior="REPLACE_ALL")
+            st["token"] = d["audioItem"]["stream"]["token"]
+            return _alexa_resp(f"Playing {tracks[0]['title']} by {tracks[0]['artist']}.", directives=[d])
+
+        if iname in ("AMAZON.PauseIntent", "AMAZON.StopIntent", "AMAZON.CancelIntent"):
+            return _alexa_resp(directives=[{"type": "AudioPlayer.Stop"}])
+
+        if iname == "AMAZON.ResumeIntent":
+            q = st.get("queue") or _alexa_search_tracks("", liked_only=False)
+            if not q:
+                return _alexa_resp("Your Oxygen Music queue is empty. Tell me what song to play.")
+            st["queue"] = q
+            idx = max(0, min(int(st.get("idx", 0)), len(q) - 1))
+            d = _alexa_play_directive(q[idx], base_url, behavior="REPLACE_ALL", offset_ms=int(st.get("offset", 0)))
+            st["token"] = d["audioItem"]["stream"]["token"]
+            return _alexa_resp(directives=[d])
+
+        if iname == "AMAZON.NextIntent":
+            q = st.get("queue") or []
+            if not q:
+                return _alexa_resp("No songs in your Oxygen Music queue.")
+            st["idx"] = (int(st.get("idx", 0)) + 1) % len(q)
+            st["offset"] = 0
+            d = _alexa_play_directive(q[st["idx"]], base_url, behavior="REPLACE_ALL")
+            st["token"] = d["audioItem"]["stream"]["token"]
+            return _alexa_resp(f"Playing {q[st['idx']]['title']}.", directives=[d])
+
+        if iname == "AMAZON.PreviousIntent":
+            q = st.get("queue") or []
+            if not q:
+                return _alexa_resp("No songs in your Oxygen Music queue.")
+            st["idx"] = (int(st.get("idx", 0)) - 1) % len(q)
+            st["offset"] = 0
+            d = _alexa_play_directive(q[st["idx"]], base_url, behavior="REPLACE_ALL")
+            st["token"] = d["audioItem"]["stream"]["token"]
+            return _alexa_resp(f"Playing {q[st['idx']]['title']}.", directives=[d])
+
+        if iname in ("AMAZON.ShuffleOnIntent", "AMAZON.ShuffleOffIntent"):
+            st["shuffle"] = (iname == "AMAZON.ShuffleOnIntent")
+            if st["shuffle"] and len(st.get("queue") or []) > 1:
+                import random as _rnd
+                cur = st["queue"][st["idx"]]
+                rest = [t for k, t in enumerate(st["queue"]) if k != st["idx"]]
+                _rnd.shuffle(rest)
+                st["queue"] = [cur] + rest
+                st["idx"] = 0
+            return _alexa_resp("Shuffle on." if st["shuffle"] else "Shuffle off.")
+
+        if iname in ("AMAZON.LoopOnIntent", "AMAZON.LoopOffIntent"):
+            st["loop"] = (iname == "AMAZON.LoopOnIntent")
+            return _alexa_resp("Repeat loop enabled." if st["loop"] else "Repeat loop turned off.")
+
+        if iname == "NowPlayingIntent":
+            q = st.get("queue") or []
+            if q and 0 <= st.get("idx", 0) < len(q):
+                cur = q[st["idx"]]
+                return _alexa_resp(f"Currently playing {cur['title']} by {cur['artist']} on Oxygen Music.")
+            return _alexa_resp("Nothing is currently playing on Oxygen Music.")
+
+        if iname == "AMAZON.HelpIntent":
+            return _alexa_resp(
+                "You can say: play Aasa Kooda, play liked songs, add Believer to queue, next song, or pause.",
+                end_session=False,
+            )
+
+    return _alexa_resp("Try saying play followed by a song name, or say play liked songs.", end_session=False)
+
+
+def alexa_export_skill_package(dest_dir: Path | str | None = None, public_url: str = "") -> Path:
+    """Export official Amazon Alexa ASK CLI / Developer Console Skill Manifest & en-US Interaction Model."""
+    cfg = alexa_get_config()
+    endpoint = (public_url or cfg.get("public_url") or "https://YOUR_HTTPS_DOMAIN/api/alexa").strip().rstrip("/")
+    if not endpoint.endswith("/api/alexa"):
+        endpoint = f"{endpoint}/api/alexa"
+    out_dir = Path(dest_dir) if dest_dir else ALEXA_EXPORT_DIR
+    model_dir = out_dir / "interactionModels" / "custom"
+    model_dir.mkdir(parents=True, exist_ok=True)
+
+    manifest = {
+        "manifest": {
+            "publishingInformation": {
+                "locales": {
+                    "en-US": {
+                        "summary": "Stream your personal OxygenMusic cloud library & official 320k studio music ad-free.",
+                        "examplePhrases": [
+                            "Alexa, ask Oxygen Music to play Aasa Kooda",
+                            "Alexa, tell Oxygen Music to play my liked songs",
+                            "Alexa, ask Oxygen Music to add Believer to queue",
+                        ],
+                        "keywords": ["music", "oxygenmusic", "audio player", "studio audio"],
+                        "name": "Oxygen Music",
+                        "description": "Connect your Amazon Echo to OxygenMusic for ad-free official studio tracks and your offline cloud library.",
+                    }
+                },
+                "isAvailableWorldwide": True,
+                "category": "STREAMING_SERVICE",
+                "distributionCountries": [],
+            },
+            "apis": {
+                "custom": {
+                    "endpoint": {
+                        "uri": endpoint,
+                        "sslCertificateType": "Trusted",
+                    },
+                    "interfaces": [{"type": "AUDIO_PLAYER"}],
+                }
+            },
+            "manifestVersion": "1.0",
+        }
+    }
+
+    interaction_model = {
+        "interactionModel": {
+            "languageModel": {
+                "invocationName": "oxygen music",
+                "intents": [
+                    {"name": "AMAZON.CancelIntent", "samples": []},
+                    {"name": "AMAZON.HelpIntent", "samples": []},
+                    {"name": "AMAZON.StopIntent", "samples": []},
+                    {"name": "AMAZON.PauseIntent", "samples": []},
+                    {"name": "AMAZON.ResumeIntent", "samples": []},
+                    {"name": "AMAZON.NextIntent", "samples": []},
+                    {"name": "AMAZON.PreviousIntent", "samples": []},
+                    {"name": "AMAZON.LoopOnIntent", "samples": []},
+                    {"name": "AMAZON.LoopOffIntent", "samples": []},
+                    {"name": "AMAZON.ShuffleOnIntent", "samples": []},
+                    {"name": "AMAZON.ShuffleOffIntent", "samples": []},
+                    {
+                        "name": "PlayMusicIntent",
+                        "slots": [{"name": "query", "type": "AMAZON.SearchQuery"}],
+                        "samples": [
+                            "play {query}",
+                            "play song {query}",
+                            "put on {query}",
+                            "listen to {query}",
+                            "stream {query}",
+                        ],
+                    },
+                    {
+                        "name": "PlayLikedIntent",
+                        "slots": [],
+                        "samples": [
+                            "play liked songs",
+                            "play my liked songs",
+                            "play favorites",
+                            "play my favorite songs",
+                        ],
+                    },
+                    {
+                        "name": "QueueSongIntent",
+                        "slots": [{"name": "query", "type": "AMAZON.SearchQuery"}],
+                        "samples": [
+                            "add {query} to queue",
+                            "queue {query}",
+                            "play {query} next",
+                        ],
+                    },
+                    {
+                        "name": "NowPlayingIntent",
+                        "slots": [],
+                        "samples": [
+                            "what song is playing",
+                            "what is playing",
+                            "current song",
+                        ],
+                    },
+                ],
+                "types": [],
+            }
+        }
+    }
+    (out_dir / "skill.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    (model_dir / "en-US.json").write_text(json.dumps(interaction_model, indent=2), encoding="utf-8")
+    return out_dir
 
 
 def _fetch_art_bytes(kind: str, name: str, query: str = "") -> tuple[bytes, str] | None:
@@ -939,11 +1530,7 @@ class OxygenCloudHandler(BaseHTTPRequestHandler):
             return
         if action in ("star", "unstar"):
             sid = (qs.get("id") or [""])[0]
-            val = 1 if action == "star" else 0
-            conn = sqlite3.connect(CLOUD_DB_PATH, timeout=5)
-            conn.cursor().execute("UPDATE cloud_tracks SET liked = ? WHERE id = ?", (val, sid))
-            conn.commit()
-            conn.close()
+            sync_track_like(sid=sid, liked=(action == "star"))
             self._send_json({"subsonic-response": base})
             return
         if action == "scrobble":
@@ -1069,6 +1656,37 @@ class OxygenCloudHandler(BaseHTTPRequestHandler):
                 self.send_error(HTTPStatus.NOT_FOUND)
             return
 
+        if path == "/api/alexa/health":
+            cfg = alexa_get_config()
+            rescan_cloud_library()
+            songs = self._query_songs(limit=500)
+            liked_n = sum(1 for s in songs if s.get("liked"))
+            self._send_json({
+                "ok": True,
+                "enabled": bool(cfg.get("enabled", True)),
+                "public_url": cfg.get("public_url") or "",
+                "skill_id": cfg.get("skill_id") or "",
+                "verify_signature": bool(cfg.get("verify_signature", True)),
+                "cloud_songs": len(songs),
+                "liked_songs": liked_n,
+                "webhook_path": "/api/alexa",
+            })
+            return
+
+        if path.startswith("/api/alexa/stream/"):
+            sid = unquote(path[len("/api/alexa/stream/"):])
+            exp_s = (qs.get("exp") or [""])[0]
+            sig_s = (qs.get("sig") or [""])[0]
+            if not alexa_verify_stream_sig(sid, exp_s, sig_s):
+                self.send_error(HTTPStatus.FORBIDDEN, "Invalid or expired Alexa stream token")
+                return
+            fp = (_ALEXA_STREAM_TOKENS.get(sid) or {}).get("filepath") or ""
+            if not fp:
+                rows = self._query_songs("WHERE id = ?", (sid,), limit=1)
+                fp = rows[0]["filepath"] if rows else ""
+            self._stream_file(fp)
+            return
+
         self.send_error(HTTPStatus.NOT_FOUND, "Not found")
 
     def do_POST(self):
@@ -1098,12 +1716,36 @@ class OxygenCloudHandler(BaseHTTPRequestHandler):
         if path == "/api/like":
             data = self._read_json_body(body)
             sid = data.get("id", "")
-            liked = 1 if data.get("liked") else 0
-            conn = sqlite3.connect(CLOUD_DB_PATH, timeout=5)
-            conn.cursor().execute("UPDATE cloud_tracks SET liked = ? WHERE id = ?", (liked, sid))
-            conn.commit()
-            conn.close()
-            self._send_json({"ok": True, "id": sid, "liked": bool(liked)})
+            liked = bool(data.get("liked"))
+            sync_track_like(sid=sid, liked=liked)
+            self._send_json({"ok": True, "id": sid, "liked": liked})
+            return
+
+        if path == "/api/alexa":
+            cfg = alexa_get_config()
+            if not cfg.get("enabled", True):
+                self._send_json({"error": "Alexa skill endpoint is disabled"}, status=403)
+                return
+            ok_sig, reason = _verify_alexa_request(dict(self.headers.items()), body, cfg)
+            if not ok_sig:
+                self._send_json({"error": reason}, status=400)
+                return
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except Exception:
+                self._send_json({"error": "Invalid JSON"}, status=400)
+                return
+            host_hdr = self.headers.get("Host") or f"127.0.0.1:{self.server.server_address[1]}"
+            scheme = "https" if (self.headers.get("X-Forwarded-Proto") == "https") else "http"
+            resp = handle_alexa_rpc(payload, base_url=f"{scheme}://{host_hdr}")
+            self._send_json(resp, status=200)
+            return
+
+        if path == "/api/alexa/config":
+            data = self._read_json_body(body)
+            cfg = alexa_save_config(data)
+            safe_cfg = {k: v for k, v in cfg.items() if k != "hmac_secret"}
+            self._send_json({"ok": True, "config": safe_cfg})
             return
 
         if path == "/api/auth/register":

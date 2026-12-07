@@ -103,7 +103,7 @@ from PyQt6.QtWidgets import (
     QStackedWidget, QAbstractButton, QSystemTrayIcon, QMenu, QInputDialog, QDialog,
     QTabWidget, QCheckBox, QComboBox, QFontComboBox, QColorDialog, QStyledItemDelegate, QStyle, QListView,
     QAbstractItemView, QTableWidget, QTableWidgetItem, QHeaderView, QScrollArea, QSizePolicy, QGridLayout,
-    QGraphicsOpacityEffect, QStylePainter, QStyleOptionButton, QSpacerItem, QLayout
+    QGraphicsOpacityEffect, QStylePainter, QStyleOptionButton, QSpacerItem, QLayout, QTextEdit
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
 try:
@@ -178,6 +178,10 @@ DEFAULT_SETTINGS = {
     "eq_on": False,
     "eq_gains": [0] * 10,
     "eq_preset": "Flat",
+    "ai_enhance": False,           # adaptive AI audio mastering & vocal/air enhancement
+    "ai_profile": "studio",        # studio / vocal / bass / hires
+    "ai_strength": 0.72,           # 0.25 .. 1.0 AI mastering intensity
+    "assistant_tts": False,        # optional spoken reply via espeak-ng
     "atmos_on": False,
     "atmos_profile": "music",      # music / headphone / cinema / live
     "atmos_width": 1.35,           # 1.0 .. 1.8 spatial stereo soundstage width
@@ -199,6 +203,13 @@ DEFAULT_SETTINGS = {
     "dl_format": "mp3_320",        # mp3_320 (320 kbps MP3 max) / flac (lossless 700+ kbps) / m4a
     "recent_picks": [],            # recently played & added items surfaced inside Quick Picks & Library
 }
+
+AI_ENHANCE_PROFILES = [
+    ("studio", "AI Studio Master", "Adaptive dynamics, de-mud 240Hz trim, vocal shimmer & peak-safe limiting"),
+    ("vocal",  "AI Vocal Clarity", "Foregrounds vocals & acoustic texture while softening harsh sibilance"),
+    ("bass",   "AI Deep Punch",    "Tightens sub-bass weight & kick transients without masking vocals"),
+    ("hires",  "AI Hi-Res Upscale","48 kHz 28-bit SoXR resampling with wide air clarity & micro-detail"),
+]
 SETTINGS = json.loads(json.dumps(DEFAULT_SETTINGS))
 
 def load_settings():
@@ -240,6 +251,12 @@ def load_settings():
                 SETTINGS["viz_style"] = "aurora"
             migrated = True
     SETTINGS["bg_video"] = False
+    if SETTINGS.get("ai_profile") not in ("studio", "vocal", "bass", "hires"):
+        SETTINGS["ai_profile"] = "studio"
+    try:
+        SETTINGS["ai_strength"] = max(0.25, min(1.0, float(SETTINGS.get("ai_strength", 0.72))))
+    except Exception:
+        SETTINGS["ai_strength"] = 0.72
     if SETTINGS["repeat"] not in ("off", "all", "one"):
         SETTINGS["repeat"] = "off"
     if SETTINGS["glass_fx"] not in ("full", "balanced", "off"):
@@ -332,9 +349,14 @@ def init_db():
         CREATE TABLE IF NOT EXISTS liked_tracks (
             track_key TEXT PRIMARY KEY,
             title TEXT,
-            liked_at INTEGER
+            liked_at INTEGER,
+            meta TEXT DEFAULT ''
         )
     """)
+    try:
+        cur.execute("ALTER TABLE liked_tracks ADD COLUMN meta TEXT DEFAULT ''")
+    except sqlite3.OperationalError:
+        pass
     cur.execute("""
         CREATE TABLE IF NOT EXISTS lyrics_offsets (
             track_key TEXT PRIMARY KEY,
@@ -392,6 +414,11 @@ def set_local_track_liked(filepath: str, liked: bool):
     conn.cursor().execute("UPDATE songs SET liked = ? WHERE filepath = ?", (1 if liked else 0, filepath))
     conn.commit()
     conn.close()
+    if HAS_CLOUD and oxygencloud_server is not None and hasattr(oxygencloud_server, "sync_track_like"):
+        try:
+            oxygencloud_server.sync_track_like(filepath=filepath, liked=bool(liked))
+        except Exception:
+            pass
 
 def is_stream_liked(track_key: str) -> bool:
     if not track_key:
@@ -404,19 +431,106 @@ def is_stream_liked(track_key: str) -> bool:
     except Exception:
         return False
 
-def set_stream_liked(track_key: str, title: str, liked: bool):
+def set_stream_liked(track_key: str, title: str, liked: bool, meta: dict = None):
     if not track_key:
         return
     conn = sqlite3.connect(DB_PATH, timeout=5)
     if liked:
+        meta_json = ""
+        if isinstance(meta, dict):
+            clean_meta = {
+                k: meta.get(k)
+                for k in ("id", "title", "raw_title", "artist", "album", "duration", "url",
+                          "direct_url", "cover", "thumb", "source", "official_badge", "is_official")
+                if meta.get(k) not in (None, "")
+            }
+            meta_json = json.dumps(clean_meta, ensure_ascii=False)
         conn.cursor().execute(
-            "INSERT OR REPLACE INTO liked_tracks (track_key, title, liked_at) VALUES (?, ?, ?)",
-            (track_key, title, int(time.time()))
+            "INSERT OR REPLACE INTO liked_tracks (track_key, title, liked_at, meta) VALUES (?, ?, ?, ?)",
+            (track_key, title, int(time.time()), meta_json)
         )
     else:
         conn.cursor().execute("DELETE FROM liked_tracks WHERE track_key = ?", (track_key,))
     conn.commit()
     conn.close()
+
+
+def list_liked_local_songs() -> list[dict]:
+    """Return all locally downloaded offline tracks marked liked=1 in SQLite."""
+    out = []
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        rows = conn.cursor().execute(
+            "SELECT title, filepath FROM songs WHERE COALESCE(liked, 0) = 1 ORDER BY id DESC"
+        ).fetchall()
+        conn.close()
+        for raw_t, fp in rows:
+            if not fp or not os.path.exists(fp):
+                continue
+            art, clean_t = split_track_title(raw_t or "")
+            base = os.path.splitext(fp)[0]
+            cov = next((base + ext for ext in (".jpg", ".jpeg", ".png", ".webp") if os.path.exists(base + ext)), "")
+            out.append({
+                "id": f"local:{fp}",
+                "title": clean_t or raw_t or os.path.basename(fp),
+                "raw_title": raw_t or "",
+                "artist": _humanize_name(art) or "Offline Library",
+                "album": "Liked Songs",
+                "duration": 0,
+                "local_path": fp,
+                "cover": cov or f"local://{fp}",
+                "local_cover": cov,
+                "source": "offline",
+                "starred": True,
+                "official_badge": "OFFLINE",
+            })
+    except Exception:
+        pass
+    return out
+
+
+def list_liked_streams() -> list[dict]:
+    """Return all online/official liked stream tracks stored in SQLite."""
+    out = []
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=5)
+        rows = conn.cursor().execute(
+            "SELECT track_key, title, liked_at, COALESCE(meta, '') FROM liked_tracks ORDER BY liked_at DESC"
+        ).fetchall()
+        conn.close()
+        for tkey, title, _ts, meta_raw in rows:
+            m = {}
+            if meta_raw:
+                try:
+                    m = json.loads(meta_raw) or {}
+                except Exception:
+                    m = {}
+            raw_t = m.get("title") or title or "Liked Track"
+            art, clean_t = split_track_title(raw_t)
+            artist = m.get("artist") or _humanize_name(art) or "Official Audio"
+            url = m.get("url") or (tkey if str(tkey).startswith(("http://", "https://")) else "")
+            if not url and not m.get("direct_url"):
+                continue
+            cov = m.get("cover") or m.get("thumb") or ""
+            out.append({
+                "id": m.get("id") or tkey,
+                "title": m.get("title") or clean_t or raw_t,
+                "raw_title": m.get("raw_title") or raw_t,
+                "artist": artist,
+                "album": m.get("album") or "Liked Songs",
+                "duration": int(m.get("duration") or 0),
+                "url": url,
+                "direct_url": m.get("direct_url") or "",
+                "cover": cov,
+                "thumb": cov,
+                "source": m.get("source") or "official",
+                "official_badge": m.get("official_badge") or "STUDIO",
+                "is_official": bool(m.get("is_official", True)),
+                "starred": True,
+            })
+    except Exception:
+        pass
+    return out
 
 def split_track_title(title: str):
     t = re.sub(r'\(.*?\)|\[.*?\]|【.*?】', ' ', title)
@@ -4883,16 +4997,18 @@ ATMOS_PROFILES = [
 
 
 class EqRenderWorker(QThread):
-    """Renders the song through a 10-band ffmpeg EQ, optional Dolby Atmos spatial DSP & hall reverb."""
+    """Applies Adaptive AI Audio Enhancement, Dolby Atmos Spatial 3D DSP & 10-band EQ via ffmpeg."""
     done = pyqtSignal(str, int)
 
-    def __init__(self, source: str, gains, token: int, reverb: bool = False, atmos_cfg: dict = None):
+    def __init__(self, source: str, gains, token: int, reverb: bool = False,
+                 atmos_cfg: dict = None, ai_cfg: dict = None):
         super().__init__()
         self.source = source
         self.gains = [float(g) for g in gains]
         self.token = token
         self.reverb = bool(reverb)
         self.atmos_cfg = dict(atmos_cfg or {})
+        self.ai_cfg = dict(ai_cfg or {})
         self.proc = None
         self._stopped = False
 
@@ -4901,9 +5017,80 @@ class EqRenderWorker(QThread):
         _kill_proc(self.proc)
 
     @staticmethod
-    def build_filter(gains, safe: bool = False, reverb: bool = False, atmos_cfg: dict = None) -> str:
-        """Build combined Dolby Atmos 3D spatial DSP + 10-band EQ + limiter ffmpeg filter chain."""
+    def _probe_audio_metrics(src_input: str) -> dict:
+        """Analyze track RMS loudness & headroom over a 12s window so AI mastering adapts per song."""
+        metrics = {"rms_db": -16.0, "peak_db": -1.5, "needs_gain": 0.0}
+        try:
+            cmd = [
+                "ffmpeg", "-nostats", "-hide_banner", "-i", src_input, "-t", "12",
+                "-af", "astats=metadata=0:reset=0", "-f", "null", "-"
+            ]
+            res = subprocess.run(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                text=True, timeout=6, **_subproc_popen_kwargs()
+            )
+            txt = res.stderr or ""
+            m_rms = re.findall(r"RMS level dB:\s*([-\d.]+)", txt)
+            m_pk = re.findall(r"Peak level dB:\s*([-\d.]+)", txt)
+            if m_rms:
+                rms = float(m_rms[-1])
+                metrics["rms_db"] = max(-40.0, min(-4.0, rms))
+                if rms < -17.5:
+                    metrics["needs_gain"] = min(4.5, (-14.5 - rms) * 0.45)
+            if m_pk:
+                metrics["peak_db"] = max(-30.0, min(0.0, float(m_pk[-1])))
+        except Exception:
+            pass
+        return metrics
+
+    @staticmethod
+    def build_filter(gains, safe: bool = False, reverb: bool = False, atmos_cfg: dict = None,
+                     ai_cfg: dict = None, ai_metrics: dict = None) -> str:
+        """Build combined AI Audio Enhance + Dolby Atmos 3D spatial DSP + 10-band EQ + limiter chain."""
         parts = []
+        aic = ai_cfg or {}
+        ai_on = bool(aic.get("on", False))
+        if ai_on:
+            prof = str(aic.get("profile") or "studio")
+            k = max(0.25, min(1.0, float(aic.get("strength", 0.72))))
+            met = ai_metrics or {}
+            rms_db = float(met.get("rms_db", -16.0))
+            parts.append("highpass=f=28")
+            if prof == "vocal":
+                parts.append(f"equalizer=f=250:width_type=q:width=1.4:g={-2.2 * k:.2f}")
+                parts.append(f"equalizer=f=2400:width_type=q:width=1.1:g={3.2 * k:.2f}")
+                parts.append(f"equalizer=f=4800:width_type=q:width=1.2:g={2.0 * k:.2f}")
+                parts.append(f"equalizer=f=7200:width_type=q:width=2.0:g={-1.2 * k:.2f}")
+                if not safe:
+                    parts.append(f"acompressor=threshold=-18dB:ratio={1.6 + 0.9 * k:.2f}:attack=10:release=120:makeup={1.3 + 0.5 * k:.2f}")
+            elif prof == "bass":
+                parts.append(f"equalizer=f=58:width_type=q:width=0.9:g={3.6 * k:.2f}")
+                parts.append(f"equalizer=f=105:width_type=q:width=1.2:g={2.4 * k:.2f}")
+                parts.append(f"equalizer=f=310:width_type=q:width=1.3:g={-1.6 * k:.2f}")
+                parts.append(f"equalizer=f=11000:width_type=q:width=0.8:g={1.8 * k:.2f}")
+                if not safe:
+                    parts.append(f"acompressor=threshold=-16dB:ratio={1.8 + 0.8 * k:.2f}:attack=8:release=110:makeup={1.2 + 0.5 * k:.2f}")
+            elif prof == "hires":
+                if not safe:
+                    parts.append("aresample=48000:resampler=soxr:precision=28")
+                parts.append(f"equalizer=f=70:width_type=q:width=0.8:g={1.4 * k:.2f}")
+                parts.append(f"equalizer=f=260:width_type=q:width=1.3:g={-1.0 * k:.2f}")
+                parts.append(f"equalizer=f=9500:width_type=q:width=0.9:g={2.2 * k:.2f}")
+                parts.append(f"equalizer=f=14000:width_type=q:width=0.8:g={2.6 * k:.2f}")
+                parts.append(f"extrastereo=m={1.0 + 0.22 * k:.2f}:c=1")
+            else:  # studio master
+                if not safe:
+                    parts.append("aresample=48000:resampler=soxr:precision=24")
+                mud_cut = -1.6 * k
+                air_boost = (2.8 if rms_db < -17.0 else 2.2) * k
+                parts.append(f"equalizer=f=65:width_type=q:width=0.9:g={1.9 * k:.2f}")
+                parts.append(f"equalizer=f=245:width_type=q:width=1.3:g={mud_cut:.2f}")
+                parts.append(f"equalizer=f=2800:width_type=q:width=1.1:g={2.0 * k:.2f}")
+                parts.append(f"equalizer=f=12000:width_type=q:width=0.8:g={air_boost:.2f}")
+                if not safe:
+                    mk = 1.2 + min(1.8, float(met.get("needs_gain", 0.0))) * k
+                    parts.append(f"acompressor=threshold=-16dB:ratio={1.7 + 0.8 * k:.2f}:attack=12:release=140:makeup={mk:.2f}")
+
         ac = atmos_cfg or {}
         atmos_on = bool(ac.get("on", False))
         if atmos_on:
@@ -4950,8 +5137,8 @@ class EqRenderWorker(QThread):
         if reverb:
             parts.append("aecho=0.8:0.86:55:0.30" if safe else "aecho=0.8:0.86:48|76:0.32|0.20")
         peak = max([g for g in gains] + [0.0])
-        if atmos_on or peak > 0.05:
-            trim_db = -1.8 if (atmos_on and peak <= 0.05) else (-0.35 * peak - (1.2 if atmos_on else 0.0))
+        if ai_on or atmos_on or peak > 0.05:
+            trim_db = -1.6 if ((ai_on or atmos_on) and peak <= 0.05) else (-0.35 * peak - (1.2 if (ai_on or atmos_on) else 0.0))
             if safe:
                 parts.append(f"volume={min(-1.5, trim_db * 1.4):.2f}dB")
             else:
@@ -4971,11 +5158,12 @@ class EqRenderWorker(QThread):
                     return
                 if cached and os.path.exists(cached):
                     src_input = cached
+            ai_metrics = self._probe_audio_metrics(src_input) if self.ai_cfg.get("on") else None
             EQ_CACHE_DIR.mkdir(parents=True, exist_ok=True)
             out = EQ_CACHE_DIR / f"eq_{self.token}_{int(time.time() * 1000)}.wav"
-            sr = "48000" if self.atmos_cfg.get("on") else "44100"
+            sr = "48000" if (self.atmos_cfg.get("on") or self.ai_cfg.get("on")) else "44100"
             for safe in (False, True):          # second pass fallback only if an optional filter fails
-                af = self.build_filter(self.gains, safe, self.reverb, self.atmos_cfg)
+                af = self.build_filter(self.gains, safe, self.reverb, self.atmos_cfg, self.ai_cfg, ai_metrics)
                 cmd = ['ffmpeg', '-y', '-nostats', '-loglevel', 'error', '-i', src_input, '-vn',
                        '-af', af, '-ar', sr, '-ac', '2', '-c:a', 'pcm_s16le', str(out)]
                 self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -5614,6 +5802,21 @@ class SettingsNavButton(QAbstractButton):
                 p.drawLine(QPointF(lx, cy - 6.2), QPointF(lx, cy + 6.2))
                 p.setBrush(fg)
                 p.drawEllipse(QPointF(lx, cy + ky), 2.1, 2.1)
+        elif self.glyph == "ai":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fg)
+            pts = [
+                QPointF(cx, cy - 7.5), QPointF(cx + 2.1, cy - 2.1),
+                QPointF(cx + 7.5, cy), QPointF(cx + 2.1, cy + 2.1),
+                QPointF(cx, cy + 7.5), QPointF(cx - 2.1, cy + 2.1),
+                QPointF(cx - 7.5, cy), QPointF(cx - 2.1, cy - 2.1),
+            ]
+            poly = QPainterPath()
+            poly.moveTo(pts[0])
+            for pt in pts[1:]:
+                poly.lineTo(pt)
+            poly.closeSubpath()
+            p.drawPath(poly)
         elif self.glyph == "atmos":
             p.setPen(QPen(fg, 1.55))
             p.setBrush(Qt.BrushStyle.NoBrush)
@@ -6258,6 +6461,7 @@ class CustomizeDialog(LiquidGlassDialog):
         ("account",    "account",    "Account & Cloud", "Sign in, profile avatar, cloud sync & security"),
         ("appearance", "appearance", "Appearance",      "Theme mode, accent color, font & glass optics"),
         ("visualizer", "visualizer", "Visualizer",      "Spectrum style, motion color mode & sensitivity"),
+        ("ai",         "ai",         "AI Enhance",      "Adaptive neural mastering, vocal clarity & upscaling"),
         ("equalizer",  "equalizer",  "Equalizer",       "10-band studio frequency shaping & presets"),
         ("atmos",      "atmos",      "Dolby Atmos",     "3D spatial soundstage, binaural HRTF & overhead depth"),
         ("layout",     "layout",     "Layout & Audio",  "Workspace panels, playbar controls & audio quality"),
@@ -6334,6 +6538,7 @@ class CustomizeDialog(LiquidGlassDialog):
             "account": self._tab_account,
             "appearance": self._tab_appearance,
             "visualizer": self._tab_visualizer,
+            "ai": self._tab_ai,
             "equalizer": self._tab_equalizer,
             "atmos": self._tab_atmos,
             "layout": self._tab_layout,
@@ -7007,6 +7212,90 @@ class CustomizeDialog(LiquidGlassDialog):
             on = bool(SETTINGS.get("atmos_on", False))
             pname = next((t for k, t, _ in ATMOS_PROFILES if k == SETTINGS.get("atmos_profile", "music")), "Music Spatial 3D")
             self.atmos_status_lbl.setText(f"Active | {pname} | 48 kHz Spatial Audio" if on else "Bypassed | Standard Stereo")
+
+    # ---------- AI Audio Enhancement Section ----------
+    def _tab_ai(self):
+        page, v = self._scroll_page()
+
+        hero = self._register_card(SettingsGlassCard("ADAPTIVE AI AUDIO MASTERING"))
+        self.sw_ai_enh = LiquidToggleSwitch(SETTINGS.get("ai_enhance", False))
+        self.sw_ai_enh.toggled.connect(self._on_ai_toggled)
+        hero.add_row(
+            "Enable AI Audio Enhancement",
+            "Analyze per-track loudness & dynamics to apply adaptive studio mastering, vocal clarity & SoXR 48 kHz upscaling",
+            self.sw_ai_enh,
+            add_divider=False,
+        )
+        self.ai_status_lbl = QLabel("")
+        self.ai_status_lbl.setObjectName("sgRowSub")
+        hero.body_layout().addWidget(self.ai_status_lbl)
+        v.addWidget(hero)
+
+        prof_card = self._register_card(SettingsGlassCard("AI MASTERING PROFILE"))
+        self.combo_ai_profile = QComboBox()
+        for key, title, _desc in AI_ENHANCE_PROFILES:
+            self.combo_ai_profile.addItem(title, key)
+        self.combo_ai_profile.setCurrentIndex(
+            max(0, self.combo_ai_profile.findData(SETTINGS.get("ai_profile", "studio")))
+        )
+        self.combo_ai_profile.currentIndexChanged.connect(self._on_ai_profile_changed)
+        prof_card.add_row("Enhancement Profile", "Choose Studio Master, Vocal Clarity, Deep Punch, or Hi-Res Upscale", self.combo_ai_profile, add_divider=False)
+
+        self.ai_desc_lbl = QLabel(next((d for k, _, d in AI_ENHANCE_PROFILES if k == SETTINGS.get("ai_profile", "studio")), ""))
+        self.ai_desc_lbl.setObjectName("sgRowSub")
+        self.ai_desc_lbl.setWordWrap(True)
+        prof_card.body_layout().addWidget(self.ai_desc_lbl)
+
+        s_row = QWidget()
+        sh = QHBoxLayout(s_row)
+        sh.setContentsMargins(0, 0, 0, 0)
+        sh.setSpacing(10)
+        self.sl_ai_strength = QSlider(Qt.Orientation.Horizontal)
+        self.sl_ai_strength.setMinimumWidth(160)
+        self.sl_ai_strength.setRange(25, 100)
+        self.sl_ai_strength.setValue(int(round(float(SETTINGS.get("ai_strength", 0.72)) * 100)))
+        self.lbl_ai_strength = QLabel(f"{self.sl_ai_strength.value()}%")
+        self.lbl_ai_strength.setFixedWidth(48)
+        self.lbl_ai_strength.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.sl_ai_strength.valueChanged.connect(self._on_ai_strength)
+        sh.addWidget(self.sl_ai_strength, 1)
+        sh.addWidget(self.lbl_ai_strength)
+        prof_card.add_row("AI Processing Intensity", "Control dynamic harmonic boost & frequency shaping depth", s_row)
+        v.addWidget(prof_card)
+
+        self._sync_ai_labels()
+        v.addStretch(1)
+        return page
+
+    def _on_ai_toggled(self, checked: bool):
+        self.win.set_ai_enhance_enabled(bool(checked), announce=True)
+        self._sync_ai_labels()
+
+    def _on_ai_profile_changed(self):
+        prof = self.combo_ai_profile.currentData()
+        SETTINGS["ai_profile"] = prof
+        save_settings()
+        self.ai_desc_lbl.setText(next((d for k, _, d in AI_ENHANCE_PROFILES if k == prof), ""))
+        if not SETTINGS.get("ai_enhance"):
+            self.sw_ai_enh.setChecked(True)
+        else:
+            self.win._style_ai_pill()
+            self.win._update_audio_badge()
+            self.win.request_eq_apply(120)
+        self._sync_ai_labels()
+
+    def _on_ai_strength(self, val: int):
+        self.lbl_ai_strength.setText(f"{val}%")
+        SETTINGS["ai_strength"] = round(val / 100.0, 2)
+        save_settings()
+        if SETTINGS.get("ai_enhance"):
+            self.win.request_eq_apply(400)
+
+    def _sync_ai_labels(self):
+        if hasattr(self, "ai_status_lbl"):
+            on = bool(SETTINGS.get("ai_enhance", False))
+            pname = next((t for k, t, _ in AI_ENHANCE_PROFILES if k == SETTINGS.get("ai_profile", "studio")), "AI Studio Master")
+            self.ai_status_lbl.setText(f"Active | {pname} | 48 kHz SoXR Mastering" if on else "Off | Bit-perfect original output")
 
     # ---------- Layout & Audio Section ----------
     def _tab_layout(self):
@@ -8613,11 +8902,17 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         top_row.addStretch(1)
         self.btn_hero_play = GlassCapsuleButton("Play Offline Mix", variant="pearl", height=36)
         self.btn_hero_play.clicked.connect(win.play_offline_mix)
+        self.btn_hero_ai = GlassCapsuleButton("AI Assistant", variant="glass", height=36)
+        self.btn_hero_ai.clicked.connect(win.open_assistant_dialog)
+        self.btn_hero_alexa = GlassCapsuleButton("Alexa", variant="glass", height=36)
+        self.btn_hero_alexa.clicked.connect(win.open_alexa_dialog)
         self.btn_hero_server = GlassCapsuleButton("OxygenCloud", variant="glass", height=36)
         self.btn_hero_server.clicked.connect(win.open_server_dialog)
         self.btn_hero_account = GlassCapsuleButton("Sign In", variant="glass", height=36)
         self.btn_hero_account.clicked.connect(win.open_account_or_settings)
         top_row.addWidget(self.btn_hero_play)
+        top_row.addWidget(self.btn_hero_ai)
+        top_row.addWidget(self.btn_hero_alexa)
         top_row.addWidget(self.btn_hero_server)
         top_row.addWidget(self.btn_hero_account)
         v.addLayout(top_row)
@@ -9000,8 +9295,9 @@ class HomePage(SmoothWheelMixin, QScrollArea):
             f"padding: 6px 16px; color: {sb_fg}; font-size: 9.8pt; font-weight: 800; }} "
             f"QLineEdit:focus {{ border: 1.6px solid {accent_rgba(0.85)}; background: {'rgba(255,255,255,0.14)' if dark else 'rgba(255,255,255,0.92)'}; }}"
         )
-        for btn in (self.btn_hero_play, self.btn_hero_server, self.btn_search, self.btn_play_sel, self.btn_dl_sel):
-            btn.update()
+        for btn in (self.btn_hero_play, getattr(self, "btn_hero_ai", None), getattr(self, "btn_hero_alexa", None), self.btn_hero_server, self.btn_search, self.btn_play_sel, self.btn_dl_sel):
+            if btn is not None:
+                btn.update()
         self.update_account_pill(getattr(self.win, "auth_user", None))
 
     def update_account_pill(self, user: dict | None):
@@ -12869,7 +13165,351 @@ class NowPlayingGlassCard(QFrame):
         return
 
 
-NAV_ITEMS = [("Home", "home"), ("Now Playing", "now")]
+class OxygenAssistantDialog(LiquidGlassDialog):
+    """Built-in Alexa-style AI Song & Playback Assistant (voice mic, natural language NLU, quick song actions)."""
+    def __init__(self, win):
+        super().__init__(win, "Oxygen AI Assistant", 680, 560)
+        self._mic_proc = None
+        self._mic_wav = ""
+        self._mic_recording = False
+        self._mic_timer = QTimer(self)
+        self._mic_timer.timeout.connect(self._tick_mic)
+        self._mic_elapsed = 0
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
+
+        dark = bool(SETTINGS.get("dark", True))
+        self.setStyleSheet(self._dialog_qss())
+        self.glass_wrap = FrostedGlassFrame(radius=28.0, is_dark=dark)
+        gv = QVBoxLayout(self.glass_wrap)
+        gv.setContentsMargins(18, 16, 18, 16)
+        gv.setSpacing(12)
+
+        hdr = QHBoxLayout()
+        tcol = QVBoxLayout()
+        tcol.setSpacing(2)
+        htitle = QLabel("Oxygen AI Assistant")
+        htitle.setStyleSheet("font-size: 16pt; font-weight: 900; letter-spacing: -0.4px;")
+        hsub = QLabel("Play songs, build queues, control AI Mastering / Dolby Atmos, or connect Amazon Alexa")
+        hsub.setObjectName("sgRowSub")
+        tcol.addWidget(htitle)
+        tcol.addWidget(hsub)
+        hdr.addLayout(tcol, 1)
+
+        self.btn_alexa_cfg = GlassCapsuleButton("Alexa Skill Setup", variant="glass", height=34)
+        self.btn_alexa_cfg.clicked.connect(lambda: (self.accept(), win.open_alexa_dialog()))
+        hdr.addWidget(self.btn_alexa_cfg)
+        gv.addLayout(hdr)
+
+        # Quick 1-tap Alexa-style song commands
+        quick_row = QHBoxLayout()
+        quick_row.setSpacing(6)
+        for lbl, cmd in (
+            ("Play Liked Songs", "play liked songs"),
+            ("Play Next Mix", "play offline mix"),
+            ("AI Studio Master", "turn on ai enhance studio"),
+            ("Dolby Atmos", "enable dolby atmos"),
+            ("What's Playing", "what song is playing"),
+        ):
+            b = QPushButton(lbl)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setStyleSheet(
+                "QPushButton { border-radius: 14px; padding: 5px 11px; font-size: 8.5pt; font-weight: 800; }"
+            )
+            b.clicked.connect(lambda _=False, c=cmd: self._submit(c))
+            quick_row.addWidget(b)
+        quick_row.addStretch(1)
+        gv.addLayout(quick_row)
+
+        self.feed = QListWidget()
+        self.feed.setWordWrap(True)
+        self.feed.setSpacing(6)
+        self.feed.setStyleSheet("QListWidget { border-radius: 20px; padding: 8px; font-size: 10pt; font-weight: 700; }")
+        gv.addWidget(self.feed, 1)
+
+        opt_row = QHBoxLayout()
+        self.sw_tts = LiquidToggleSwitch(bool(SETTINGS.get("assistant_tts", False)))
+        self.sw_tts.toggled.connect(self._on_tts_toggled)
+        tts_lbl = QLabel("Voice Reply (espeak-ng)")
+        tts_lbl.setStyleSheet("font-size: 9pt; font-weight: 800;")
+        self.mic_status_lbl = QLabel("Ready — type a command or press Ctrl+Space anytime")
+        self.mic_status_lbl.setObjectName("sgRowSub")
+        opt_row.addWidget(self.sw_tts)
+        opt_row.addWidget(tts_lbl)
+        opt_row.addStretch(1)
+        opt_row.addWidget(self.mic_status_lbl)
+        gv.addLayout(opt_row)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+        self.ed_cmd = QLineEdit()
+        self.ed_cmd.setFixedHeight(40)
+        self.ed_cmd.setPlaceholderText("Ask anything... e.g. 'play Aasa Kooda', 'add Believer to queue', 'download in flac', 'volume 70%'")
+        self.ed_cmd.returnPressed.connect(lambda: self._submit(self.ed_cmd.text()))
+        self.btn_mic = GlassCapsuleButton("Mic", variant="glass", height=40)
+        self.btn_mic.clicked.connect(self._toggle_mic)
+        self.btn_send = GlassCapsuleButton("Send", variant="accent", height=40)
+        self.btn_send.clicked.connect(lambda: self._submit(self.ed_cmd.text()))
+        bar.addWidget(self.ed_cmd, 1)
+        bar.addWidget(self.btn_mic)
+        bar.addWidget(self.btn_send)
+        gv.addLayout(bar)
+
+        root.addWidget(self.glass_wrap, 1)
+        self._append("Oxygen AI", "Ready! Try 'play Aasa Kooda', 'play next Anirudh hits', 'enable AI vocal mode', 'like this song', or 'sleep timer 20 minutes'.")
+        QTimer.singleShot(20, self.ed_cmd.setFocus)
+
+    def _on_tts_toggled(self, checked: bool):
+        SETTINGS["assistant_tts"] = bool(checked)
+        save_settings()
+
+    def _append(self, speaker: str, text: str):
+        it = QListWidgetItem(f"{speaker}: {text}")
+        if speaker == "You":
+            it.setForeground(accent_light())
+        self.feed.addItem(it)
+        self.feed.scrollToBottom()
+
+    def _submit(self, raw: str):
+        cmd = str(raw or "").strip()
+        if not cmd:
+            return
+        self.ed_cmd.clear()
+        self._append("You", cmd)
+        reply = self.win.execute_ai_command(cmd, callback=lambda async_msg: self._append("Oxygen AI", async_msg))
+        if reply:
+            self._append("Oxygen AI", reply)
+
+    def _toggle_mic(self):
+        if self._mic_recording:
+            self._stop_mic()
+            return
+        rec_bin = shutil.which("pw-record") or shutil.which("arecord")
+        if not rec_bin:
+            self._append("Oxygen AI", "No PipeWire/ALSA recorder (pw-record / arecord) found on this system.")
+            return
+        EQ_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        self._mic_wav = str(EQ_CACHE_DIR / f"mic_{int(time.time())}.wav")
+        cmd = [rec_bin, "--rate=16000", "--channels=1", self._mic_wav] if os.path.basename(rec_bin) == "pw-record" else [
+            rec_bin, "-f", "S16_LE", "-r", "16000", "-c", "1", self._mic_wav
+        ]
+        try:
+            self._mic_proc = subprocess.Popen(
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, **_subproc_popen_kwargs()
+            )
+            self._mic_recording = True
+            self._mic_elapsed = 0
+            self.btn_mic.setText("Stop Mic")
+            self.mic_status_lbl.setText("Listening from microphone...")
+            self._mic_timer.start(250)
+        except Exception as e:
+            self._append("Oxygen AI", f"Could not start mic capture: {e}")
+
+    def _tick_mic(self):
+        self._mic_elapsed += 250
+        self.mic_status_lbl.setText(f"Listening... {self._mic_elapsed / 1000.0:.1f}s")
+        if self._mic_elapsed >= 6000:
+            self._stop_mic()
+
+    def _stop_mic(self):
+        self._mic_timer.stop()
+        self._mic_recording = False
+        self.btn_mic.setText("Mic")
+        _kill_proc(self._mic_proc)
+        self._mic_proc = None
+        wav_path = self._mic_wav
+        if not wav_path or not os.path.exists(wav_path):
+            self.mic_status_lbl.setText("No audio recorded.")
+            return
+        self.mic_status_lbl.setText("Transcribing local voice audio...")
+
+        def _transcribe():
+            transcript = ""
+            err_msg = ""
+            # Check optional local offline whisper CLI if installed; otherwise measure captured RMS honestly
+            wbin = shutil.which("whisper-cli") or shutil.which("whisper")
+            if wbin:
+                try:
+                    res = subprocess.run(
+                        [wbin, wav_path, "--output_format", "txt", "--language", "en"],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20, **_subproc_popen_kwargs()
+                    )
+                    transcript = (res.stdout or "").strip()
+                except Exception as e:
+                    err_msg = str(e)
+            else:
+                try:
+                    import wave
+                    with wave.open(wav_path, "rb") as wf:
+                        frames = wf.readframes(wf.getnframes())
+                    samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+                    rms = float(np.sqrt(np.mean(samples * samples))) if len(samples) else 0.0
+                    db = 20.0 * math.log10(max(1e-6, rms))
+                    err_msg = f"Mic captured {len(samples) // 16000}s ({db:.1f} dBFS). Install whisper-cli / whisper for offline voice-to-text, or type commands below — and use Alexa Skill Setup for Echo voice control."
+                except Exception as e:
+                    err_msg = str(e)
+            try:
+                os.remove(wav_path)
+            except Exception:
+                pass
+            return transcript, err_msg
+
+        self.win.run_api(
+            _transcribe,
+            lambda res: self._on_mic_done(res[0], res[1]),
+            lambda m: self.mic_status_lbl.setText(m),
+        )
+
+    def _on_mic_done(self, transcript: str, info_msg: str):
+        if transcript:
+            self.mic_status_lbl.setText("Voice recognized")
+            self._submit(transcript)
+        else:
+            self.mic_status_lbl.setText("Mic ready")
+            if info_msg:
+                self._append("Oxygen AI", info_msg)
+
+    def closeEvent(self, event):
+        if self._mic_recording:
+            self._stop_mic()
+        super().closeEvent(event)
+
+
+class AlexaSetupDialog(LiquidGlassDialog):
+    """Configure official Amazon Alexa Custom Skill + AudioPlayer endpoint, export ASK package, and test Echo requests."""
+    def __init__(self, win):
+        super().__init__(win, "Amazon Alexa Official Support", 720, 620)
+        dark = bool(SETTINGS.get("dark", True))
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
+
+        self.setStyleSheet(self._dialog_qss())
+        self.glass_wrap = FrostedGlassFrame(radius=28.0, is_dark=dark)
+        gv = QVBoxLayout(self.glass_wrap)
+        gv.setContentsMargins(18, 16, 18, 16)
+        gv.setSpacing(12)
+
+        hdr = QLabel("Amazon Alexa AudioPlayer Skill (Official Support)")
+        hdr.setStyleSheet("font-size: 16pt; font-weight: 900; letter-spacing: -0.4px;")
+        sub = QLabel("Stream your OxygenCloud library, Liked Songs & 320k studio tracks directly on Amazon Echo devices.")
+        sub.setObjectName("sgRowSub")
+        sub.setWordWrap(True)
+        gv.addWidget(hdr)
+        gv.addWidget(sub)
+
+        cfg = oxygencloud_server.alexa_get_config() if (HAS_CLOUD and oxygencloud_server is not None) else {}
+        base = win.cloud_base_url() or "http://127.0.0.1:8765"
+        cf_bin = shutil.which("cloudflared")
+        tunnel_hint = (
+            f"Run: cloudflared tunnel --url {base}   and paste the generated https://*.trycloudflare.com URL below."
+            if cf_bin else
+            f"Expose {base}/api/alexa over HTTPS (e.g. Cloudflare Tunnel / Tailscale Funnel / reverse proxy) so Amazon Alexa can reach your library."
+        )
+
+        card = SettingsGlassCard("ALEXA SKILL ENDPOINT & SECURITY")
+        self.sw_enabled = LiquidToggleSwitch(bool(cfg.get("enabled", True)))
+        card.add_row("Enable Alexa Skill Webhook", f"Local endpoint active at {base}/api/alexa", self.sw_enabled, add_divider=False)
+
+        self.ed_pub_url = QLineEdit(str(cfg.get("public_url") or ""))
+        self.ed_pub_url.setPlaceholderText("https://music.yourdomain.com")
+        card.add_row("Public HTTPS URL", tunnel_hint, self.ed_pub_url)
+
+        self.ed_skill_id = QLineEdit(str(cfg.get("skill_id") or ""))
+        self.ed_skill_id.setPlaceholderText("amzn1.ask.skill.xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
+        card.add_row("Alexa Skill ID (Optional)", "Restrict requests strictly to your Alexa Developer Console Skill ID", self.ed_skill_id)
+
+        self.sw_sig = LiquidToggleSwitch(bool(cfg.get("verify_signature", True)))
+        card.add_row("Strict Amazon Signature Verification", "Verifies SignatureCertChainUrl + RSA + timestamp (uncheck only for localhost simulator testing)", self.sw_sig)
+        gv.addWidget(card)
+
+        btn_row = QHBoxLayout()
+        btn_save = GlassCapsuleButton("Save Config", variant="glass", height=36)
+        btn_save.clicked.connect(self._save_cfg)
+        btn_export = GlassCapsuleButton("Export Official Skill Package", variant="accent", height=36)
+        btn_export.clicked.connect(self._export_pkg)
+        btn_row.addWidget(btn_save)
+        btn_row.addWidget(btn_export)
+        btn_row.addStretch(1)
+        gv.addLayout(btn_row)
+
+        test_card = SettingsGlassCard("LIVE ALEXA AUDIOPLAYER SIMULATOR")
+        tbar = QHBoxLayout()
+        self.ed_utt = QLineEdit("play Aasa Kooda")
+        self.ed_utt.setPlaceholderText("e.g. play Aasa Kooda / play liked songs / next / pause")
+        btn_test = GlassCapsuleButton("Simulate Alexa Request", variant="pearl", height=36)
+        btn_test.clicked.connect(self._run_sim)
+        tbar.addWidget(self.ed_utt, 1)
+        tbar.addWidget(btn_test)
+        test_card.body_layout().addLayout(tbar)
+        self.out_box = QTextEdit()
+        self.out_box.setReadOnly(True)
+        self.out_box.setMinimumHeight(140)
+        self.out_box.setStyleSheet("border-radius: 16px; font-family: monospace; font-size: 9pt; padding: 8px;")
+        test_card.body_layout().addWidget(self.out_box)
+        gv.addWidget(test_card, 1)
+        root.addWidget(self.glass_wrap, 1)
+
+    def _save_cfg(self):
+        if not (HAS_CLOUD and oxygencloud_server is not None):
+            self.out_box.setPlainText("OxygenCloud module not loaded.")
+            return
+        cfg = oxygencloud_server.alexa_save_config({
+            "enabled": self.sw_enabled.isChecked(),
+            "public_url": self.ed_pub_url.text().strip(),
+            "skill_id": self.ed_skill_id.text().strip(),
+            "verify_signature": self.sw_sig.isChecked(),
+        })
+        self.win.toast("Alexa Skill config saved", 1800)
+        self.out_box.setPlainText(f"Saved Alexa Skill configuration.\nWebhook: {(cfg.get('public_url') or self.win.cloud_base_url())}/api/alexa\nSignature verification: {cfg.get('verify_signature')}")
+
+    def _export_pkg(self):
+        if not (HAS_CLOUD and oxygencloud_server is not None):
+            return
+        self._save_cfg()
+        out_dir = oxygencloud_server.alexa_export_skill_package(public_url=self.ed_pub_url.text().strip())
+        self.win.toast("Exported Alexa Skill Package!", 2200)
+        self.out_box.setPlainText(
+            f"Exported Official Alexa ASK Skill Package to:\n  {out_dir}\n\n"
+            f"Files created:\n"
+            f"  - {out_dir / 'skill.json'} (Custom + AUDIO_PLAYER interface enabled)\n"
+            f"  - {out_dir / 'interactionModels' / 'custom' / 'en-US.json'} (Invocation: 'oxygen music')\n\n"
+            f"Next steps for real Echo devices:\n"
+            f"1. Point your HTTPS tunnel / domain to {self.win.cloud_base_url() or 'http://127.0.0.1:8765'}.\n"
+            f"2. Import these two files in Alexa Developer Console (developer.amazon.com/alexa/console/ask) or run `ask deploy`."
+        )
+
+    def _run_sim(self):
+        utt = self.ed_utt.text().strip().lower()
+        base = self.win.cloud_base_url()
+        if not base or not (HAS_CLOUD and oxygencloud_server is not None):
+            self.out_box.setPlainText("Start built-in OxygenCloud server first.")
+            return
+        if "liked" in utt or "favorite" in utt:
+            req_obj = {"type": "IntentRequest", "intent": {"name": "PlayLikedIntent", "slots": {}}}
+        elif any(w in utt for w in ("pause", "stop")):
+            req_obj = {"type": "IntentRequest", "intent": {"name": "AMAZON.PauseIntent", "slots": {}}}
+        elif "next" in utt or "skip" in utt:
+            req_obj = {"type": "IntentRequest", "intent": {"name": "AMAZON.NextIntent", "slots": {}}}
+        elif "prev" in utt or "back" in utt:
+            req_obj = {"type": "IntentRequest", "intent": {"name": "AMAZON.PreviousIntent", "slots": {}}}
+        elif "queue " in utt or "add " in utt:
+            q = re.sub(r"^(add|queue)\s+|\s+to\s+queue$", "", utt).strip()
+            req_obj = {"type": "IntentRequest", "intent": {"name": "QueueSongIntent", "slots": {"query": {"name": "query", "value": q}}}}
+        else:
+            q = re.sub(r"^(play|stream|put on)\s+", "", utt).strip() or "Aasa Kooda"
+            req_obj = {"type": "IntentRequest", "intent": {"name": "PlayMusicIntent", "slots": {"query": {"name": "query", "value": q}}}}
+        payload = {"version": "1.0", "context": {"System": {"device": {"deviceId": "simulator-echo"}}}, "request": req_obj}
+        try:
+            resp = oxygencloud_server.handle_alexa_rpc(payload, base_url=base)
+            self.out_box.setPlainText(json.dumps(resp, indent=2))
+        except Exception as e:
+            self.out_box.setPlainText(f"Simulation error: {e}")
+
+
+NAV_ITEMS = [("Home", "home"), ("Search", "search"), ("Now Playing", "now")]
 
 # -------------------------------------------------------------------------
 # OXYGENMUSIC MAIN WINDOW
@@ -12971,6 +13611,8 @@ class OxygenMusic(QMainWindow):
         self.fullscreen_shortcut.activated.connect(self.toggle_fullscreen)
         self.quick_search_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
         self.quick_search_shortcut.activated.connect(self.toggle_now_search)
+        self.assistant_shortcut = QShortcut(QKeySequence("Ctrl+Space"), self)
+        self.assistant_shortcut.activated.connect(self.open_assistant_dialog)
         self.escape_fullscreen_shortcut = QShortcut(QKeySequence("Escape"), self)
         self.escape_fullscreen_shortcut.activated.connect(
             lambda: (self._is_video_fullscreen or self.isFullScreen()) and self._set_video_fullscreen(False))
@@ -13153,20 +13795,107 @@ class OxygenMusic(QMainWindow):
         self.attached_search.search_input.returnPressed.connect(self.start_online_search)
         self.attached_search.results_list.itemDoubleClicked.connect(self.stream_selected_online_track)
 
-        # Centered Now Playing frosted card (left: cover + title + playbar, right: synced lyrics + bottom pill)
+        # Centered Now Playing frosted card: Top-Left Glass Utility/Effect Bar + 2-column Cover/Playbar & Synced Lyrics
         self.np_card = NowPlayingGlassCard(is_dark=self.is_dark_mode, parent=overlay_container)
-        npc_main = QHBoxLayout(self.np_card)
-        npc_main.setContentsMargins(24, 20, 24, 18)
+        npc_shell = QVBoxLayout(self.np_card)
+        npc_shell.setContentsMargins(24, 14, 24, 18)
+        npc_shell.setSpacing(10)
+
+        # ---- Top-Left Utility & Effects Bar (moved from bottom-right; fullscreen button next to queue removed) ----
+        np_top_row = QHBoxLayout()
+        np_top_row.setContentsMargins(0, 0, 0, 0)
+        np_top_row.setSpacing(8)
+
+        self.np_util_pill = QFrame()
+        self.np_util_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.np_util_pill.setStyleSheet(
+            "QFrame { background: rgba(255, 255, 255, 0.13); border: 1.4px solid rgba(255, 255, 255, 0.22); border-radius: 17px; }"
+        )
+        np_util_row = QHBoxLayout(self.np_util_pill)
+        np_util_row.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
+        np_util_row.setContentsMargins(8, 2, 8, 2)
+        np_util_row.setSpacing(4)
+        self.np_btn_heart = HeartButton()
+        self.np_btn_heart.clicked.connect(self.toggle_like)
+        self.np_vol_icon = AnimatedVolumeIcon()
+        self.np_vol_slider = FluidVolumeSlider(85)
+        self.np_vol_slider.setFixedSize(56, 22)
+        self.np_vol_slider.valueChanged.connect(self._sync_volume_ui)
+        self.np_btn_queue = QueueButton()
+        self.np_btn_queue.clicked.connect(self.toggle_queue)
+        self.np_btn_search = ToggleIconButton("search")
+        self.np_btn_search.clicked.connect(self.toggle_now_search)
+        np_util_row.addWidget(self.np_btn_heart)
+        np_util_row.addWidget(self.np_vol_icon)
+        np_util_row.addWidget(self.np_vol_slider)
+        np_util_row.addSpacing(4)
+        np_util_row.addWidget(self.np_btn_search)
+        np_util_row.addWidget(self.np_btn_queue)
+        np_top_row.addWidget(self.np_util_pill)
+
+        np_pill_qss = (
+            "QPushButton { background: rgba(255, 255, 255, 0.13); border: 1.3px solid rgba(255, 255, 255, 0.22); "
+            "border-radius: 15px; padding: 5px 11px; font-size: 8.4pt; font-weight: 900; color: rgba(246, 248, 255, 0.96); } "
+            "QPushButton:hover { background: rgba(255, 255, 255, 0.24); border-color: rgba(255, 255, 255, 0.48); }"
+        )
+
+        self.np_sync_pill = QPushButton("⏱ Sync")
+        self.np_sync_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.np_sync_pill.setToolTip("Adjust lyrics timing offset (or right-click any lyric line to snap it to now)")
+        self.np_sync_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.np_sync_pill.setStyleSheet(np_pill_qss)
+        self.np_sync_pill.clicked.connect(self.open_lyrics_sync_menu)
+        np_top_row.addWidget(self.np_sync_pill)
+
+        self.np_vibe_pill = QPushButton("✨ Vibe ▾")
+        self.np_vibe_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.np_vibe_pill.setToolTip("Audio Vibe (Slowed / Sped Up / Reverb / Bass) & Sleep Timer")
+        self.np_vibe_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.np_vibe_pill.setStyleSheet(np_pill_qss)
+        self.np_vibe_pill.clicked.connect(self.open_vibe_menu)
+        np_top_row.addWidget(self.np_vibe_pill)
+
+        self.np_ai_pill = QPushButton("⚡ AI Enhance ▾")
+        self.np_ai_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.np_ai_pill.setToolTip("Adaptive AI Audio Mastering (Studio / Vocal Clarity / Bass / Hi-Res Upscale)")
+        self.np_ai_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.np_ai_pill.setStyleSheet(np_pill_qss)
+        self.np_ai_pill.clicked.connect(self.open_ai_enhance_menu)
+        np_top_row.addWidget(self.np_ai_pill)
+
+        self.np_source_pill = QPushButton("♫  OxygenMusic  ▾")
+        self.np_source_pill.setMinimumWidth(72)
+        self.np_source_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.np_source_pill.setToolTip("Switch lyrics version or search online lyrics")
+        self.np_source_pill.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.np_source_pill.setStyleSheet(np_pill_qss)
+        self.np_source_pill.clicked.connect(self.open_lyrics_menu)
+        np_top_row.addWidget(self.np_source_pill)
+
+        self.np_assistant_pill = QPushButton("🎙 Ask AI")
+        self.np_assistant_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.np_assistant_pill.setToolTip("Open AI Song Assistant & Amazon Alexa Control (Ctrl+Space)")
+        self.np_assistant_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.np_assistant_pill.setStyleSheet(np_pill_qss)
+        self.np_assistant_pill.clicked.connect(self.open_assistant_dialog)
+        np_top_row.addWidget(self.np_assistant_pill)
+
+        np_top_row.addStretch(1)
+        npc_shell.addLayout(np_top_row)
+
+        npc_main = QHBoxLayout()
+        npc_main.setContentsMargins(0, 0, 0, 0)
         npc_main.setSpacing(20)
+        npc_shell.addLayout(npc_main, 1)
 
         self.np_left_col = QWidget()
         self.np_left_col.setMaximumWidth(375)
         npc_l = QVBoxLayout(self.np_left_col)
-        npc_l.setContentsMargins(0, 4, 0, 4)
+        npc_l.setContentsMargins(0, 2, 0, 2)
         npc_l.setSpacing(12)
         npc_l.addStretch(1)
 
-        self._np_cover_size = 240
+        self._np_cover_size = 230
         self.np_cover_label = QLabel()
         self.np_cover_label.setFixedSize(self._np_cover_size, self._np_cover_size)
         self.np_cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -13205,6 +13934,7 @@ class OxygenMusic(QMainWindow):
         tb_l.addWidget(self.np_artist_lbl)
         tb_l.addLayout(badge_row)
         self._style_audio_badge()
+        self._style_ai_pill()
         npc_l.addWidget(self.np_title_box)
 
         # Frosted rounded playbar container directly beneath cover & title
@@ -13257,11 +13987,11 @@ class OxygenMusic(QMainWindow):
         npc_l.addStretch(1)
         npc_main.addWidget(self.np_left_col)
 
-        # Right column: synchronized kinetic lyrics + bottom-right pill bar
+        # Right column: full-height synchronized kinetic lyrics
         self.np_right_col = QWidget()
         npr_l = QVBoxLayout(self.np_right_col)
-        npr_l.setContentsMargins(0, 4, 0, 0)
-        npr_l.setSpacing(10)
+        npr_l.setContentsMargins(0, 2, 0, 0)
+        npr_l.setSpacing(6)
 
         self.np_playbar._stage_ref = self.stage
         self.np_btn_play._stage_ref = self.stage
@@ -13277,81 +14007,6 @@ class OxygenMusic(QMainWindow):
         self.lyrics_panel.search_lyrics_requested.connect(self.open_lyrics_search_dialog)
         self.lyrics_panel.copy_line_requested.connect(self._copy_lyric_line)
         npr_l.addWidget(self.lyrics_panel, 1)
-
-        np_bot_row = QHBoxLayout()
-        np_bot_row.setContentsMargins(0, 0, 0, 0)
-        np_bot_row.setSpacing(6)
-        np_bot_row.addStretch(1)
-
-        self.np_sync_pill = QPushButton("⏱ Sync")
-        self.np_sync_pill.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.np_sync_pill.setToolTip("Adjust lyrics timing offset (or right-click any lyric line to snap it to now)")
-        self.np_sync_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.np_sync_pill.setStyleSheet(
-            "QPushButton { background: rgba(255, 255, 255, 0.12); border: 1.2px solid rgba(255, 255, 255, 0.18); "
-            "border-radius: 14px; padding: 5px 10px; font-size: 8.2pt; font-weight: 800; color: rgba(242, 245, 252, 0.95); } "
-            "QPushButton:hover { background: rgba(255, 255, 255, 0.22); border-color: rgba(255, 255, 255, 0.44); }"
-        )
-        self.np_sync_pill.clicked.connect(self.open_lyrics_sync_menu)
-        np_bot_row.addWidget(self.np_sync_pill)
-
-        self.np_vibe_pill = QPushButton("✨ Vibe ▾")
-        self.np_vibe_pill.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.np_vibe_pill.setToolTip("Audio Vibe (Slowed / Sped Up / Reverb / Bass) & Sleep Timer")
-        self.np_vibe_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.np_vibe_pill.setStyleSheet(
-            "QPushButton { background: rgba(255, 255, 255, 0.12); border: 1.2px solid rgba(255, 255, 255, 0.18); "
-            "border-radius: 14px; padding: 5px 10px; font-size: 8.2pt; font-weight: 800; color: rgba(242, 245, 252, 0.95); } "
-            "QPushButton:hover { background: rgba(255, 255, 255, 0.22); border-color: rgba(255, 255, 255, 0.44); }"
-        )
-        self.np_vibe_pill.clicked.connect(self.open_vibe_menu)
-        np_bot_row.addWidget(self.np_vibe_pill)
-
-        self.np_source_pill = QPushButton("♫  OxygenMusic  ▾")
-        self.np_source_pill.setMinimumWidth(72)
-        self.np_source_pill.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.np_source_pill.setToolTip("Switch lyrics version or search online lyrics")
-        self.np_source_pill.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        self.np_source_pill.setStyleSheet(
-            "QPushButton { background: rgba(255, 255, 255, 0.12); border: 1.2px solid rgba(255, 255, 255, 0.18); "
-            "border-radius: 14px; padding: 5px 10px; font-size: 8.2pt; font-weight: 800; color: rgba(242, 245, 252, 0.95); } "
-            "QPushButton:hover { background: rgba(255, 255, 255, 0.22); border-color: rgba(255, 255, 255, 0.44); }"
-        )
-        self.np_source_pill.clicked.connect(self.open_lyrics_menu)
-        np_bot_row.addWidget(self.np_source_pill)
-
-        self.np_util_pill = QFrame()
-        self.np_util_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.np_util_pill.setStyleSheet(
-            "QFrame { background: rgba(255, 255, 255, 0.12); border: 1.2px solid rgba(255, 255, 255, 0.18); border-radius: 17px; }"
-        )
-        np_util_row = QHBoxLayout(self.np_util_pill)
-        np_util_row.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
-        np_util_row.setContentsMargins(6, 2, 6, 2)
-        np_util_row.setSpacing(2)
-        self.np_btn_heart = HeartButton()
-        self.np_btn_heart.clicked.connect(self.toggle_like)
-        self.np_vol_icon = AnimatedVolumeIcon()
-        self.np_vol_slider = FluidVolumeSlider(85)
-        self.np_vol_slider.setFixedSize(56, 22)
-        self.np_vol_slider.valueChanged.connect(self._sync_volume_ui)
-        self.np_btn_queue = QueueButton()
-        self.np_btn_queue.clicked.connect(self.toggle_queue)
-        self.np_btn_search = ToggleIconButton("search")
-        self.np_btn_search.clicked.connect(self.toggle_now_search)
-        self.np_btn_fullscreen = ToggleIconButton("fullscreen")
-        self.np_btn_fullscreen.set_mode("on" if self.isFullScreen() else "off")
-        self.np_btn_fullscreen.clicked.connect(self.toggle_fullscreen)
-        np_util_row.addWidget(self.np_btn_heart)
-        np_util_row.addWidget(self.np_vol_icon)
-        np_util_row.addWidget(self.np_vol_slider)
-        np_util_row.addSpacing(4)
-        np_util_row.addWidget(self.np_btn_search)
-        np_util_row.addWidget(self.np_btn_queue)
-        np_util_row.addWidget(self.np_btn_fullscreen)
-        np_bot_row.addWidget(self.np_util_pill)
-
-        npr_l.addLayout(np_bot_row)
         npc_main.addWidget(self.np_right_col, 1)
 
         self.attached_search.raise_()
@@ -13611,11 +14266,11 @@ class OxygenMusic(QMainWindow):
         if wide:
             left_w = max(250, min(490, int(cw * 0.43)))
             cov_max_w = max(140, left_w - 8)
-            cov_max_h = max(150, min(avail_h - 188, 430))
+            cov_max_h = max(130, min(avail_h - 232, 405))
         else:
             left_w = max(140, cw - 36)
             cov_max_w = max(100, left_w - 8)
-            cov_max_h = max(110, min(avail_h - 205, 250))
+            cov_max_h = max(105, min(avail_h - 245, 235))
         if self.np_left_col.width() != left_w:
             self.np_left_col.setFixedWidth(left_w)
 
@@ -13832,7 +14487,7 @@ class OxygenMusic(QMainWindow):
         menu.addSeparator()
         hint = menu.addAction("Tip: Right-click any lyric line to snap it to now")
         hint.setEnabled(False)
-        menu.exec(self.np_sync_pill.mapToGlobal(QPoint(0, -menu.sizeHint().height())))
+        menu.exec(self.np_sync_pill.mapToGlobal(QPoint(0, self.np_sync_pill.height() + 6)))
 
     def fetch_lyrics_for_track(self, title: str, artist: str = "", source: str = "", duration_ms: int = 0,
                                source_label: str = "", raw_title: str = "", page_url: str = ""):
@@ -13925,7 +14580,7 @@ class OxygenMusic(QMainWindow):
                 act.setCheckable(True)
                 act.setChecked(lbl == self._lyrics_active_label)
                 act.triggered.connect(lambda _=False, c=cand: self._apply_lyrics_candidate(c, save_sidecar=True))
-        menu.exec(self.np_source_pill.mapToGlobal(QPoint(0, -menu.sizeHint().height())))
+        menu.exec(self.np_source_pill.mapToGlobal(QPoint(0, self.np_source_pill.height() + 6)))
 
     def toggle_sidebar(self):
         self.sidebar_container.toggle()
@@ -14107,6 +14762,7 @@ class OxygenMusic(QMainWindow):
         self.np_artist_lbl.setStyleSheet(f"font-size: 10.8pt; font-weight: 800; color: {sub_c}; background: transparent;")
         if hasattr(self, "np_audio_badge"):
             self._style_audio_badge()
+        self._style_ai_pill()
         tm_c = "rgba(220, 228, 244, 0.90)" if self.is_dark_mode else "rgba(24, 30, 44, 0.92)"
         pb_tm = "rgba(195, 204, 222, 0.90)" if self.is_dark_mode else "rgba(32, 40, 58, 0.90)"
         self.lbl_time_curr.setStyleSheet(f"color: {pb_tm}; font-size: 8.6pt; font-weight: 800; background: transparent;")
@@ -14119,8 +14775,8 @@ class OxygenMusic(QMainWindow):
                     self.btn_shuffle, self.btn_repeat, self.btn_fullscreen, self.btn_heart, self.btn_queue_toggle,
                     self.np_btn_play, self.np_btn_prev, self.np_btn_next, self.np_slider_progress,
                     self.np_vol_icon, self.np_vol_slider, self.np_btn_shuffle, self.np_btn_repeat,
-                    self.np_btn_search, self.np_btn_fullscreen, self.np_btn_heart, self.np_btn_queue,
-                    getattr(self, "np_atmos_btn", None),
+                    self.np_btn_search, self.np_btn_heart, self.np_btn_queue,
+                    getattr(self, "np_atmos_btn", None), getattr(self, "np_ai_pill", None), getattr(self, "np_assistant_pill", None),
                     self.library_list.viewport(), self.page_home.tiles):
             if wdg is not None:
                 wdg.update()
@@ -14218,6 +14874,8 @@ class OxygenMusic(QMainWindow):
         self._populate_vibe_actions(vibe_menu)
         atmos_menu = menu.addMenu("◎ Dolby Atmos")
         self._populate_atmos_actions(atmos_menu)
+        ai_menu = menu.addMenu("⚡ AI Audio Enhance")
+        self._populate_ai_actions(ai_menu)
         sleep_menu = menu.addMenu("🌙 Sleep timer")
         self._populate_sleep_actions(sleep_menu)
         menu.addAction("Toggle dark / light   Ctrl+T", self.toggle_theme)
@@ -14345,7 +15003,91 @@ class OxygenMusic(QMainWindow):
         self._populate_atmos_actions(atmos_sub)
         sub = menu.addMenu("🌙 Sleep timer")
         self._populate_sleep_actions(sub)
-        menu.exec(self.np_vibe_pill.mapToGlobal(QPoint(0, -menu.sizeHint().height())))
+        menu.exec(self.np_vibe_pill.mapToGlobal(QPoint(0, self.np_vibe_pill.height() + 6)))
+
+    # ------------------------- Adaptive AI Audio Mastering -------------------------
+    def _ai_cfg(self) -> dict:
+        return {
+            "on": bool(SETTINGS.get("ai_enhance", False)),
+            "profile": SETTINGS.get("ai_profile", "studio"),
+            "strength": float(SETTINGS.get("ai_strength", 0.72)),
+        }
+
+    def _style_ai_pill(self):
+        pill = getattr(self, "np_ai_pill", None)
+        if pill is None:
+            return
+        on = bool(SETTINGS.get("ai_enhance", False))
+        prof = SETTINGS.get("ai_profile", "studio")
+        short = {"studio": "Studio", "vocal": "Vocal", "bass": "Bass", "hires": "Hi-Res"}.get(prof, "Studio")
+        txt = f"⚡ AI: {short} ▾" if on else "⚡ AI Enhance ▾"
+        pill.setText(txt)
+        if on:
+            pill.setStyleSheet(
+                f"QPushButton {{ background: {accent_rgba(0.45)}; border: 1.5px solid {accent_light(195).name(QColor.NameFormat.HexArgb)}; "
+                f"border-radius: 15px; padding: 5px 11px; font-size: 8.4pt; font-weight: 900; color: #ffffff; }} "
+                f"QPushButton:hover {{ background: {accent_rgba(0.62)}; border-color: #ffffff; }}"
+            )
+        else:
+            pill.setStyleSheet(
+                "QPushButton { background: rgba(255, 255, 255, 0.13); border: 1.3px solid rgba(255, 255, 255, 0.22); "
+                "border-radius: 15px; padding: 5px 11px; font-size: 8.4pt; font-weight: 900; color: rgba(246, 248, 255, 0.96); } "
+                "QPushButton:hover { background: rgba(255, 255, 255, 0.24); border-color: rgba(255, 255, 255, 0.48); }"
+            )
+
+    def set_ai_enhance_enabled(self, enabled: bool, announce: bool = True):
+        SETTINGS["ai_enhance"] = bool(enabled)
+        save_settings()
+        self._style_ai_pill()
+        self._update_audio_badge()
+        dlg = getattr(self, "_customize", None)
+        if dlg is not None and dlg.isVisible() and hasattr(dlg, "sw_ai_enh"):
+            dlg.sw_ai_enh.blockSignals(True)
+            dlg.sw_ai_enh.setChecked(bool(enabled))
+            dlg.sw_ai_enh.blockSignals(False)
+            dlg._sync_ai_labels()
+        self.request_eq_apply(80)
+        if announce:
+            pname = next((t for k, t, _ in AI_ENHANCE_PROFILES if k == SETTINGS.get("ai_profile", "studio")), "AI Studio Master")
+            self.toast(f"{pname} active" if enabled else "AI Audio Enhancement off", 1800)
+
+    def set_ai_enhance_profile(self, profile_key: str):
+        SETTINGS["ai_profile"] = profile_key
+        SETTINGS["ai_enhance"] = True
+        save_settings()
+        dlg = getattr(self, "_customize", None)
+        if dlg is not None and dlg.isVisible() and hasattr(dlg, "combo_ai_profile"):
+            idx = dlg.combo_ai_profile.findData(profile_key)
+            if idx >= 0:
+                dlg.combo_ai_profile.blockSignals(True)
+                dlg.combo_ai_profile.setCurrentIndex(idx)
+                dlg.combo_ai_profile.blockSignals(False)
+        self.set_ai_enhance_enabled(True, announce=True)
+
+    def _populate_ai_actions(self, menu):
+        on = bool(SETTINGS.get("ai_enhance", False))
+        prof = SETTINGS.get("ai_profile", "studio")
+        tog = menu.addAction("Enable AI Audio Enhancement")
+        tog.setCheckable(True)
+        tog.setChecked(on)
+        tog.triggered.connect(lambda c: self.set_ai_enhance_enabled(bool(c), announce=True))
+        menu.addSeparator()
+        for key, title, _desc in AI_ENHANCE_PROFILES:
+            act = menu.addAction(title)
+            act.setCheckable(True)
+            act.setChecked(on and prof == key)
+            act.triggered.connect(lambda _=False, k=key: self.set_ai_enhance_profile(k))
+        menu.addSeparator()
+        menu.addAction("AI Mastering Tuning…", lambda: self.open_customize(section="ai"))
+
+    def open_ai_enhance_menu(self):
+        menu = QMenu(self)
+        self._populate_ai_actions(menu)
+        btn = getattr(self, "np_ai_pill", None)
+        if btn is not None:
+            menu.exec(btn.mapToGlobal(QPoint(0, btn.height() + 6)))
+        else:
+            menu.exec()
 
     # ------------------------- Dolby Atmos Spatial Audio -------------------------
     def _atmos_cfg(self) -> dict:
@@ -14383,6 +15125,7 @@ class OxygenMusic(QMainWindow):
         SETTINGS["atmos_on"] = bool(enabled)
         save_settings()
         self._style_audio_badge()
+        self._style_ai_pill()
         self._update_audio_badge()
         dlg = getattr(self, "_customize", None)
         if dlg is not None and dlg.isVisible() and hasattr(dlg, "sw_atmos"):
@@ -14525,7 +15268,7 @@ class OxygenMusic(QMainWindow):
         low = s.split("?", 1)[0].lower()
         for ext, label in (
             (".flac", "FLAC"), (".wav", "WAV"), (".alac", "ALAC"),
-            (".m4a", "AAC"), (".aac", "AAC"), (".opus", "OPUS"),
+            (".mp4", "AAC"), (".m4a", "AAC"), (".aac", "AAC"), (".opus", "OPUS"),
             (".ogg", "OGG"), (".mp3", "MP3"), (".webm", "WEB"),
         ):
             if low.endswith(ext):
@@ -14551,6 +15294,8 @@ class OxygenMusic(QMainWindow):
         if sr > 0:
             sr_khz = sr / 1000.0
             parts.append(f"{sr_khz:.1f} kHz" if abs(sr_khz - round(sr_khz)) > 0.05 else f"{int(round(sr_khz))} kHz")
+        if SETTINGS.get("ai_enhance"):
+            parts.append("AI MASTER")
         bpm = int(getattr(self.stage, "live_bpm", 0) or 0)
         self._shown_bpm = bpm
         if bpm > 0:
@@ -14583,7 +15328,7 @@ class OxygenMusic(QMainWindow):
                 self.player.setPlaybackRate(spd)
             except Exception:
                 pass
-        if (SETTINGS["eq_on"] and any(abs(g) > 0.05 for g in gains)) or rvb or bool(SETTINGS.get("atmos_on", False)):
+        if (SETTINGS["eq_on"] and any(abs(g) > 0.05 for g in gains)) or rvb or bool(SETTINGS.get("atmos_on", False)) or bool(SETTINGS.get("ai_enhance", False)):
             self.apply_equalizer()
 
     def apply_equalizer(self):
@@ -14592,9 +15337,11 @@ class OxygenMusic(QMainWindow):
         gains = [float(g) for g in SETTINGS["eq_gains"]]
         rvb = bool(getattr(self, "_vibe_reverb", False))
         atmos_cfg = self._atmos_cfg()
+        ai_cfg = self._ai_cfg()
         eq_active = SETTINGS["eq_on"] and any(abs(g) > 0.05 for g in gains)
         atmos_on = bool(atmos_cfg.get("on", False))
-        active = eq_active or rvb or atmos_on
+        ai_on = bool(ai_cfg.get("on", False))
+        active = eq_active or rvb or atmos_on or ai_on
         self.eq_token += 1
         token = self.eq_token
         if self.eq_worker and self.eq_worker.isRunning():
@@ -14604,13 +15351,15 @@ class OxygenMusic(QMainWindow):
                 self.swap_source(self.current_source, "")       # back to the untouched original
             self.set_eq_status("Equalizer off" if not SETTINGS["eq_on"] else "Flat - nothing to apply")
             return
-        if atmos_on and eq_active:
-            self.set_eq_status("Applying Dolby Atmos Spatial + EQ…")
-        elif atmos_on:
-            self.set_eq_status("Applying Dolby Atmos Spatial…")
-        else:
-            self.set_eq_status("Applying equalizer…")
-        worker = EqRenderWorker(self.current_source, gains, token, reverb=rvb, atmos_cfg=atmos_cfg)
+        labels = []
+        if ai_on:
+            labels.append("AI Mastering")
+        if atmos_on:
+            labels.append("Dolby Atmos Spatial")
+        if eq_active:
+            labels.append("EQ")
+        self.set_eq_status("Applying " + " + ".join(labels or ["Audio DSP"]) + "…")
+        worker = EqRenderWorker(self.current_source, gains, token, reverb=rvb, atmos_cfg=atmos_cfg, ai_cfg=ai_cfg)
         worker.done.connect(self.on_eq_rendered)
         self._eq_workers = [w for w in self._eq_workers if w.isRunning()] + [worker]
         self.eq_worker = worker
@@ -14628,12 +15377,14 @@ class OxygenMusic(QMainWindow):
             self.set_eq_status("Audio DSP could not be applied (is ffmpeg installed?)")
             return
         self.swap_source(path, path)
-        if SETTINGS.get("atmos_on") and SETTINGS.get("eq_on"):
-            self.set_eq_status("Dolby Atmos Spatial + Equalizer active")
-        elif SETTINGS.get("atmos_on"):
-            self.set_eq_status("Dolby Atmos Spatial Audio active")
-        else:
-            self.set_eq_status("Equalizer active")
+        parts = []
+        if SETTINGS.get("ai_enhance"):
+            parts.append("AI Audio Enhance")
+        if SETTINGS.get("atmos_on"):
+            parts.append("Dolby Atmos Spatial")
+        if SETTINGS.get("eq_on"):
+            parts.append("Equalizer")
+        self.set_eq_status((" + ".join(parts) + " active") if parts else "Audio active")
 
     def swap_source(self, target: str, processed_file: str):
         """Load `target` into the player at the same position, keeping play/pause state."""
@@ -15211,7 +15962,7 @@ class OxygenMusic(QMainWindow):
             if entry.get("url") or entry.get("direct_url"):
                 key = entry.get("url") or entry.get("direct_url") or self.current_source
                 new = not is_stream_liked(key)
-                set_stream_liked(key, entry.get("title") or self.current_title, new)
+                set_stream_liked(key, entry.get("title") or self.current_title, new, meta=entry)
                 entry["starred"] = new
                 self._sync_heart_ui(new, animate=True)
                 self.toast("Added to Liked Songs" if new else "Removed from Liked Songs", 1600)
@@ -15242,7 +15993,7 @@ class OxygenMusic(QMainWindow):
         elif self.playback_mode in ("stream", "discover") and self.current_source:
             key = self._stream_page_url or self.current_source
             new = not is_stream_liked(key)
-            set_stream_liked(key, self.current_title, new)
+            set_stream_liked(key, self.current_title, new, meta={"title": self.current_title, "artist": self.current_sub, "url": key})
             self._sync_heart_ui(new, animate=True)
             self.toast("Added to Liked Songs" if new else "Removed from Liked Songs", 1600)
         else:
@@ -15310,7 +16061,7 @@ class OxygenMusic(QMainWindow):
 
     def select_nav_row(self, key):
         self.nav.blockSignals(True)
-        nav_key = "now" if key == "now" else "home"
+        nav_key = "now" if key == "now" else ("search" if key == "search" else "home")
         row = next((i for i in range(self.nav.count()) if self.nav.item(i).data(Qt.ItemDataRole.UserRole) == nav_key), -1)
         self.nav.setCurrentRow(row)
         self.nav.blockSignals(False)
@@ -15326,6 +16077,9 @@ class OxygenMusic(QMainWindow):
         if key != "now" and getattr(self, "_is_video_fullscreen", False):
             self._pre_fs_nav = None
             self._set_video_fullscreen(False)
+        # Normalize Search payload when triggered from sidebar "Search" row so last query is preserved
+        if key == "search" and payload is None and getattr(self, "_last_search_q", ""):
+            payload = {"q": self._last_search_q, "source": getattr(self.page_search, "_active_src", "all")}
         if push and self.current_nav and self.current_nav != (key, payload):
             self.history.append(self.current_nav)
             self.history = self.history[-40:]
@@ -15348,6 +16102,14 @@ class OxygenMusic(QMainWindow):
         if key == "search":
             self.topbar.show()
             self._sync_playbar_visibility()
+            pg = self.page_search
+            req_q = (payload or {}).get("q", "").strip()
+            req_src = (payload or {}).get("source", "all") or "all"
+            has_cached = bool(pg.table.count() or pg.offline_table.count() or pg.grid_albums.count() or pg.grid_artists.count())
+            # Preserve existing search results when returning from Now Playing or clicking Search in sidebar
+            if has_cached and req_q and req_q == getattr(self, "_last_search_q", "") and req_src == getattr(pg, "_active_src", "all"):
+                self.pages.setCurrentWidget(pg)
+                return
             self.open_search(payload)
             return
         if key == "collection":
@@ -15456,7 +16218,7 @@ class OxygenMusic(QMainWindow):
         try:
             conn = sqlite3.connect(DB_PATH, timeout=5)
             rows = conn.cursor().execute(
-                "SELECT title, filepath, COALESCE(liked, 0) FROM songs ORDER BY id DESC LIMIT 40"
+                "SELECT title, filepath, COALESCE(liked, 0) FROM songs ORDER BY id DESC LIMIT 300"
             ).fetchall()
             conn.close()
             for idx, (raw_t, fp, liked) in enumerate(rows):
@@ -15486,6 +16248,10 @@ class OxygenMusic(QMainWindow):
                     "duration": 0,
                     "local_path": fp,
                     "raw_title": raw_t,
+                    "cover": cov or art_url or f"local://{fp}",
+                    "local_cover": cov,
+                    "starred": bool(liked),
+                    "source": "offline",
                     "track": idx + 1,
                 })
                 if len(entries) < limit:
@@ -15739,9 +16505,17 @@ class OxygenMusic(QMainWindow):
             w.start()
             return
 
-        _picks, off_songs, _arts = self._offline_home_entries(200)
         if kind == "liked":
-            off_songs = [s for s in off_songs if is_local_track_liked(s.get("local_path", ""))] or off_songs
+            liked_songs = self.collect_all_liked_songs()
+            pg.show_songs(kind, entry, liked_songs)
+            pg.table.mark_playing(self.current_song_id())
+            if not liked_songs:
+                pg.status.setText("No liked songs yet — tap the ♥ button on any song to save it here.")
+            elif auto_play:
+                self._play_detail_row(0)
+            return
+
+        _picks, off_songs, _arts = self._offline_home_entries(200)
         pg.show_songs(kind, entry, off_songs)
         pg.table.mark_playing(self.current_song_id())
         if not off_songs:
@@ -15810,6 +16584,44 @@ class OxygenMusic(QMainWindow):
             self.page_detail.set_cover(pm)
             self.page_detail.set_tint(dominant_color(pm))
 
+    def collect_all_liked_songs(self, server_songs: list = None) -> list[dict]:
+        """Unified Liked Songs list combining Offline library likes, Online stream likes & Server favorites."""
+        out = []
+        seen_fp = set()
+        seen_url = set()
+        seen_name = set()
+
+        def _add(item: dict):
+            if not isinstance(item, dict):
+                return
+            fp = str(item.get("local_path") or "").strip()
+            u = str(item.get("url") or item.get("direct_url") or "").strip()
+            nm_k = (str(item.get("title") or "").strip().lower(), str(item.get("artist") or "").strip().lower()[:18])
+            if fp and fp in seen_fp:
+                return
+            if u and u in seen_url:
+                return
+            if nm_k[0] and nm_k in seen_name:
+                return
+            if fp:
+                seen_fp.add(fp)
+            if u:
+                seen_url.add(u)
+            if nm_k[0]:
+                seen_name.add(nm_k)
+            cp = dict(item)
+            cp["starred"] = True
+            cp["track"] = len(out) + 1
+            out.append(cp)
+
+        for it in list_liked_local_songs():
+            _add(it)
+        for it in list_liked_streams():
+            _add(it)
+        for it in (server_songs or []):
+            _add(it)
+        return out
+
     def _detail_loaded(self, token, kind, entry, res):
         if token != self._detail_token:
             return
@@ -15822,13 +16634,26 @@ class OxygenMusic(QMainWindow):
             self.request_cover(merged["cover"], 400, lambda pm, t=token: self._detail_cover(t, pm))
         if kind == "artist":
             pg.show_artist(merged, items)
+        elif kind == "liked" or "liked" in (merged.get("name") or "").lower():
+            all_liked = self.collect_all_liked_songs(items)
+            pg.show_songs(kind, merged, all_liked)
+            if not all_liked:
+                pg.status.setText("No liked songs yet — tap the ♥ button on any song to add it here.")
+            pg.table.mark_playing(self.current_song_id())
         else:
             pg.show_songs(kind, merged, items)
             pg.table.mark_playing(self.current_song_id())
 
     def _detail_failed(self, token, msg):
-        if token == self._detail_token:
-            self.page_detail.status.setText(msg)
+        if token != self._detail_token:
+            return
+        pg = self.page_detail
+        if pg.kind == "liked" or "liked" in (pg.entry.get("name") or "").lower():
+            all_liked = self.collect_all_liked_songs()
+            pg.show_songs(pg.kind, pg.entry, all_liked)
+            pg.status.setText("" if all_liked else "No liked songs yet — tap the ♥ button on any song to add it here.")
+            return
+        pg.status.setText(msg)
 
     def detail_play(self, shuffle=False, enqueue=False):
         pg = self.page_detail
@@ -15865,7 +16690,7 @@ class OxygenMusic(QMainWindow):
         self.pages.setCurrentWidget(pg)
         if not q:
             pg.reset("")
-            pg.status.setText("Search offline songs, cloud server, or Official songs on YouTube Music, SoundCloud & FLAC.")
+            pg.status.setText("Search offline songs, cloud server, or Official 320k Studio Audio, SoundCloud & FLAC.")
             pg.search_input.setFocus()
             return
         self._search_token += 1
@@ -16052,16 +16877,13 @@ class OxygenMusic(QMainWindow):
             if self.client:
                 self.navigate("liked", entry)
             else:
-                _picks, off_songs, _arts = self._offline_home_entries(200)
-                liked = [s for s in off_songs if is_local_track_liked(s.get("local_path", ""))]
-                songs = liked or off_songs
+                songs = self.collect_all_liked_songs()
                 if not songs:
-                    self.toast("Like or download a song first!", 1800)
-                    return
+                    self.toast("No liked songs yet — tap ♥ on any song!", 1800)
                 self.navigate("collection", {
                     "kind": "liked",
                     "name": "Liked Songs",
-                    "subtitle": f"{len(songs)} Liked & Offline Tracks",
+                    "subtitle": f"{len(songs)} Liked Tracks",
                     "songs": songs,
                     "cover": entry.get("cover", ""),
                 })
@@ -16088,13 +16910,11 @@ class OxygenMusic(QMainWindow):
             if self.client:
                 self.fetch_songs_for(entry, "liked", lambda songs: self.play_songs(songs, 0))
             else:
-                _picks, off_songs, _arts = self._offline_home_entries(40)
-                liked = [s for s in off_songs if is_local_track_liked(s.get("local_path", ""))]
-                target = liked or off_songs
-                if target:
-                    self.play_songs(target, 0)
+                songs = self.collect_all_liked_songs()
+                if songs:
+                    self.play_songs(songs, 0)
                 else:
-                    self.toast("Like or download a song first!", 1800)
+                    self.toast("No liked songs yet — tap ♥ on any song!", 1800)
             return
         if entry.get("track_data"):
             self.play_songs([dict(entry["track_data"])], 0)
@@ -16158,8 +16978,8 @@ class OxygenMusic(QMainWindow):
                 key = s0.get("url") or s0.get("direct_url")
                 liked = is_stream_liked(key)
 
-                def _tog_stream(k=key, t=s0.get("title", ""), nl=not liked):
-                    set_stream_liked(k, t, nl)
+                def _tog_stream(k=key, t=s0.get("title", ""), nl=not liked, sd=s0):
+                    set_stream_liked(k, t, nl, meta=sd)
                     self.toast("Added to Liked Songs" if nl else "Removed from Liked Songs", 1600)
 
                 menu.addAction("♡  Remove from Liked Songs" if liked else "♥  Save to Liked Songs", _tog_stream)
@@ -16189,7 +17009,7 @@ class OxygenMusic(QMainWindow):
         elif kind == "playlist":
             fn = lambda: c.playlist(entry["id"])[1]
         elif kind == "liked":
-            fn = lambda: c.favorites()
+            fn = lambda: self.collect_all_liked_songs(c.favorites())
         else:
             def fn():
                 out = []
@@ -17507,6 +18327,276 @@ class OxygenMusic(QMainWindow):
         self._loaded.discard("home")
         if hasattr(self, "page_home") and not self.client and self.current_nav and self.current_nav[0] == "home":
             self.load_home()
+
+    # ---- Oxygen AI Assistant & Official Alexa Integration ----
+    def _speak_reply(self, msg: str):
+        if not msg or not SETTINGS.get("assistant_tts", False):
+            return
+        eb = shutil.which("espeak-ng") or shutil.which("espeak")
+        if not eb:
+            return
+        try:
+            subprocess.Popen(
+                [eb, "-s", "168", msg[:240]],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                **_subproc_popen_kwargs(),
+            )
+        except Exception:
+            pass
+
+    def open_assistant_dialog(self, _checked=False):
+        dlg = getattr(self, "_assistant_dlg", None)
+        if dlg is not None and dlg.isVisible():
+            dlg.raise_()
+            dlg.activateWindow()
+            return
+        self._assistant_dlg = OxygenAssistantDialog(self)
+        self._assistant_dlg.show()
+
+    def open_alexa_dialog(self, _checked=False):
+        dlg = getattr(self, "_alexa_dlg", None)
+        if dlg is not None and dlg.isVisible():
+            dlg.raise_()
+            dlg.activateWindow()
+            return
+        self._alexa_dlg = AlexaSetupDialog(self)
+        self._alexa_dlg.show()
+
+    def execute_ai_command(self, text: str, callback=None) -> str:
+        """Parse and execute an Alexa-style song or playback command on OxygenMusic."""
+        raw = str(text or "").strip()
+        ql = raw.lower()
+
+        def _done(msg: str) -> str:
+            self._speak_reply(msg)
+            self.toast(msg, 2200)
+            return msg
+
+        if not ql:
+            return _done("Say or type a command such as 'play Aasa Kooda'.")
+
+        if any(k in ql for k in ("open alexa", "alexa setup", "alexa skill", "connect alexa")):
+            self.open_alexa_dialog()
+            return _done("Opening Official Amazon Alexa Skill setup.")
+
+        if ql in ("what song is playing", "what's playing", "current song", "song info"):
+            t = self.current_title if self.current_title and self.current_title != "No track loaded" else ""
+            if not t:
+                return _done("Nothing is currently playing.")
+            art = f" by {self.current_sub}" if self.current_sub else ""
+            return _done(f"Now playing {t}{art}.")
+
+        if any(k in ql for k in ("pause", "stop music", "stop song")) or ql == "stop":
+            self.player.pause()
+            return _done("Playback paused.")
+
+        if ql in ("resume", "unpause", "continue", "play") or "resume music" in ql:
+            self.toggle_playback() if self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState else None
+            return _done("Resuming playback.")
+
+        if any(k in ql for k in ("next song", "skip song", "next track")) or ql in ("next", "skip"):
+            self.play_next()
+            return _done("Skipped to the next song.")
+
+        if any(k in ql for k in ("previous song", "prev song", "previous track")) or ql in ("previous", "prev"):
+            self.play_previous()
+            return _done("Playing the previous song.")
+
+        if "shuffle on" in ql or ql == "shuffle":
+            if not SETTINGS["shuffle"]:
+                self.toggle_shuffle()
+            return _done("Shuffle enabled.")
+        if "shuffle off" in ql:
+            if SETTINGS["shuffle"]:
+                self.toggle_shuffle()
+            return _done("Shuffle turned off.")
+
+        if "repeat one" in ql or "loop song" in ql:
+            SETTINGS["repeat"] = "all"
+            self.cycle_repeat()
+            return _done("Repeat one enabled.")
+        if "repeat all" in ql or "loop all" in ql:
+            SETTINGS["repeat"] = "off"
+            self.cycle_repeat()
+            return _done("Repeat all enabled.")
+        if "repeat off" in ql:
+            SETTINGS["repeat"] = "one"
+            self.cycle_repeat()
+            return _done("Repeat turned off.")
+
+        # Volume control
+        m_vol = re.search(r"volume(?:\s+to)?\s+(\d{1,3})", ql)
+        if m_vol:
+            v = max(0, min(100, int(m_vol.group(1))))
+            self.vol_slider.setValue(v)
+            return _done(f"Volume set to {v}%.")
+        if "volume up" in ql or "louder" in ql:
+            v = min(100, self.vol_slider.value() + 15)
+            self.vol_slider.setValue(v)
+            return _done(f"Volume increased to {v}%.")
+        if "volume down" in ql or "quieter" in ql:
+            v = max(0, self.vol_slider.value() - 15)
+            self.vol_slider.setValue(v)
+            return _done(f"Volume lowered to {v}%.")
+        if "mute" in ql and "unmute" not in ql:
+            self.vol_slider.setValue(0)
+            return _done("Muted audio.")
+        if "unmute" in ql:
+            if self.vol_slider.value() == 0:
+                self.vol_slider.setValue(75)
+            return _done("Unmuted audio.")
+
+        # Seek controls
+        m_seek = re.search(r"(?:seek|jump|go)(?:\s+to)?\s+(\d+):(\d{2})", ql)
+        if m_seek:
+            ms = (int(m_seek.group(1)) * 60 + int(m_seek.group(2))) * 1000
+            self.seek_to(ms)
+            return _done(f"Jumped to {m_seek.group(1)}:{m_seek.group(2)}.")
+        m_fwd = re.search(r"(?:forward|ahead|skip)\s+(\d+)\s*(?:sec|secs|second|seconds|s)?", ql)
+        if m_fwd and "song" not in ql:
+            sec = int(m_fwd.group(1))
+            self.seek_to(max(0, int(self.player.position()) + sec * 1000))
+            return _done(f"Skipped forward {sec} seconds.")
+        m_rwd = re.search(r"(?:rewind|back)\s+(\d+)\s*(?:sec|secs|second|seconds|s)?", ql)
+        if m_rwd and "song" not in ql:
+            sec = int(m_rwd.group(1))
+            self.seek_to(max(0, int(self.player.position()) - sec * 1000))
+            return _done(f"Rewound {sec} seconds.")
+
+        # AI Enhancement commands
+        if "ai" in ql and any(k in ql for k in ("off", "disable", "turn off")):
+            self.set_ai_enhance_enabled(False)
+            return _done("AI Audio Enhancement turned off.")
+        if "ai " in ql or "enhance" in ql or "master" in ql:
+            for k in ("vocal", "bass", "hires", "studio"):
+                if k in ql or (k == "hires" and "hi-res" in ql):
+                    self.set_ai_enhance_profile(k)
+                    return _done(f"AI Audio Enhancement switched to {k.title()} profile.")
+            if any(k in ql for k in ("turn on", "enable", "ai enhance", "enhance audio")):
+                self.set_ai_enhance_enabled(True)
+                return _done("AI Audio Enhancement enabled.")
+
+        # Dolby Atmos commands
+        if "atmos" in ql:
+            if any(k in ql for k in ("off", "disable")):
+                self.set_atmos_enabled(False)
+                return _done("Dolby Atmos turned off.")
+            for k in ("headphone", "cinema", "live", "music"):
+                if k in ql:
+                    self.set_atmos_profile(k)
+                    return _done(f"Dolby Atmos switched to {k.title()} spatial profile.")
+            self.set_atmos_enabled(True)
+            return _done("Dolby Atmos Spatial Audio enabled.")
+
+        # Vibe / Sleep Timer / Seek / Download / Like / Views
+        if "slowed" in ql:
+            rvb = "reverb" in ql
+            self.set_vibe_mode(0.85, rvb, "Late Night" if rvb else None, "Slowed + Reverb" if rvb else "Slowed")
+            return _done("Slowed mode activated.")
+        if "sped up" in ql or "nightcore" in ql:
+            self.set_vibe_mode(1.16, False, None, "Sped Up")
+            return _done("Sped up mode activated.")
+        if "normal speed" in ql:
+            self.set_vibe_mode(1.0, False, "Flat", "Normal")
+            return _done("Reset speed and vibe to normal.")
+
+        m_sleep = re.search(r"sleep(?:\s+timer)?\s+(?:for\s+)?(\d+)\s*(?:min|minute|minutes)?", ql)
+        if m_sleep:
+            mins = max(1, min(240, int(m_sleep.group(1))))
+            self.set_sleep_timer("minutes", mins)
+            return _done(f"Sleep timer set for {mins} minutes.")
+
+        if "like" in ql and "liked" not in ql and "unlike" not in ql and "dislike" not in ql:
+            self.toggle_like()
+            return _done("Updated liked status.")
+        if "unlike" in ql or "remove like" in ql:
+            self.toggle_like()
+            return _done("Updated liked status.")
+
+        if "download" in ql:
+            i = self.queue_index()
+            if self.playback_mode == "queue" and 0 <= i < len(self.queue) and (self.queue[i].get("url") or self.queue[i].get("direct_url")):
+                tr = self.queue[i]
+                fmt = "flac" if "flac" in ql else ("m4a" if "m4a" in ql else "mp3_320")
+                self.download_track_from_url(
+                    tr.get("url") or tr.get("direct_url"), dl_format=fmt,
+                    custom_title=f"{tr.get('artist', '')} - {tr.get('title', 'Track')}".strip(" -"),
+                    cover_url=tr.get("cover") or "", direct_url=tr.get("direct_url") or "",
+                )
+                return _done(f"Downloading {tr.get('title', 'song')} as {fmt.upper().replace('_', ' ')}.")
+            return _done("Play an online official song first to download it.")
+
+        if "open queue" in ql or "show queue" in ql:
+            if not self.queue_panel.is_open():
+                self.toggle_queue()
+            return _done("Opened your playback queue.")
+        if "show lyrics" in ql or "open now playing" in ql:
+            self.navigate("now")
+            return _done("Opened Now Playing & Lyrics.")
+        if "go home" in ql or "open home" in ql:
+            self.navigate("home")
+            return _done("Switched to Home.")
+
+        # Liked Songs / Offline Library playback
+        if any(k in ql for k in ("play liked", "my liked", "liked songs", "favorites", "favourite")):
+            songs = self.collect_all_liked_songs()
+            if songs:
+                self.play_songs(songs, 0)
+                return _done(f"Playing {len(songs)} liked songs starting with {songs[0]['title']}.")
+            return _done("You have no liked songs saved yet.")
+
+        if any(k in ql for k in ("offline mix", "play offline", "my offline", "my library", "downloaded songs")):
+            self.play_offline_mix()
+            return _done("Playing your offline library mix.")
+
+        # Search query without autoplay
+        if ql.startswith("search "):
+            q = raw[7:].strip()
+            if q:
+                self.navigate("search", {"q": q, "source": "all"})
+                return _done(f"Showing search results for {q}.")
+
+        # Play / Queue / Play Next natural-language music search
+        enqueue_only = False
+        next_up = False
+        query = raw
+        m_next = re.match(r"^(?:play\s+next|queue\s+next)\s+(.+)$", ql)
+        m_add = re.match(r"^(?:add|queue)\s+(.+?)(?:\s+to\s+queue)?$", ql)
+        m_play = re.match(r"^(?:play|stream|put\s+on|listen\s+to)\s+(?:song\s+|track\s+)?(.+)$", ql)
+        if m_next:
+            enqueue_only = True
+            next_up = True
+            query = raw[len(raw) - len(m_next.group(1)):].strip()
+        elif m_add:
+            enqueue_only = True
+            query = re.sub(r"\s+to\s+queue$", "", m_add.group(1), flags=re.I).strip()
+        elif m_play:
+            query = raw[len(raw) - len(m_play.group(1)):].strip()
+
+        if query:
+            w = DiscoverSearchWorker(query, source="official", limit=20)
+
+            def _on_found(ok, res, err, q=query, enq=enqueue_only, nxt=next_up):
+                if ok and res:
+                    if enq:
+                        self.add_to_queue([res[0]], next_up=nxt)
+                        msg = f"Queued {res[0]['title']} by {res[0]['artist']}" + (" to play next." if nxt else ".")
+                    else:
+                        self.play_songs(res[:15], 0)
+                        msg = f"Playing {res[0]['title']} by {res[0]['artist']}."
+                else:
+                    msg = f"Could not find {q}: {err or 'no matches'}"
+                self._speak_reply(msg)
+                self.toast(msg, 2200)
+                if callback is not None:
+                    callback(msg)
+
+            w.results_signal.connect(_on_found)
+            self._keep_worker(w)
+            w.start()
+            return f"Searching official studio tracks for '{query}'..."
+
+        return _done("Try saying 'play Aasa Kooda', 'add Believer to queue', 'turn on AI enhance', or 'enable Dolby Atmos'.")
 
     def filter_library(self, text: str):
         for i in range(self.track_list.count()):
