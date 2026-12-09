@@ -144,7 +144,7 @@ UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "2.9.1"
+APP_VERSION = "2.9.2"
 GITHUB_REPO = "GODDark10251/OxygenMusic"
 
 
@@ -190,7 +190,7 @@ DEFAULT_SETTINGS = {
     "bg_video_offset": 0,
     "show_center_cover": True,     # album cover in the middle of the visualizer
     "dot_cursor": True,            # clean Liquid Glass crystal pointer & hover lens (no glow)
-    "liquid_glass_mouse": True,    # frosted click ripples across Liquid Glass options
+    "liquid_glass_mouse": False,   # legacy key kept disabled (click ripple glow removed in v2.9.2)
     "viz_style": "aurora",         # aurora / wave / peaks / bars / dots
     "viz_color": "sync",           # sync / accent / rainbow / mono
     "viz_gain": 1.0,
@@ -995,9 +995,6 @@ class MprisBridge(QObject):
 # APPLE REALISTIC LIQUID GLASS PAINTER
 # -------------------------------------------------------------------------
 GLASS_PHASE = 0.0                    # advanced by a timer in the main window -> animates the light
-GLASS_LIGHT = [0.0, 0.0, False]      # eased cursor position (global px) + whether it is valid yet
-GLASS_RIPPLES = []                   # [x_global, y_global, t_start] for the rings you press out
-RIPPLE_LIFE = 0.58
 GLASS_LOW_DETAIL = [False]          # True while a panel is being dragged / animated: cheap drawing keeps it fluid
 _NOISE_PIXMAP = None
 _MOTTLE_PIXMAP = None
@@ -1111,18 +1108,8 @@ def draw_sf_icon(painter: QPainter, kind: str, center: QPointF, size: float, col
     painter.restore()
 
 def glass_fx_for(widget):
-    """Return cursor local coords & active press ripples for optical mouse-tracking Liquid Glass."""
-    if widget is None or GLASS_LOW_DETAIL[0]:
-        return None
-    if SETTINGS.get("glass_fx", "full") == "off" or not SETTINGS.get("liquid_glass_mouse", True):
-        return None
-    if not GLASS_LIGHT[2]:
-        return None
-    try:
-        lp = widget.mapFromGlobal(QPoint(int(round(GLASS_LIGHT[0])), int(round(GLASS_LIGHT[1]))))
-        return (float(lp.x()), float(lp.y()), list(GLASS_RIPPLES), widget)
-    except Exception:
-        return None
+    """Per-widget local hover/press state drives highlights without laggy global click glow."""
+    return None
 
 def _glass_noise_pixmap() -> QPixmap:
     """Subtle frosted ColorOS 17 micro-grain texture tiled inside glass panes."""
@@ -1194,7 +1181,7 @@ def draw_glass_bevel_rim(painter: QPainter, rect: QRectF, radius: float, is_dark
 
 def draw_liquid_glass_lens_fx(painter: QPainter, rect: QRectF, radius: float, is_dark: bool = True,
                               fx=None, hover: float = 0.0, press: float = 0.0, tint: QColor = None):
-    """Draw optical Liquid Glass top meniscus, mouse-tracking crystal lens dome & click ripples inside a rounded pill/card."""
+    """Draw optical Liquid Glass top meniscus and subtle bottom caustic bounce inside a rounded pill/card."""
     if rect.width() < 6.0 or rect.height() < 6.0 or GLASS_LOW_DETAIL[0]:
         return
     r = max(1.0, min(float(radius), min(rect.width(), rect.height()) * 0.5))
@@ -1219,27 +1206,6 @@ def draw_liquid_glass_lens_fx(painter: QPainter, rect: QRectF, radius: float, is
     bounce.setColorAt(0.0, QColor(bc.red(), bc.green(), bc.blue(), 0))
     bounce.setColorAt(1.0, QColor(bc.red(), bc.green(), bc.blue(), int((18 + 20 * hover) if is_dark else (32 + 24 * hover))))
     painter.fillRect(QRectF(rect.left(), rect.bottom() - bot_h, rect.width(), bot_h), QBrush(bounce))
-
-    # Crisp frosted ripple wave when clicking inside an option (no cursor glow blob)
-    if fx is not None:
-        ripples, widget = fx[2], fx[3]
-        if ripples and widget is not None:
-            now = time.monotonic()
-            for gx, gy, t0 in ripples:
-                age = now - t0
-                if 0.0 <= age < RIPPLE_LIFE:
-                    rp = widget.mapFromGlobal(QPoint(int(round(gx)), int(round(gy))))
-                    rx, ry = float(rp.x()), float(rp.y())
-                    if rect.adjusted(-36.0, -36.0, 36.0, 36.0).contains(QPointF(rx, ry)):
-                        frac = age / RIPPLE_LIFE
-                        rr = 14.0 + frac * max(56.0, max(rect.width(), rect.height()) * 0.72)
-                        fade = (1.0 - frac) ** 1.5
-                        wg = QRadialGradient(QPointF(rx, ry), rr)
-                        wg.setColorAt(0.0, QColor(255, 255, 255, 0))
-                        wg.setColorAt(0.62, QColor(215, 240, 255, int(42 * fade)))
-                        wg.setColorAt(0.84, QColor(255, 255, 255, int(74 * fade)))
-                        wg.setColorAt(1.0, QColor(255, 255, 255, 0))
-                        painter.fillRect(rect, QBrush(wg))
     painter.restore()
 
 
@@ -2166,54 +2132,6 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
     _DOT_CURSORS[key] = cur
     return cur
 
-
-class _LiquidGlassEventFilter(QObject):
-    """Global mouse-tracking optical highlighter + click ripple dispatcher for all Liquid Glass options."""
-    def __init__(self, win=None):
-        super().__init__(win)
-        self.win = win
-        self._hover_w = None
-
-    def last_widget(self):
-        return self._hover_w
-
-    def _repaint_widget_cleanly(self, w):
-        if w is None:
-            return
-        try:
-            w.update()
-            par = w.parentWidget()
-            if par is not None and isinstance(par, (QAbstractItemView, GlassComboBox, FrostedGlassFrame, SettingsGlassCard)):
-                par.update()
-        except RuntimeError:
-            if self._hover_w is w:
-                self._hover_w = None
-
-    def eventFilter(self, obj, event):
-        et = event.type()
-        if et in (QEvent.Type.MouseMove, QEvent.Type.HoverMove, QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease):
-            if SETTINGS.get("glass_fx", "full") != "off" and SETTINGS.get("liquid_glass_mouse", True):
-                gp = QCursor.pos()
-                GLASS_LIGHT[0] = float(gp.x())
-                GLASS_LIGHT[1] = float(gp.y())
-                GLASS_LIGHT[2] = True
-                w = obj if (hasattr(obj, "isWidgetType") and obj.isWidgetType()) else QApplication.widgetAt(gp)
-                if et == QEvent.Type.MouseButtonPress and getattr(event, "button", lambda: None)() == Qt.MouseButton.LeftButton:
-                    now = time.monotonic()
-                    GLASS_RIPPLES[:] = [rp for rp in GLASS_RIPPLES if (now - rp[2]) < RIPPLE_LIFE][-5:]
-                    GLASS_RIPPLES.append([float(gp.x()), float(gp.y()), now])
-                if w is not self._hover_w:
-                    prev = self._hover_w
-                    self._hover_w = w
-                    self._repaint_widget_cleanly(prev)
-                    self._repaint_widget_cleanly(w)
-                elif GLASS_RIPPLES or et == QEvent.Type.MouseButtonPress:
-                    self._repaint_widget_cleanly(w)
-        elif et == QEvent.Type.Leave:
-            if obj is self._hover_w:
-                self._repaint_widget_cleanly(obj)
-                self._hover_w = None
-        return False
 
 def _read_local_cover_image(source: str = "", image_url: str = "") -> QImage:
     """Shared local sidecar / folder / ffmpeg embedded cover extractor (no duplication)."""
@@ -7466,14 +7384,6 @@ class CustomizeDialog(LiquidGlassDialog):
         self.sw_dot.toggled.connect(lambda c: (self.set_setting("dot_cursor", bool(c)), self.win.update_dot_cursor(force=True)))
         fx_card.add_row("Liquid Glass Crystal Cursor", "Clean frosted glass arrow & clear optical lens pointer (no glow)", self.sw_dot)
 
-        self.sw_lg_mouse = LiquidToggleSwitch(bool(SETTINGS.get("liquid_glass_mouse", True)))
-        self.sw_lg_mouse.toggled.connect(lambda c: (
-            self.set_setting("liquid_glass_mouse", bool(c)),
-            self.win.restyle_all(),
-            self.restyle(),
-        ))
-        fx_card.add_row("Liquid Glass Click Ripples", "Subtle frosted ripple wave when clicking Liquid Glass controls", self.sw_lg_mouse)
-
         self.combo_fx = GlassComboBox()
         for label, key in (("Full 60/120 Hz Glass", "full"),
                            ("Balanced (30 fps)", "balanced"),
@@ -8934,11 +8844,6 @@ class LiquidGlassToolbar(QFrame):
                     self._glass_cache = render_liquid_glass_refraction(w, h, rad, dark, bd_rgb, uv)
                     self._glass_key = gkey
                 p.drawPixmap(0, 0, self._glass_cache)
-                fx = glass_fx_for(self)
-                if fx is not None:
-                    r_fx = QRectF(1.0, 1.0, float(w) - 2.0, float(h) - 2.0)
-                    draw_liquid_glass_lens_fx(p, r_fx, rad, is_dark=dark, fx=fx, hover=0.35)
-                    draw_glass_bevel_rim(p, r_fx, rad, is_dark=dark, width=1.6, fx=fx, chromatic=0.0)
                 return
 
         r = QRectF(1.0, 1.0, float(w) - 2.0, float(h) - 2.0)
@@ -12862,13 +12767,6 @@ class FrostedGlassFrame(QFrame):
                     )
                     self._glass_key = gkey
                 QPainter(self).drawPixmap(0, 0, self._glass_cache)
-                fx = glass_fx_for(self)
-                if fx is not None:
-                    r_fx = QRectF(0.0, 0.0, float(w), float(h))
-                    rad_fx = self.radius if self.radius > 0.0 else 30.0
-                    gp_fx = QPainter(self)
-                    draw_liquid_glass_lens_fx(gp_fx, r_fx, rad_fx, is_dark=self.is_dark, fx=fx, hover=0.3)
-                    draw_glass_bevel_rim(gp_fx, r_fx, rad_fx, is_dark=self.is_dark, width=1.55, fx=fx, chromatic=0.0)
                 return
 
         gkey = (w, h, float(self.radius), bool(self.is_dark))
@@ -12881,13 +12779,6 @@ class FrostedGlassFrame(QFrame):
             self._glass_cache = pm
             self._glass_key = gkey
         QPainter(self).drawPixmap(0, 0, self._glass_cache)
-        fx = glass_fx_for(self)
-        if fx is not None:
-            r_fx = QRectF(0.0, 0.0, float(w), float(h))
-            rad_fx = self.radius if self.radius > 0.0 else 30.0
-            gp_fx = QPainter(self)
-            draw_liquid_glass_lens_fx(gp_fx, r_fx, rad_fx, is_dark=self.is_dark, fx=fx, hover=0.3)
-            draw_glass_bevel_rim(gp_fx, r_fx, rad_fx, is_dark=self.is_dark, width=1.55, fx=fx, chromatic=0.0)
 
 # -------------------------------------------------------------------------
 # FLOATING LIQUID GLASS OVERLAY SEARCH WIDGET
@@ -14415,10 +14306,6 @@ class OxygenMusic(QMainWindow):
             self.stage._live_pos_fn = self.player.position
         self.init_bg_video()
         self.init_dot_cursor()
-        self._lg_filter = _LiquidGlassEventFilter(self)
-        app_inst = QApplication.instance()
-        if app_inst is not None:
-            app_inst.installEventFilter(self._lg_filter)
         self.init_tray()
         self.init_mpris()
         self.connect_signals()
@@ -15416,13 +15303,6 @@ class OxygenMusic(QMainWindow):
 
     def tick_glass(self):
         now = time.monotonic()
-        if GLASS_RIPPLES:
-            GLASS_RIPPLES[:] = [rp for rp in GLASS_RIPPLES if (now - rp[2]) < RIPPLE_LIFE]
-            hw = self._lg_filter.last_widget() if hasattr(self, "_lg_filter") else None
-            if hw is not None:
-                self._lg_filter._repaint_widget_cleanly(hw)
-        if SETTINGS.get("glass_fx", "full") == "off" or not SETTINGS.get("liquid_glass_mouse", True):
-            GLASS_LIGHT[2] = False
         dt = max(0.01, min(0.15, now - getattr(self, "_glass_last", now)))
         self._glass_last = now
         if self.isVisible() and not self.isMinimized() and SETTINGS.get("glass_fx", "full") != "off":
@@ -15636,8 +15516,6 @@ class OxygenMusic(QMainWindow):
     def apply_backdrop_animation(self):
         # Strictly cached static backdrop between track changes -> zero full-window compositing lag at 120 Hz
         self.glass_timer.stop()
-        GLASS_LIGHT[2] = False
-        GLASS_RIPPLES.clear()
         self.backdrop._cache_key = None
         self.backdrop.update()
 
@@ -18364,10 +18242,6 @@ class OxygenMusic(QMainWindow):
 
     def update_dot_cursor(self, force=False):
         cur_pos = QCursor.pos()
-        if SETTINGS.get("glass_fx", "full") != "off" and SETTINGS.get("liquid_glass_mouse", True):
-            GLASS_LIGHT[0] = float(cur_pos.x())
-            GLASS_LIGHT[1] = float(cur_pos.y())
-            GLASS_LIGHT[2] = True
         if not SETTINGS.get("dot_cursor", True):
             if self._dot_active:
                 QApplication.restoreOverrideCursor()
