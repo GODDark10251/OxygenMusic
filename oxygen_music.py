@@ -144,7 +144,7 @@ UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "2.8.0"
+APP_VERSION = "2.9.0"
 GITHUB_REPO = "GODDark10251/OxygenMusic"
 
 
@@ -189,7 +189,8 @@ DEFAULT_SETTINGS = {
     "bg_dim": 62,
     "bg_video_offset": 0,
     "show_center_cover": True,     # album cover in the middle of the visualizer
-    "dot_cursor": True,            # glowing accent-colored dot as the mouse pointer
+    "dot_cursor": True,            # optical Liquid Glass crystal lens & velocity cursor
+    "liquid_glass_mouse": True,    # live mouse-tracking optical lens & prismatic edge dispersion across all options
     "viz_style": "aurora",         # aurora / wave / peaks / bars / dots
     "viz_color": "sync",           # sync / accent / rainbow / mono
     "viz_gain": 1.0,
@@ -996,7 +997,7 @@ class MprisBridge(QObject):
 GLASS_PHASE = 0.0                    # advanced by a timer in the main window -> animates the light
 GLASS_LIGHT = [0.0, 0.0, False]      # eased cursor position (global px) + whether it is valid yet
 GLASS_RIPPLES = []                   # [x_global, y_global, t_start] for the rings you press out
-RIPPLE_LIFE = 1.0
+RIPPLE_LIFE = 0.58
 GLASS_LOW_DETAIL = [False]          # True while a panel is being dragged / animated: cheap drawing keeps it fluid
 _NOISE_PIXMAP = None
 _MOTTLE_PIXMAP = None
@@ -1110,8 +1111,18 @@ def draw_sf_icon(painter: QPainter, kind: str, center: QPointF, size: float, col
     painter.restore()
 
 def glass_fx_for(widget):
-    """Static Liquid Glass (no mouse-tracking light glow)."""
-    return None
+    """Return cursor local coords & active press ripples for optical mouse-tracking Liquid Glass."""
+    if widget is None or GLASS_LOW_DETAIL[0]:
+        return None
+    if SETTINGS.get("glass_fx", "full") == "off" or not SETTINGS.get("liquid_glass_mouse", True):
+        return None
+    if not GLASS_LIGHT[2]:
+        return None
+    try:
+        lp = widget.mapFromGlobal(QPoint(int(round(GLASS_LIGHT[0])), int(round(GLASS_LIGHT[1]))))
+        return (float(lp.x()), float(lp.y()), list(GLASS_RIPPLES), widget)
+    except Exception:
+        return None
 
 def _glass_noise_pixmap() -> QPixmap:
     """Subtle frosted ColorOS 17 micro-grain texture tiled inside glass panes."""
@@ -1133,8 +1144,9 @@ def _glass_noise_pixmap() -> QPixmap:
 
 
 def draw_glass_bevel_rim(painter: QPainter, rect: QRectF, radius: float, is_dark: bool = True,
-                         width: float = 1.6, alpha_mul: float = 1.0, tint: QColor = None):
-    """Draw a sleek directional iOS 27 optical Liquid Glass curved catchlight rim (zero boxy wireframes)."""
+                         width: float = 1.6, alpha_mul: float = 1.0, tint: QColor = None,
+                         fx=None, chromatic: float = 1.0):
+    """Draw a sleek iOS 27 optical Liquid Glass catchlight rim with chromatic dispersion & cursor flare."""
     if radius <= 0.5 or rect.width() < 6.0 or rect.height() < 6.0:
         return
     painter.save()
@@ -1144,26 +1156,122 @@ def draw_glass_bevel_rim(painter: QPainter, rect: QRectF, radius: float, is_dark
     def _c(col: QColor, a: int) -> QColor:
         return QColor(col.red(), col.green(), col.blue(), max(0, min(255, int(a * alpha_mul))))
 
+    ins = width * 0.5
+    outer_r = rect.adjusted(ins, ins, -ins, -ins)
+
+    # Prismatic edge dispersion layer (warm peach/rose -> cool cyan/violet refraction fringes)
+    if chromatic > 0.05 and SETTINGS.get("glass_fx", "full") != "off":
+        ca = min(1.35, float(chromatic))
+        disp = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        disp.setColorAt(0.0, _c(QColor(255, 206, 186), int((82 if is_dark else 110) * ca)))
+        disp.setColorAt(0.26, _c(QColor(178, 236, 255), int((64 if is_dark else 90) * ca)))
+        disp.setColorAt(0.50, _c(QColor(255, 255, 255), int(18 * ca)))
+        disp.setColorAt(0.76, _c(QColor(168, 214, 255), int((68 if is_dark else 96) * ca)))
+        disp.setColorAt(1.0, _c(QColor(255, 194, 228), int((80 if is_dark else 108) * ca)))
+        painter.setPen(QPen(QBrush(disp), width + 0.55))
+        painter.drawRoundedRect(outer_r, radius, radius)
+
     tc = tint if (tint is not None and tint.isValid()) else None
     rim = QLinearGradient(rect.topLeft(), rect.bottomRight())
     if is_dark:
-        rim.setColorAt(0.0, _c(QColor(255, 255, 255), 185))
-        rim.setColorAt(0.16, _c(tc.lighter(155) if tc else QColor(210, 234, 255), 76))
-        rim.setColorAt(0.42, _c(QColor(255, 255, 255), 14))
-        rim.setColorAt(0.66, _c(QColor(255, 255, 255), 10))
-        rim.setColorAt(0.86, _c(tc.lighter(145) if tc else QColor(190, 220, 255), 54))
-        rim.setColorAt(1.0, _c(QColor(255, 255, 255), 132))
+        rim.setColorAt(0.0, _c(QColor(255, 255, 255), 192))
+        rim.setColorAt(0.16, _c(tc.lighter(155) if tc else QColor(210, 234, 255), 82))
+        rim.setColorAt(0.42, _c(QColor(255, 255, 255), 16))
+        rim.setColorAt(0.66, _c(QColor(255, 255, 255), 12))
+        rim.setColorAt(0.86, _c(tc.lighter(145) if tc else QColor(190, 220, 255), 62))
+        rim.setColorAt(1.0, _c(QColor(255, 255, 255), 142))
     else:
         rim.setColorAt(0.0, _c(QColor(255, 255, 255), 245))
-        rim.setColorAt(0.24, _c(tc.lighter(140) if tc else QColor(242, 248, 255), 140))
-        rim.setColorAt(0.55, _c(QColor(255, 255, 255), 55))
-        rim.setColorAt(0.85, _c(QColor(220, 232, 250), 105))
-        rim.setColorAt(1.0, _c(QColor(255, 255, 255), 215))
+        rim.setColorAt(0.24, _c(tc.lighter(140) if tc else QColor(242, 248, 255), 148))
+        rim.setColorAt(0.55, _c(QColor(255, 255, 255), 60))
+        rim.setColorAt(0.85, _c(QColor(220, 232, 250), 112))
+        rim.setColorAt(1.0, _c(QColor(255, 255, 255), 220))
 
-    ins = width * 0.5
-    outer_r = rect.adjusted(ins, ins, -ins, -ins)
     painter.setPen(QPen(QBrush(rim), width))
     painter.drawRoundedRect(outer_r, radius, radius)
+
+    # Cursor-reactive specular rim catchlight that tracks mouse proximity along edges
+    if fx is not None:
+        lx, ly = float(fx[0]), float(fx[1])
+        cx = max(rect.left(), min(rect.right(), lx))
+        cy = max(rect.top(), min(rect.bottom(), ly))
+        dist = math.hypot(lx - cx, ly - cy)
+        reach = max(68.0, min(180.0, max(rect.width(), rect.height()) * 0.55))
+        if dist < reach:
+            k = (1.0 - dist / reach) ** 1.35
+            flare = QRadialGradient(QPointF(lx, ly), max(38.0, min(145.0, max(rect.width(), rect.height()) * 0.45)))
+            flare.setColorAt(0.0, _c(QColor(255, 255, 255), int(210 * k)))
+            flare.setColorAt(0.45, _c(tc.lighter(145) if tc else QColor(196, 236, 255), int(120 * k)))
+            flare.setColorAt(1.0, QColor(255, 255, 255, 0))
+            painter.setPen(QPen(QBrush(flare), width + 0.7))
+            painter.drawRoundedRect(outer_r, radius, radius)
+    painter.restore()
+
+
+def draw_liquid_glass_lens_fx(painter: QPainter, rect: QRectF, radius: float, is_dark: bool = True,
+                              fx=None, hover: float = 0.0, press: float = 0.0, tint: QColor = None):
+    """Draw optical Liquid Glass top meniscus, mouse-tracking crystal lens dome & click ripples inside a rounded pill/card."""
+    if rect.width() < 6.0 or rect.height() < 6.0 or GLASS_LOW_DETAIL[0]:
+        return
+    r = max(1.0, min(float(radius), min(rect.width(), rect.height()) * 0.5))
+    path = QPainterPath()
+    path.addRoundedRect(rect, r, r)
+    painter.save()
+    painter.setClipPath(path)
+
+    # Subtle internal meniscus highlight (top curve + subtle lower bounce)
+    top_h = max(3.0, rect.height() * 0.48)
+    meniscus = QLinearGradient(rect.topLeft(), QPointF(rect.left(), rect.top() + top_h))
+    ta = int((26 + 24 * hover) if is_dark else (86 + 38 * hover))
+    meniscus.setColorAt(0.0, QColor(255, 255, 255, ta))
+    meniscus.setColorAt(0.55, QColor(225, 240, 255, max(0, ta // 3)))
+    meniscus.setColorAt(1.0, QColor(255, 255, 255, 0))
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), top_h), QBrush(meniscus))
+
+    bot_h = max(2.5, rect.height() * 0.24)
+    bounce = QLinearGradient(QPointF(rect.left(), rect.bottom() - bot_h), rect.bottomLeft())
+    bc = tint.lighter(150) if (tint is not None and tint.isValid()) else QColor(186, 224, 255)
+    bounce.setColorAt(0.0, QColor(bc.red(), bc.green(), bc.blue(), 0))
+    bounce.setColorAt(1.0, QColor(bc.red(), bc.green(), bc.blue(), int((18 + 20 * hover) if is_dark else (32 + 24 * hover))))
+    painter.fillRect(QRectF(rect.left(), rect.bottom() - bot_h, rect.width(), bot_h), QBrush(bounce))
+
+    # Cursor-following crystal lens dome + subtle prismatic caustic ring
+    if fx is not None:
+        lx, ly, ripples, widget = fx[0], fx[1], fx[2], fx[3]
+        cx = max(rect.left(), min(rect.right(), lx))
+        cy = max(rect.top(), min(rect.bottom(), ly))
+        dist = math.hypot(lx - cx, ly - cy)
+        reach = max(64.0, min(150.0, max(rect.width(), rect.height()) * 0.45))
+        if dist < reach:
+            prox = (1.0 - dist / reach) ** 1.25
+            dome_r = max(32.0, min(98.0, max(rect.width(), rect.height()) * 0.48))
+            dome = QRadialGradient(QPointF(lx, ly), dome_r)
+            center_a = int((62 + 42 * hover + 28 * press) * prox) if is_dark else int((96 + 44 * hover + 24 * press) * prox)
+            dome.setColorAt(0.0, QColor(255, 255, 255, min(255, center_a)))
+            mc = tint.lighter(155) if (tint is not None and tint.isValid()) else QColor(196, 236, 255)
+            dome.setColorAt(0.42, QColor(mc.red(), mc.green(), mc.blue(), int((30 + 24 * hover) * prox)))
+            dome.setColorAt(0.75, QColor(255, 206, 232, int(14 * prox)))
+            dome.setColorAt(1.0, QColor(mc.red(), mc.green(), mc.blue(), 0))
+            painter.fillRect(rect, QBrush(dome))
+
+        if ripples and widget is not None:
+            now = time.monotonic()
+            for gx, gy, t0 in ripples:
+                age = now - t0
+                if 0.0 <= age < RIPPLE_LIFE:
+                    rp = widget.mapFromGlobal(QPoint(int(round(gx)), int(round(gy))))
+                    rx, ry = float(rp.x()), float(rp.y())
+                    if rect.adjusted(-36.0, -36.0, 36.0, 36.0).contains(QPointF(rx, ry)):
+                        frac = age / RIPPLE_LIFE
+                        rr = 14.0 + frac * max(56.0, max(rect.width(), rect.height()) * 0.72)
+                        fade = (1.0 - frac) ** 1.5
+                        wg = QRadialGradient(QPointF(rx, ry), rr)
+                        wg.setColorAt(0.0, QColor(255, 255, 255, 0))
+                        wg.setColorAt(0.62, QColor(215, 240, 255, int(48 * fade)))
+                        wg.setColorAt(0.84, QColor(255, 255, 255, int(84 * fade)))
+                        wg.setColorAt(1.0, QColor(255, 255, 255, 0))
+                        painter.fillRect(rect, QBrush(wg))
     painter.restore()
 
 
@@ -1227,7 +1335,7 @@ def render_liquid_glass_refraction(w: int, h: int, radius: float, is_dark: bool,
     ux_base = (u0 + (0.5 + cx_m * lens_pull) * uw) * (bw_img - 1) - nx * disp_amp
     vy_base = (v0 + (0.5 + cy_m * lens_pull) * vh) * (bh - 1) - ny * disp_amp
 
-    chrom = 2.2 * (edge_w ** 1.75)
+    chrom = 3.2 * (edge_w ** 1.65)
     def sample_chan(dx_off: float, dy_off: float, ch: int):
         sx = np.clip(np.rint(ux_base + nx * dx_off).astype(np.int32), 0, bw_img - 1)
         sy = np.clip(np.rint(vy_base + ny * dy_off).astype(np.int32), 0, bh - 1)
@@ -1241,20 +1349,20 @@ def render_liquid_glass_refraction(w: int, h: int, radius: float, is_dark: bool,
     diag_sheen = np.clip(0.5 - cx_m * 0.65 - cy_m * 0.65, 0.0, 1.0) ** 1.8
 
     if is_dark:
-        # Deep smoked obsidian interior (0.20x..0.42x) for crisp OLED-style depth & glowing edges
-        atten = 0.20 + 0.22 * (edge_w ** 1.4)
-        glaze = 2.0 + 4.5 * diag_sheen + 7.5 * (edge_w ** 1.5)
+        # Deep smoked obsidian interior (0.20x..0.44x) for crisp OLED-style depth & glowing prismatic edges
+        atten = 0.20 + 0.24 * (edge_w ** 1.35)
+        glaze = 2.0 + 4.5 * diag_sheen + 8.5 * (edge_w ** 1.45)
         r_ch = np.clip(r_ch * atten + glaze, 0.0, 255.0)
         g_ch = np.clip(g_ch * atten + glaze + 1.5, 0.0, 255.0)
         b_ch = np.clip(b_ch * atten + glaze + 3.5, 0.0, 255.0)
-        caustic = rim_mask * (84.0 * hi_tl + 44.0 * hi_br + 4.0)
+        caustic = rim_mask * (88.0 * hi_tl + 48.0 * hi_br + 5.0)
     else:
         # Cool glacial frosted glass (no blinding paper-white washout)
-        glaze = 24.0 + 12.0 * diag_sheen + 10.0 * edge_w
+        glaze = 24.0 + 12.0 * diag_sheen + 11.0 * edge_w
         r_ch = np.clip(r_ch * 0.64 + glaze, 0.0, 255.0)
         g_ch = np.clip(g_ch * 0.64 + glaze + 2.0, 0.0, 255.0)
         b_ch = np.clip(b_ch * 0.64 + glaze + 7.0, 0.0, 255.0)
-        caustic = rim_mask * (128.0 * hi_tl + 78.0 * hi_br + 12.0)
+        caustic = rim_mask * (132.0 * hi_tl + 82.0 * hi_br + 14.0)
 
     r_ch = np.clip(r_ch + caustic, 0.0, 255.0)
     g_ch = np.clip(g_ch + caustic, 0.0, 255.0)
@@ -1281,14 +1389,14 @@ def render_liquid_glass_refraction(w: int, h: int, radius: float, is_dark: bool,
     p.setClipPath(clip)
     p.drawPixmap(0, 0, scaled)
     p.setClipping(False)
-    draw_glass_bevel_rim(p, QRectF(0.0, 0.0, float(w), float(h)), r, is_dark=is_dark, width=1.65)
+    draw_glass_bevel_rim(p, QRectF(0.0, 0.0, float(w), float(h)), r, is_dark=is_dark, width=1.65, chromatic=1.2)
     p.end()
     return out
 
 
 def draw_apple_liquid_glass(painter: QPainter, rect: QRectF, radius: float = 28.0, is_dark: bool = True, fx=None,
-                            veil: float = 1.0):
-    """iOS 27 Pure Liquid Glass fallback when no backdrop map is bound (clear crystal sheen, zero noise dots)."""
+                            veil: float = 1.0, hover: float = 0.0, press: float = 0.0):
+    """iOS 27 Pure Liquid Glass with optical refraction, chromatic bevel & live mouse lens sheen."""
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
@@ -1299,13 +1407,13 @@ def draw_apple_liquid_glass(painter: QPainter, rect: QRectF, radius: float = 28.
     # Deep obsidian crystal (dark) / cool glacial frost (light)
     body = QLinearGradient(rect.topLeft(), rect.bottomRight())
     if is_dark:
-        body.setColorAt(0.0, QColor(255, 255, 255, int(16 * veil)))
-        body.setColorAt(0.48, QColor(255, 255, 255, int(7 * veil)))
-        body.setColorAt(1.0, QColor(200, 218, 248, int(14 * veil)))
+        body.setColorAt(0.0, QColor(255, 255, 255, int((18 + 18 * hover) * veil)))
+        body.setColorAt(0.48, QColor(255, 255, 255, int((8 + 10 * hover) * veil)))
+        body.setColorAt(1.0, QColor(200, 218, 248, int((15 + 16 * hover) * veil)))
     else:
-        body.setColorAt(0.0, QColor(246, 250, 255, int(134 * veil)))
-        body.setColorAt(0.52, QColor(232, 240, 252, int(98 * veil)))
-        body.setColorAt(1.0, QColor(220, 230, 248, int(120 * veil)))
+        body.setColorAt(0.0, QColor(246, 250, 255, int((138 + 38 * hover) * veil)))
+        body.setColorAt(0.52, QColor(232, 240, 252, int((102 + 32 * hover) * veil)))
+        body.setColorAt(1.0, QColor(220, 230, 248, int((124 + 34 * hover) * veil)))
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(QBrush(body))
     painter.drawPath(path)
@@ -1313,14 +1421,246 @@ def draw_apple_liquid_glass(painter: QPainter, rect: QRectF, radius: float = 28.
     painter.save()
     painter.setClipPath(path)
     sheen = QLinearGradient(rect.topLeft(), QPointF(rect.left() + rect.width() * 0.62, rect.top() + rect.height() * 0.45))
-    sheen.setColorAt(0.0, QColor(255, 255, 255, int(28 * veil) if is_dark else int(82 * veil)))
-    sheen.setColorAt(0.45, QColor(215, 230, 252, int(8 * veil) if is_dark else int(26 * veil)))
+    sheen.setColorAt(0.0, QColor(255, 255, 255, int((30 + 22 * hover) * veil) if is_dark else int((86 + 34 * hover) * veil)))
+    sheen.setColorAt(0.45, QColor(215, 230, 252, int(10 * veil) if is_dark else int(28 * veil)))
     sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
     painter.fillRect(rect, QBrush(sheen))
     painter.restore()
 
-    draw_glass_bevel_rim(painter, rect, r, is_dark=is_dark, width=1.6)
+    draw_liquid_glass_lens_fx(painter, rect, r, is_dark=is_dark, fx=fx, hover=hover, press=press)
+    draw_glass_bevel_rim(painter, rect, r, is_dark=is_dark, width=1.6, fx=fx, chromatic=1.0)
     painter.restore()
+
+
+class LiquidGlassButton(QPushButton):
+    """Curved QPainter iOS 27 Liquid Glass push button with cursor optical lens, chromatic rim & ripple."""
+    def __init__(self, text: str = "", variant: str = "glass", compact: bool = False, parent=None):
+        super().__init__(text, parent)
+        self._variant = variant
+        self._compact = bool(compact)
+        self._hv = 0.0
+        self._goal = 0.0
+        self._pr = 0.0
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._tmr = QTimer(self)
+        self._tmr.timeout.connect(self._tick)
+
+    def set_variant(self, variant: str):
+        self._variant = variant
+        self.update()
+
+    def setObjectName(self, name: str):
+        super().setObjectName(name)
+        if name == "primaryGlassBtn":
+            self._variant = "primary"
+        elif name == "dangerGlassBtn":
+            self._variant = "danger"
+        self.update()
+
+    def _tick(self):
+        self._hv += (self._goal - self._hv) * 0.26
+        pr_g = 1.0 if self.isDown() else 0.0
+        self._pr += (pr_g - self._pr) * 0.35
+        if abs(self._goal - self._hv) < 0.015 and abs(pr_g - self._pr) < 0.015:
+            self._hv = self._goal
+            self._pr = pr_g
+            self._tmr.stop()
+        self.update()
+
+    def enterEvent(self, event):
+        self._goal = 1.0
+        if not self._tmr.isActive():
+            self._tmr.start(10)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._goal = 0.0
+        if not self._tmr.isActive():
+            self._tmr.start(10)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if not self._tmr.isActive():
+            self._tmr.start(10)
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if not self._tmr.isActive():
+            self._tmr.start(10)
+        super().mouseReleaseEvent(event)
+
+    def sizeHint(self) -> QSize:
+        pt = 8.4 if self._compact else 9.4
+        f = QFont(FONT_FAMILY)
+        f.setPointSizeF(pt)
+        f.setWeight(QFont.Weight.Black)
+        tw = QFontMetrics(f).horizontalAdvance(self.text().replace("&", ""))
+        pad_x = 24 if self._compact else 34
+        h = 30 if self._compact else 36
+        return QSize(max(52 if self._compact else 76, tw + pad_x), max(h, super().minimumHeight()))
+
+    def minimumSizeHint(self) -> QSize:
+        return self.sizeHint()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+        if w < 4.0 or h < 4.0:
+            return
+        hv = self._hv if self.isEnabled() else 0.0
+        pr = self._pr if self.isEnabled() else 0.0
+        ins = 1.0 + 0.8 * pr
+        r = QRectF(ins, ins, w - 2.0 * ins, h - 2.0 * ins)
+        rad = min(r.height() * 0.5, 22.0)
+        dark = bool(SETTINGS.get("dark", True))
+        var = self._variant
+        checked = self.isCheckable() and self.isChecked()
+        en_a = 1.0 if self.isEnabled() else 0.44
+
+        bg = QLinearGradient(r.topLeft(), r.bottomRight())
+        tint = None
+        if var in ("primary", "accent") or checked:
+            ac = accent()
+            acl = accent_light()
+            tint = acl
+            bg.setColorAt(0.0, _with_alpha(ac, int((228 + 25 * hv) * en_a)))
+            bg.setColorAt(1.0, _with_alpha(acl, int((202 + 40 * hv) * en_a)))
+            fg = QColor(255, 255, 255, int(252 * en_a))
+        elif var == "danger":
+            tint = QColor(255, 110, 130)
+            bg.setColorAt(0.0, QColor(235, 38, 66, int((58 + 52 * hv) * en_a)))
+            bg.setColorAt(1.0, QColor(190, 24, 52, int((42 + 42 * hv) * en_a)))
+            fg = QColor(255, 146, 162, int(250 * en_a)) if dark else QColor(175, 18, 42, int(245 * en_a))
+        else:
+            if dark:
+                bg.setColorAt(0.0, QColor(255, 255, 255, int((34 + 28 * hv) * en_a)))
+                bg.setColorAt(1.0, QColor(220, 234, 255, int((18 + 20 * hv) * en_a)))
+                fg = QColor(246, 250, 255, int(246 * en_a))
+            else:
+                bg.setColorAt(0.0, QColor(255, 255, 255, int((202 + 44 * hv) * en_a)))
+                bg.setColorAt(1.0, QColor(228, 236, 250, int((176 + 44 * hv) * en_a)))
+                fg = QColor(18, 24, 38, int(244 * en_a))
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(r, rad, rad)
+
+        fx = glass_fx_for(self)
+        draw_liquid_glass_lens_fx(p, r, rad, is_dark=dark, fx=fx, hover=hv, press=pr, tint=tint)
+        draw_glass_bevel_rim(
+            p, r, rad, is_dark=dark,
+            width=1.45 if var in ("primary", "accent", "danger") else 1.35,
+            alpha_mul=(0.76 + 0.24 * hv) * en_a, tint=tint, fx=fx, chromatic=1.0,
+        )
+
+        f = QFont(FONT_FAMILY)
+        f.setPointSizeF(8.3 if self._compact else 9.2)
+        f.setWeight(QFont.Weight.Black)
+        p.setFont(f)
+        p.setPen(fg)
+        txt = QFontMetrics(f).elidedText(self.text(), Qt.TextElideMode.ElideRight, max(8, int(r.width() - (16 if self._compact else 20))))
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, txt)
+
+
+class LiquidGlassCapsuleFrame(QFrame):
+    """Curved iOS 27 optical Liquid Glass container capsule with live cursor lens reflection."""
+    def __init__(self, radius: float = 17.0, parent=None):
+        super().__init__(parent)
+        self.radius = float(radius)
+        self.setMouseTracking(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+        if w < 4.0 or h < 4.0:
+            return
+        r = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+        rad = min(self.radius, r.height() * 0.5)
+        dark = bool(SETTINGS.get("dark", True))
+        draw_apple_liquid_glass(p, r, radius=rad, is_dark=dark, fx=glass_fx_for(self), hover=1.0 if self.underMouse() else 0.0)
+
+
+class LiquidGlassMenu(QMenu):
+    """Translucent iOS 27 Liquid Glass context & options menu with cursor-lit pill highlights."""
+    def __init__(self, title: str = "", parent=None):
+        if isinstance(title, QWidget) and parent is None:
+            parent = title
+            title = ""
+        super().__init__(title, parent)
+        self.setWindowFlags(
+            Qt.WindowType.Popup
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setMouseTracking(True)
+        self._apply_glass_qss()
+
+    def _apply_glass_qss(self):
+        dark = bool(SETTINGS.get("dark", True))
+        fg = "#f4f7fc" if dark else "#111622"
+        dis_fg = "rgba(215, 224, 240, 0.38)" if dark else "rgba(20, 26, 40, 0.36)"
+        sep = "rgba(255, 255, 255, 0.14)" if dark else "rgba(18, 24, 42, 0.12)"
+        self.setStyleSheet(
+            f"QMenu {{ background: transparent; border: none; padding: 8px 6px; color: {fg}; font-weight: 800; }} "
+            f"QMenu::item {{ background: transparent; color: {fg}; padding: 8px 24px 8px 18px; border-radius: 14px; font-weight: 800; }} "
+            f"QMenu::item:selected {{ background: transparent; color: #ffffff; }} "
+            f"QMenu::item:disabled {{ color: {dis_fg}; }} "
+            f"QMenu::separator {{ height: 1px; background: {sep}; margin: 5px 10px; }}"
+        )
+
+    def addMenu(self, *args):
+        if len(args) == 1 and isinstance(args[0], str):
+            sub = LiquidGlassMenu(args[0], self)
+            super().addMenu(sub)
+            return sub
+        if len(args) == 2 and isinstance(args[1], str):
+            sub = LiquidGlassMenu(args[1], self)
+            sub.setIcon(args[0])
+            super().addMenu(sub)
+            return sub
+        return super().addMenu(*args)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+        if w > 4.0 and h > 4.0:
+            dark = bool(SETTINGS.get("dark", True))
+            r = QRectF(1.5, 1.5, w - 3.0, h - 3.0)
+            rad = min(22.0, min(r.width(), r.height()) * 0.42)
+            # Frosted obsidian/glacial translucent glass backing so text over vivid artwork stays super legible
+            back = QLinearGradient(r.topLeft(), r.bottomRight())
+            if dark:
+                back.setColorAt(0.0, QColor(14, 18, 30, 224))
+                back.setColorAt(1.0, QColor(10, 12, 22, 232))
+            else:
+                back.setColorAt(0.0, QColor(240, 246, 255, 232))
+                back.setColorAt(1.0, QColor(222, 232, 248, 228))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(back)
+            p.drawRoundedRect(r, rad, rad)
+            fx = glass_fx_for(self)
+            draw_liquid_glass_lens_fx(p, r, rad, is_dark=dark, fx=fx, hover=0.25)
+            act = self.activeAction()
+            if act is not None and act.isEnabled() and not act.isSeparator():
+                ar = QRectF(self.actionGeometry(act)).adjusted(4.0, 1.5, -4.0, -1.5)
+                if ar.width() > 6.0 and ar.height() > 6.0:
+                    arad = min(14.0, ar.height() * 0.5)
+                    sel_g = QLinearGradient(ar.topLeft(), ar.bottomRight())
+                    sel_g.setColorAt(0.0, accent(185 if dark else 210))
+                    sel_g.setColorAt(1.0, accent_light(150 if dark else 190))
+                    p.setBrush(sel_g)
+                    p.drawRoundedRect(ar, arad, arad)
+                    draw_liquid_glass_lens_fx(p, ar, arad, is_dark=dark, fx=fx, hover=1.0, tint=accent_light())
+                    draw_glass_bevel_rim(p, ar, arad, is_dark=dark, width=1.25, tint=accent_light(), fx=fx)
+            draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.55, fx=fx, chromatic=1.15)
+        p.end()
+        super().paintEvent(event)
 
 # -------------------------------------------------------------------------
 # MEDIA SERVER CLIENTS - Navidrome / Subsonic / OpenSubsonic and Jellyfin
@@ -1734,7 +2074,7 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
                 break
 
     has_trail = (sq > 0)
-    logical = 84 if has_trail else 36
+    logical = 84 if has_trail else 60
     dpr = 2.0
     pm = QPixmap(int(logical * dpr), int(logical * dpr))
     pm.setDevicePixelRatio(dpr)
@@ -1834,39 +2174,57 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
     if hv > 0.05:
         c = QPointF(logical / 2.0, logical / 2.0)
         _draw_motion_blur(c, 6.2)
-        ring_r = 9.0 + 3.4 * hv - 2.4 * pr
-        core_r = 3.2 + 0.6 * hv - 0.9 * pr
+        ring_r = 12.2 + 3.6 * hv - 2.6 * pr
 
-        aura = QRadialGradient(c, ring_r + 6.5)
-        a0 = QColor(acc_hi); a0.setAlpha(int(95 * hv))
-        a1 = QColor(acc); a1.setAlpha(int(36 * hv))
+        # Outer optical refraction glow
+        aura = QRadialGradient(c, ring_r + 7.5)
+        a0 = QColor(acc_hi); a0.setAlpha(int(72 * hv))
+        a1 = QColor(200, 238, 255, int(34 * hv))
         aura.setColorAt(0.0, a0)
-        aura.setColorAt(0.65, a1)
+        aura.setColorAt(0.62, a1)
         aura.setColorAt(1.0, QColor(0, 0, 0, 0))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(aura))
-        p.drawEllipse(c, ring_r + 6.5, ring_r + 6.5)
+        p.drawEllipse(c, ring_r + 7.5, ring_r + 7.5)
 
-        fill_g = QRadialGradient(QPointF(c.x() - ring_r * 0.3, c.y() - ring_r * 0.3), ring_r * 1.4)
-        fill_g.setColorAt(0.0, QColor(255, 255, 255, int(64 * hv)))
-        fill_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), int(32 * hv)))
-        rim_g = QLinearGradient(QPointF(c.x() - ring_r, c.y() - ring_r), QPointF(c.x() + ring_r, c.y() + ring_r))
-        rim_g.setColorAt(0.0, QColor(255, 255, 255, 240))
-        rim_g.setColorAt(0.55, acc_hi)
-        rim_g.setColorAt(1.0, QColor(255, 255, 255, 175))
+        # Ultra-clear crystal lens dome (see-through optical center, no opaque dark/white center dot!)
+        fill_g = QRadialGradient(QPointF(c.x() - ring_r * 0.34, c.y() - ring_r * 0.34), ring_r * 1.45)
+        fill_g.setColorAt(0.0, QColor(255, 255, 255, int(74 * hv)))
+        fill_g.setColorAt(0.42, QColor(255, 255, 255, int(14 * hv)))
+        fill_g.setColorAt(0.82, QColor(210, 238, 255, int(28 * hv)))
+        fill_g.setColorAt(1.0, QColor(255, 255, 255, int(72 * hv)))
         p.setBrush(QBrush(fill_g))
-        p.setPen(QPen(QBrush(rim_g), 1.65))
+
+        # Prismatic chromatic dispersion rim (coral/peach -> pearl white -> cyan/violet like iOS 27 Liquid Glass)
+        disp_rim = QLinearGradient(QPointF(c.x() - ring_r, c.y() - ring_r), QPointF(c.x() + ring_r, c.y() + ring_r))
+        disp_rim.setColorAt(0.0, QColor(255, 206, 188, 245))
+        disp_rim.setColorAt(0.28, QColor(255, 255, 255, 252))
+        disp_rim.setColorAt(0.65, QColor(175, 234, 255, 235))
+        disp_rim.setColorAt(1.0, QColor(255, 198, 232, 242))
+        p.setPen(QPen(QBrush(disp_rim), 1.9))
         p.drawEllipse(c, ring_r, ring_r)
 
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(255, 255, 255, 248))
-        p.drawEllipse(c, core_r, core_r)
+        # Curved top-left specular crescent reflection inside glass dome
+        cres = QPainterPath()
+        cres.arcMoveTo(QRectF(c.x() - ring_r * 0.78, c.y() - ring_r * 0.78, ring_r * 1.56, ring_r * 1.56), 112.0)
+        cres.arcTo(QRectF(c.x() - ring_r * 0.78, c.y() - ring_r * 0.78, ring_r * 1.56, ring_r * 1.56), 112.0, 68.0)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255, int(215 * hv)), 1.65, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawPath(cres)
+
+        # Bottom-right cool internal caustic arc
+        caust = QPainterPath()
+        caust.arcMoveTo(QRectF(c.x() - ring_r * 0.80, c.y() - ring_r * 0.80, ring_r * 1.60, ring_r * 1.60), -68.0)
+        caust.arcTo(QRectF(c.x() - ring_r * 0.80, c.y() - ring_r * 0.80, ring_r * 1.60, ring_r * 1.60), -68.0, 56.0)
+        p.setPen(QPen(QColor(184, 232, 255, int(155 * hv)), 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawPath(caust)
+
         p.end()
         cur = QCursor(pm, logical // 2, logical // 2)
         _DOT_CURSORS[key] = cur
         return cur
 
-    # Sculpted crystal pointer (center hotspot when velocity blur active so trail clears edge in all 360 deg)
+    # Sculpted crystal Liquid Glass pointer (translucent glass prism + chromatic bevel rim)
     ox = float(logical // 2) if has_trail else 8.0
     oy = float(logical // 2) if has_trail else 5.5
     if has_trail:
@@ -1874,7 +2232,6 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
         tx, ty = math.cos(ang), math.sin(ang)
         trail_len = 14.0 + sq * 5.0
         _draw_motion_blur(QPointF(ox + 4.5, oy + 7.5), 5.4)
-        # 3 crisp afterimage ghosts of the pointer chevron itself
         for gi in (3, 2, 1):
             frac = gi / 3.0
             gox = ox + tx * (trail_len * frac * 0.72)
@@ -1904,15 +2261,15 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
     arrow.lineTo(ox + 13.4, oy + 11.3)
     arrow.closeSubpath()
 
-    glow = QRadialGradient(QPointF(ox + 4.5, oy + 8.0), 14.5)
+    glow = QRadialGradient(QPointF(ox + 4.5, oy + 8.0), 15.5)
     gc = QColor(acc_hi); gc.setAlpha((62 + 12 * sq) if dark else (42 + 10 * sq))
     glow.setColorAt(0.0, gc)
     glow.setColorAt(1.0, QColor(0, 0, 0, 0))
     p.setPen(Qt.PenStyle.NoPen)
     p.setBrush(QBrush(glow))
-    p.drawEllipse(QPointF(ox + 4.5, oy + 8.0), 14.5, 14.5)
+    p.drawEllipse(QPointF(ox + 4.5, oy + 8.0), 15.5, 15.5)
 
-    for i, a in enumerate((30, 16, 7)):
+    for i, a in enumerate((28, 14, 6)):
         p.save()
         p.translate(0.0, 0.9 + i * 0.45)
         p.setPen(QPen(QColor(0, 0, 0, a), 1.4 + i * 0.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
@@ -1922,30 +2279,79 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
 
     fill_g = QLinearGradient(QPointF(ox, oy), QPointF(ox + 12, oy + 18))
     if dark:
-        fill_g.setColorAt(0.0, QColor(250, 252, 255, 245))
-        fill_g.setColorAt(0.65, QColor(224, 232, 248, 235))
-        fill_g.setColorAt(1.0, acc_hi.lighter(128))
+        fill_g.setColorAt(0.0, QColor(255, 255, 255, 212))
+        fill_g.setColorAt(0.55, QColor(218, 236, 255, 178))
+        fill_g.setColorAt(1.0, QColor(acc_hi.red(), acc_hi.green(), acc_hi.blue(), 196))
         rim_g = QLinearGradient(QPointF(ox, oy), QPointF(ox + 12, oy + 18))
-        rim_g.setColorAt(0.0, QColor(255, 255, 255, 230))
-        rim_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 220))
+        rim_g.setColorAt(0.0, QColor(255, 255, 255, 252))
+        rim_g.setColorAt(0.50, QColor(186, 234, 255, 230))
+        rim_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 230))
     else:
-        fill_g.setColorAt(0.0, QColor(28, 32, 46, 242))
-        fill_g.setColorAt(0.70, QColor(18, 22, 34, 242))
-        fill_g.setColorAt(1.0, acc.darker(115))
+        fill_g.setColorAt(0.0, QColor(246, 250, 255, 224))
+        fill_g.setColorAt(0.58, QColor(206, 224, 248, 205))
+        fill_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 215))
         rim_g = QLinearGradient(QPointF(ox, oy), QPointF(ox + 12, oy + 18))
-        rim_g.setColorAt(0.0, QColor(255, 255, 255, 242))
-        rim_g.setColorAt(1.0, QColor(acc_hi.red(), acc_hi.green(), acc_hi.blue(), 225))
-    p.setPen(QPen(QBrush(rim_g), 1.45, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        rim_g.setColorAt(0.0, QColor(255, 255, 255, 248))
+        rim_g.setColorAt(0.55, QColor(36, 52, 82, 220))
+        rim_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 232))
+    p.setPen(QPen(QBrush(rim_g), 1.55, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
     p.setBrush(QBrush(fill_g))
     p.drawPath(arrow)
 
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(acc_hi)
-    p.drawEllipse(QPointF(ox + 4.4, oy + 9.2), 1.65, 1.65)
+    # Crisp glass edge specular streak along leading pointer spine
+    p.setPen(QPen(QColor(255, 255, 255, 225), 1.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.drawLine(QPointF(ox + 1.2, oy + 2.2), QPointF(ox + 1.4, oy + 13.0))
     p.end()
     cur = QCursor(pm, int(ox), int(oy))
     _DOT_CURSORS[key] = cur
     return cur
+
+
+class _LiquidGlassEventFilter(QObject):
+    """Global mouse-tracking optical highlighter + click ripple dispatcher for all Liquid Glass options."""
+    def __init__(self, win=None):
+        super().__init__(win)
+        self.win = win
+        self._hover_w = None
+
+    def last_widget(self):
+        return self._hover_w
+
+    def _repaint_widget_cleanly(self, w):
+        if w is None:
+            return
+        try:
+            w.update()
+            par = w.parentWidget()
+            if par is not None and isinstance(par, (QAbstractItemView, GlassComboBox, FrostedGlassFrame, SettingsGlassCard)):
+                par.update()
+        except RuntimeError:
+            if self._hover_w is w:
+                self._hover_w = None
+
+    def eventFilter(self, obj, event):
+        et = event.type()
+        if et in (QEvent.Type.MouseMove, QEvent.Type.HoverMove, QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease):
+            if SETTINGS.get("glass_fx", "full") != "off" and SETTINGS.get("liquid_glass_mouse", True):
+                gp = QCursor.pos()
+                GLASS_LIGHT[0] = float(gp.x())
+                GLASS_LIGHT[1] = float(gp.y())
+                GLASS_LIGHT[2] = True
+                w = obj if (hasattr(obj, "isWidgetType") and obj.isWidgetType()) else QApplication.widgetAt(gp)
+                if et == QEvent.Type.MouseButtonPress and getattr(event, "button", lambda: None)() == Qt.MouseButton.LeftButton:
+                    now = time.monotonic()
+                    GLASS_RIPPLES[:] = [rp for rp in GLASS_RIPPLES if (now - rp[2]) < RIPPLE_LIFE][-5:]
+                    GLASS_RIPPLES.append([float(gp.x()), float(gp.y()), now])
+                if w is not self._hover_w:
+                    prev = self._hover_w
+                    self._hover_w = w
+                    self._repaint_widget_cleanly(prev)
+                self._repaint_widget_cleanly(w)
+        elif et == QEvent.Type.Leave:
+            if obj is self._hover_w:
+                self._repaint_widget_cleanly(obj)
+                self._hover_w = None
+        return False
 
 def _read_local_cover_image(source: str = "", image_url: str = "") -> QImage:
     """Shared local sidecar / folder / ffmpeg embedded cover extractor (no duplication)."""
@@ -4305,12 +4711,21 @@ def draw_liquid_glass_thumb(painter: QPainter, cx: float, cy: float, half_w: flo
         body.setColorAt(0.68, QColor(246, 250, 255, 168))
         body.setColorAt(1.0, QColor(255, 255, 255, 240))
     painter.setBrush(QBrush(body))
-    rim = QLinearGradient(pill.topLeft(), pill.bottomRight())
-    rim.setColorAt(0.0, QColor(255, 255, 255, 252))
-    rim.setColorAt(0.50, QColor(220, 238, 255, 190))
-    rim.setColorAt(1.0, QColor(255, 255, 255, 245))
-    painter.setPen(QPen(QBrush(rim), 1.85))
+    # Prismatic optical bezel + cursor-clear crystal lens interior
+    rim_disp = QLinearGradient(pill.topLeft(), pill.bottomRight())
+    rim_disp.setColorAt(0.0, QColor(255, 214, 198, 252))
+    rim_disp.setColorAt(0.35, QColor(214, 246, 255, 220))
+    rim_disp.setColorAt(0.70, QColor(186, 224, 255, 210))
+    rim_disp.setColorAt(1.0, QColor(255, 206, 235, 248))
+    painter.setPen(QPen(QBrush(rim_disp), 2.0))
     painter.drawRoundedRect(pill, pr, pr)
+
+    rim = QLinearGradient(pill.topLeft(), pill.bottomRight())
+    rim.setColorAt(0.0, QColor(255, 255, 255, 255))
+    rim.setColorAt(0.50, QColor(220, 238, 255, 195))
+    rim.setColorAt(1.0, QColor(255, 255, 255, 245))
+    painter.setPen(QPen(QBrush(rim), 1.45))
+    painter.drawRoundedRect(pill.adjusted(0.6, 0.6, -0.6, -0.6), max(1.0, pr - 0.6), max(1.0, pr - 0.6))
 
     # Upper-left sharp specular glint inside lens curve
     glint = QRectF(pill.left() + 2.6, pill.top() + 1.8, max(4.0, pill.width() * 0.52), max(1.8, pill.height() * 0.30))
@@ -4691,6 +5106,7 @@ class AnimatedPlayPauseButton(QAbstractButton):
         self.glass_pill = bool(glass_pill)
         self.setFixedSize(*( (56, 48) if self.glass_pill else (52, 52) ))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
         self.is_playing, self.morph_ratio, self.hover_scale = False, 0.0, 1.0
         self._last_tick = time.monotonic()
         self._stage_ref = None
@@ -4798,7 +5214,9 @@ class AnimatedPlayPauseButton(QAbstractButton):
             painter.setBrush(QBrush(fill_g))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawEllipse(pr)
-            draw_glass_bevel_rim(painter, pr, d * 0.5, is_dark=True, width=1.45)
+            fx = glass_fx_for(self)
+            draw_liquid_glass_lens_fx(painter, pr, d * 0.5, is_dark=True, fx=fx, hover=1.0 if self.underMouse() else 0.0, press=1.0 if self.isDown() else 0.0)
+            draw_glass_bevel_rim(painter, pr, d * 0.5, is_dark=True, width=1.5, fx=fx, chromatic=1.05)
         else:
             radius = 23.0 * self.hover_scale
             white = bool(SETTINGS.get("play_white", True))
@@ -5183,6 +5601,7 @@ class SkipButton(QAbstractButton):
         self.forward = forward
         self.setFixedSize(44, 44)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
         self._t = 0.0
         self.anim = QVariantAnimation(self)
         self.anim.valueChanged.connect(self._set_t)
@@ -5216,21 +5635,15 @@ class SkipButton(QAbstractButton):
 
         if t > 0.01:
             r = 20.0 * scale
+            orb_r = QRectF(cx - r, cy - r, r * 2.0, r * 2.0)
             circle = QPainterPath()
-            circle.addEllipse(QPointF(cx, cy), r, r)
+            circle.addEllipse(orb_r)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(accent(int(55 * t)))
+            painter.setBrush(QColor(255, 255, 255, int(44 * t)) if bool(SETTINGS.get("dark", True)) else QColor(255, 255, 255, int(195 * t)))
             painter.drawPath(circle)
-            painter.save()
-            painter.setClipPath(circle)
-            gloss = QLinearGradient(cx, cy - r, cx, cy)
-            gloss.setColorAt(0.0, QColor(255, 255, 255, int(85 * t)))
-            gloss.setColorAt(1.0, QColor(255, 255, 255, 0))
-            painter.fillRect(QRectF(cx - r, cy - r, r * 2, r), QBrush(gloss))
-            painter.restore()
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(255, 255, 255, int(110 * t)), 1.1))
-            painter.drawEllipse(QPointF(cx, cy), r, r)
+            fx = glass_fx_for(self)
+            draw_liquid_glass_lens_fx(painter, orb_r, r, is_dark=bool(SETTINGS.get("dark", True)), fx=fx, hover=t, press=1.0 if self.isDown() else 0.0, tint=accent_light())
+            draw_glass_bevel_rim(painter, orb_r, r, is_dark=bool(SETTINGS.get("dark", True)), width=1.35, alpha_mul=t, fx=fx)
 
         # icon (mirrored horizontally for "next")
         dark = bool(SETTINGS.get("dark", True))
@@ -5447,6 +5860,7 @@ class GearButton(QAbstractButton):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedSize(30, 30)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip("Customize  (Ctrl+,)")
         self._t = 0.0
@@ -5476,13 +5890,23 @@ class GearButton(QAbstractButton):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        dark = bool(SETTINGS.get("dark", True))
+        hov = self.underMouse()
+        if hov or self._t > 0.05:
+            orb = QRectF(1.0, 1.0, float(self.width()) - 2.0, float(self.height()) - 2.0)
+            rad = orb.width() * 0.5
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, int(28 * max(self._t, 0.45 if hov else 0.0))) if dark else QColor(255, 255, 255, int(170 * max(self._t, 0.5 if hov else 0.0))))
+            painter.drawEllipse(orb)
+            fx = glass_fx_for(self)
+            draw_liquid_glass_lens_fx(painter, orb, rad, is_dark=dark, fx=fx, hover=1.0 if hov else self._t, tint=accent_light())
+            draw_glass_bevel_rim(painter, orb, rad, is_dark=dark, width=1.25, alpha_mul=0.85 if hov else self._t, fx=fx)
         painter.translate(self.width() / 2.0, self.height() / 2.0)
         painter.rotate(45.0 * self._t)
         painter.setPen(Qt.PenStyle.NoPen)
-        dark = bool(SETTINGS.get("dark", True))
         idle = QColor(220, 225, 235) if dark else QColor(72, 76, 88)
         hot = accent_light() if dark else accent()
-        painter.setBrush(hot if self.underMouse() else idle)
+        painter.setBrush(hot if hov else idle)
         for k in range(8):
             painter.save()
             painter.rotate(k * 45.0)
@@ -5647,6 +6071,7 @@ class LiquidToggleSwitch(QAbstractButton):
         self.setChecked(bool(checked))
         self.setFixedSize(50, 28)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
         self._pos = 1.0 if checked else 0.0
         self._anim = QVariantAnimation(self)
         self._anim.setDuration(185)
@@ -5690,7 +6115,9 @@ class LiquidToggleSwitch(QAbstractButton):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(track_c)
         p.drawRoundedRect(rect, rad, rad)
-        draw_glass_bevel_rim(p, rect, rad, is_dark=dark, width=1.2, alpha_mul=0.72)
+        fx = glass_fx_for(self)
+        draw_liquid_glass_lens_fx(p, rect, rad, is_dark=dark, fx=fx, hover=1.0 if self.underMouse() else 0.0, tint=on_c if t > 0.5 else None)
+        draw_glass_bevel_rim(p, rect, rad, is_dark=dark, width=1.35, alpha_mul=0.88 if self.underMouse() else 0.72, fx=fx)
 
         knob_d = h - 6.0
         kx = 3.0 + (w - 6.0 - knob_d) * t
@@ -5842,6 +6269,7 @@ class AvatarSwatchButton(QAbstractButton):
         self.hex_color = hex_color
         self.setCheckable(True)
         self.setFixedSize(int(size), int(size))
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         if tooltip:
             self.setToolTip(tooltip)
@@ -6021,7 +6449,7 @@ class SettingsGlassCard(QFrame):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(bg)
         p.drawRoundedRect(rect, rad, rad)
-        draw_glass_bevel_rim(p, rect, radius=rad, is_dark=dark, width=1.1, alpha_mul=0.52)
+        draw_glass_bevel_rim(p, rect, radius=rad, is_dark=dark, width=1.2, alpha_mul=0.58, fx=glass_fx_for(self))
 
 
 class SettingsNavButton(QAbstractButton):
@@ -6031,6 +6459,7 @@ class SettingsNavButton(QAbstractButton):
         self.setCheckable(True)
         self.setFixedHeight(42)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
         self.glyph = glyph
         self.title_text = title
 
@@ -6122,7 +6551,9 @@ class SettingsNavButton(QAbstractButton):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(bg)
             p.drawRoundedRect(r, rad, rad)
-            draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.3, alpha_mul=0.88 if checked else 0.55)
+            fx = glass_fx_for(self)
+            draw_liquid_glass_lens_fx(p, r, rad, is_dark=dark, fx=fx, hover=1.0 if hov else 0.25, tint=ac if checked else None)
+            draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.4, alpha_mul=0.92 if checked else 0.68, fx=fx)
 
         fg = QColor(255, 255, 255, 252) if (checked or dark) else QColor(22, 26, 36, 240)
         self._draw_vector_icon(p, QRectF(14, 0, 24, h), fg)
@@ -6138,6 +6569,7 @@ class ThemePreviewCard(QAbstractButton):
         self.setCheckable(True)
         self.setFixedHeight(106)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
         self.title_text = title
         self.sub_text = subtitle
         self.preview_dark = preview_dark
@@ -6203,12 +6635,15 @@ class ThemePreviewCard(QAbstractButton):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawEllipse(cr)
 
+        fx = glass_fx_for(self)
+        draw_liquid_glass_lens_fx(p, r, rad, is_dark=self.preview_dark, fx=fx, hover=1.0 if hov else 0.0, tint=accent_light() if sel else None)
         if sel:
             p.setPen(QPen(accent_light() if app_dark else accent(), 2.6))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(r, rad, rad)
+            draw_glass_bevel_rim(p, r, rad, is_dark=self.preview_dark, width=1.3, alpha_mul=0.75, fx=fx)
         else:
-            draw_glass_bevel_rim(p, r, rad, is_dark=self.preview_dark, width=1.4, alpha_mul=0.95 if hov else 0.72)
+            draw_glass_bevel_rim(p, r, rad, is_dark=self.preview_dark, width=1.45, alpha_mul=0.98 if hov else 0.72, fx=fx)
 
 
 class LiquidGlassDialog(QDialog):
@@ -6361,9 +6796,9 @@ class ChangePasswordDialog(LiquidGlassDialog):
         pv.addStretch(1)
 
         btns = QHBoxLayout()
-        btn_cancel = QPushButton("Cancel")
+        btn_cancel = LiquidGlassButton("Cancel")
         btn_cancel.clicked.connect(self.reject)
-        self.btn_save = QPushButton("Update Password")
+        self.btn_save = LiquidGlassButton("Update Password", variant="primary")
         self.btn_save.setObjectName("primaryGlassBtn")
         self.btn_save.clicked.connect(self._submit)
         btns.addWidget(btn_cancel)
@@ -6493,7 +6928,7 @@ class AuthDialog(LiquidGlassDialog):
         self.ed_pw.setPlaceholderText("Enter password (min 6 chars)")
         self.ed_pw.textChanged.connect(self._update_strength)
         self.ed_pw.returnPressed.connect(self.submit)
-        self.btn_eye = QPushButton("Show")
+        self.btn_eye = LiquidGlassButton("Show", compact=True)
         self.btn_eye.setFixedSize(68, 36)
         self.btn_eye.setCheckable(True)
         self.btn_eye.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -6564,9 +6999,9 @@ class AuthDialog(LiquidGlassDialog):
 
         btns = QHBoxLayout()
         btns.setSpacing(10)
-        btn_cancel = QPushButton("Cancel")
+        btn_cancel = LiquidGlassButton("Cancel")
         btn_cancel.clicked.connect(self.reject)
-        self.btn_submit = QPushButton("Sign In")
+        self.btn_submit = LiquidGlassButton("Sign In", variant="primary")
         self.btn_submit.setObjectName("primaryGlassBtn")
         self.btn_submit.clicked.connect(self.submit)
         btns.addWidget(btn_cancel)
@@ -6769,7 +7204,7 @@ class CustomizeDialog(LiquidGlassDialog):
             self._nav_buttons[key] = btn
 
         nv.addStretch(1)
-        self.btn_reset_all = QPushButton("Reset Defaults")
+        self.btn_reset_all = LiquidGlassButton("Reset Defaults")
         self.btn_reset_all.clicked.connect(self.reset_all)
         nv.addWidget(self.btn_reset_all)
         shell.addWidget(self.nav_glass)
@@ -6792,7 +7227,7 @@ class CustomizeDialog(LiquidGlassDialog):
         ht_col.addWidget(self.page_sub)
         hdr.addLayout(ht_col, 1)
 
-        self.btn_done = QPushButton("Done")
+        self.btn_done = LiquidGlassButton("Done", variant="primary")
         self.btn_done.setObjectName("primaryGlassBtn")
         self.btn_done.setDefault(True)
         self.btn_done.clicked.connect(self.accept)
@@ -6879,6 +7314,10 @@ class CustomizeDialog(LiquidGlassDialog):
             )
         for b in self._nav_buttons.values():
             b.update()
+        for cmb_name in ("font_box", "combo_fx", "combo_viz", "combo_vcol", "combo_preset", "combo_atmos_profile", "combo_ai_profile", "combo_dl_fmt"):
+            cmb = getattr(self, cmb_name, None)
+            if cmb is not None and hasattr(cmb, "restyle"):
+                cmb.restyle()
 
     def set_setting(self, key, value, appearance=False, visual=False):
         SETTINGS[key] = value
@@ -6919,11 +7358,11 @@ class CustomizeDialog(LiquidGlassDialog):
 
         cta_row = QHBoxLayout()
         cta_row.setSpacing(10)
-        btn_si = QPushButton("Sign In")
+        btn_si = LiquidGlassButton("Sign In", variant="primary")
         btn_si.setObjectName("primaryGlassBtn")
         btn_si.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_si.clicked.connect(lambda: self.win.open_auth_dialog("login"))
-        btn_su = QPushButton("Create Account")
+        btn_su = LiquidGlassButton("Create Account")
         btn_su.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_su.clicked.connect(lambda: self.win.open_auth_dialog("register"))
         cta_row.addWidget(btn_si)
@@ -6953,9 +7392,9 @@ class CustomizeDialog(LiquidGlassDialog):
         self.acct_meta_lbl.setObjectName("sgRowSub")
         av_btns = QHBoxLayout()
         av_btns.setSpacing(8)
-        btn_up_av = QPushButton("Upload Photo…")
+        btn_up_av = LiquidGlassButton("Upload Photo…")
         btn_up_av.clicked.connect(self._upload_avatar)
-        self.btn_clear_av = QPushButton("Remove Photo")
+        self.btn_clear_av = LiquidGlassButton("Remove Photo")
         self.btn_clear_av.clicked.connect(self._clear_avatar)
         av_btns.addWidget(btn_up_av)
         av_btns.addWidget(self.btn_clear_av)
@@ -6981,7 +7420,7 @@ class CustomizeDialog(LiquidGlassDialog):
         pv.addLayout(grid)
 
         save_r = QHBoxLayout()
-        self.btn_save_prof = QPushButton("Save Profile Changes")
+        self.btn_save_prof = LiquidGlassButton("Save Profile Changes", variant="primary")
         self.btn_save_prof.setObjectName("primaryGlassBtn")
         self.btn_save_prof.clicked.connect(self._save_profile)
         save_r.addStretch(1)
@@ -6996,19 +7435,19 @@ class CustomizeDialog(LiquidGlassDialog):
         sbh = QHBoxLayout(sync_row_btns)
         sbh.setContentsMargins(0, 0, 0, 0)
         sbh.setSpacing(8)
-        btn_push = QPushButton("Backup Settings")
+        btn_push = LiquidGlassButton("Backup Settings")
         btn_push.clicked.connect(lambda: self.win.sync_settings_to_cloud(silent=False))
-        btn_pull = QPushButton("Restore")
+        btn_pull = LiquidGlassButton("Restore")
         btn_pull.clicked.connect(self.win.restore_settings_from_cloud)
         sbh.addWidget(btn_push)
         sbh.addWidget(btn_pull)
         sync_card.add_row("Preferences Cloud Sync", "Backup dark mode, accent, equalizer & layout settings", sync_row_btns, add_divider=False)
 
-        btn_chpw = QPushButton("Change Password…")
+        btn_chpw = LiquidGlassButton("Change Password…")
         btn_chpw.clicked.connect(self._open_change_pw)
         sync_card.add_row("Account Security", "PBKDF2-SHA256 verified credentials & session rotation", btn_chpw)
 
-        btn_out = QPushButton("Sign Out")
+        btn_out = LiquidGlassButton("Sign Out", variant="danger")
         btn_out.setObjectName("dangerGlassBtn")
         btn_out.clicked.connect(self._sign_out)
         sync_card.add_row("Active Session", "Revoke current device bearer token on OxygenCloud", btn_out)
@@ -7017,7 +7456,7 @@ class CustomizeDialog(LiquidGlassDialog):
 
         # Shared Server Card (always visible)
         srv_card = self._register_card(SettingsGlassCard("OXYGENCLOUD & MEDIA SERVERS"))
-        self.srv_status_lbl = QPushButton("Manage Servers…")
+        self.srv_status_lbl = LiquidGlassButton("Manage Servers…")
         self.srv_status_lbl.clicked.connect(self.win.open_server_dialog)
         srv_card.add_row("Local Cloud & External Libraries", self._server_summary_text(), self.srv_status_lbl, add_divider=False)
         v.addWidget(srv_card)
@@ -7126,7 +7565,7 @@ class CustomizeDialog(LiquidGlassDialog):
             b.clicked.connect(lambda _=False, h=hexv: self.set_setting("accent", h, appearance=True))
             sw.addWidget(b)
             self._accent_btns.append((b, hexv))
-        btn_custom = QPushButton("Custom…")
+        btn_custom = LiquidGlassButton("Custom…")
         btn_custom.clicked.connect(self.pick_custom_accent)
         sw.addStretch(1)
         sw.addWidget(btn_custom)
@@ -7138,12 +7577,12 @@ class CustomizeDialog(LiquidGlassDialog):
         fr = QHBoxLayout(fr_wrap)
         fr.setContentsMargins(0, 0, 0, 0)
         fr.setSpacing(8)
-        self.font_box = QFontComboBox()
+        self.font_box = GlassFontComboBox()
         self.font_box.setMinimumWidth(190)
         if SETTINGS["font"]:
             self.font_box.setCurrentFont(QFont(SETTINGS["font"]))
         self.font_box.currentFontChanged.connect(lambda f: self.set_setting("font", f.family(), appearance=True))
-        btn_font_def = QPushButton("Default")
+        btn_font_def = LiquidGlassButton("Default")
         btn_font_def.clicked.connect(lambda: self.set_setting("font", "", appearance=True))
         fr.addWidget(self.font_box, 1)
         fr.addWidget(btn_font_def)
@@ -7163,9 +7602,17 @@ class CustomizeDialog(LiquidGlassDialog):
 
         self.sw_dot = LiquidToggleSwitch(SETTINGS["dot_cursor"])
         self.sw_dot.toggled.connect(lambda c: (self.set_setting("dot_cursor", bool(c)), self.win.update_dot_cursor(force=True)))
-        fx_card.add_row("Motion-Blur Accent Pointer", "High-speed streak pointer trail following cursor", self.sw_dot)
+        fx_card.add_row("Liquid Glass Crystal Cursor", "Optical magnifying glass pointer & motion-blur comet trails", self.sw_dot)
 
-        self.combo_fx = QComboBox()
+        self.sw_lg_mouse = LiquidToggleSwitch(bool(SETTINGS.get("liquid_glass_mouse", True)))
+        self.sw_lg_mouse.toggled.connect(lambda c: (
+            self.set_setting("liquid_glass_mouse", bool(c)),
+            self.win.restyle_all(),
+            self.restyle(),
+        ))
+        fx_card.add_row("Mouse-Tracking Glass Optics", "Real-time optical specular lens & chromatic rim glow across all options", self.sw_lg_mouse)
+
+        self.combo_fx = GlassComboBox()
         for label, key in (("Full 60/120 Hz Glass", "full"),
                            ("Balanced (30 fps)", "balanced"),
                            ("Static Minimal", "off")):
@@ -7213,7 +7660,7 @@ class CustomizeDialog(LiquidGlassDialog):
         self.sw_viz_show.toggled.connect(lambda c: self.set_layout("show_visualizer", c))
         card.add_row("Show Visualizer Layer", "Render 120 Hz audio spectrum behind album artwork", self.sw_viz_show, add_divider=False)
 
-        self.combo_viz = QComboBox()
+        self.combo_viz = GlassComboBox()
         for label, key in self.VIZ_STYLES:
             self.combo_viz.addItem(label, key)
         self.combo_viz.setCurrentIndex(max(0, self.combo_viz.findData(SETTINGS["viz_style"])))
@@ -7221,7 +7668,7 @@ class CustomizeDialog(LiquidGlassDialog):
             lambda _: self.set_setting("viz_style", self.combo_viz.currentData(), visual=True))
         card.add_row("Waveform Style", "Choose aurora mist, thick bars, silk waves, or peaks", self.combo_viz)
 
-        self.combo_vcol = QComboBox()
+        self.combo_vcol = GlassComboBox()
         for label, key in self.VIZ_COLORS:
             self.combo_vcol.addItem(label, key)
         self.combo_vcol.setCurrentIndex(max(0, self.combo_vcol.findData(SETTINGS["viz_color"])))
@@ -7270,13 +7717,13 @@ class CustomizeDialog(LiquidGlassDialog):
         prh = QHBoxLayout(pr_wrap)
         prh.setContentsMargins(0, 0, 0, 0)
         prh.setSpacing(8)
-        self.combo_preset = QComboBox()
+        self.combo_preset = GlassComboBox()
         for name in EQ_PRESETS:
             self.combo_preset.addItem(name)
         self.combo_preset.addItem("Custom")
         self.combo_preset.setCurrentIndex(max(0, self.combo_preset.findText(SETTINGS["eq_preset"])))
         self.combo_preset.currentTextChanged.connect(self.on_preset)
-        btn_flat = QPushButton("Reset Flat")
+        btn_flat = LiquidGlassButton("Reset Flat")
         btn_flat.clicked.connect(lambda: self.combo_preset.setCurrentText("Flat"))
         prh.addWidget(self.combo_preset)
         prh.addWidget(btn_flat)
@@ -7384,7 +7831,7 @@ class CustomizeDialog(LiquidGlassDialog):
         v.addWidget(hero)
 
         prof_card = self._register_card(SettingsGlassCard("SPATIAL ACOUSTIC PROFILE"))
-        self.combo_atmos_profile = QComboBox()
+        self.combo_atmos_profile = GlassComboBox()
         for key, title, _desc in ATMOS_PROFILES:
             self.combo_atmos_profile.addItem(title, key)
         self.combo_atmos_profile.setCurrentIndex(
@@ -7501,7 +7948,7 @@ class CustomizeDialog(LiquidGlassDialog):
         v.addWidget(hero)
 
         prof_card = self._register_card(SettingsGlassCard("AI MASTERING PROFILE"))
-        self.combo_ai_profile = QComboBox()
+        self.combo_ai_profile = GlassComboBox()
         for key, title, _desc in AI_ENHANCE_PROFILES:
             self.combo_ai_profile.addItem(title, key)
         self.combo_ai_profile.setCurrentIndex(
@@ -7571,7 +8018,7 @@ class CustomizeDialog(LiquidGlassDialog):
         page, v = self._scroll_page()
 
         audio_card = self._register_card(SettingsGlassCard("DOWNLOAD & AUDIO FORMAT"))
-        self.combo_dl_fmt = QComboBox()
+        self.combo_dl_fmt = GlassComboBox()
         for lbl, key, _ext, _q in DL_FORMATS:
             self.combo_dl_fmt.addItem(lbl, key)
         self.combo_dl_fmt.setCurrentIndex(max(0, self.combo_dl_fmt.findData(SETTINGS.get("dl_format", "mp3_320"))))
@@ -7589,7 +8036,7 @@ class CustomizeDialog(LiquidGlassDialog):
             self.layout_checks[key] = sw
 
         foot = QHBoxLayout()
-        btn_all = QPushButton("Show Everything")
+        btn_all = LiquidGlassButton("Show Everything")
         btn_all.clicked.connect(self.show_everything)
         foot.addStretch(1)
         foot.addWidget(btn_all)
@@ -8119,9 +8566,13 @@ class CardDelegate(QStyledItemDelegate):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(255, 255, 255, int(12 + 22 * t)) if dark else QColor(246, 249, 255, int(134 + 48 * t)))
         painter.drawPath(card_path)
+        vp = self.parent().viewport() if (self.parent() is not None and hasattr(self.parent(), "viewport")) else self.parent()
+        fx = glass_fx_for(vp) if t > 0.01 else None
+        if t > 0.01:
+            draw_liquid_glass_lens_fx(painter, card_r, 24.0, is_dark=dark, fx=fx, hover=t, tint=accent_light())
         draw_glass_bevel_rim(
             painter, card_r, 24.0, is_dark=dark, width=1.1 + 0.45 * t, alpha_mul=0.36 + 0.60 * t,
-            tint=None if dark else QColor(90, 110, 150),
+            tint=None if dark else QColor(90, 110, 150), fx=fx,
         )
 
         cover = card_cover_rect(QRectF(option.rect))
@@ -8366,6 +8817,7 @@ class QueueButton(QAbstractButton):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedSize(30, 30)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip("Play queue  (Ctrl+J)")
         self.lit = False
@@ -8378,8 +8830,18 @@ class QueueButton(QAbstractButton):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         dark = bool(SETTINGS.get("dark", True))
+        hov = self.underMouse()
+        if self.lit or hov:
+            orb = QRectF(1.0, 1.0, float(self.width()) - 2.0, float(self.height()) - 2.0)
+            rad = orb.width() * 0.5
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 36 if self.lit else 24) if dark else QColor(255, 255, 255, 195 if self.lit else 160))
+            painter.drawEllipse(orb)
+            fx = glass_fx_for(self)
+            draw_liquid_glass_lens_fx(painter, orb, rad, is_dark=dark, fx=fx, hover=1.0 if hov else 0.4, tint=accent_light() if self.lit else None)
+            draw_glass_bevel_rim(painter, orb, rad, is_dark=dark, width=1.25, alpha_mul=0.9 if self.lit else 0.72, fx=fx)
         idle = QColor(210, 216, 228) if dark else QColor(65, 70, 82)
-        col = (accent_light() if dark else accent()) if (self.lit or self.underMouse()) else idle
+        col = (accent_light() if dark else accent()) if (self.lit or hov) else idle
         painter.setPen(QPen(col, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         for k, y in enumerate((9.5, 15.0, 20.5)):
             painter.drawLine(QPointF(7.0, y), QPointF(17.0 if k < 2 else 13.0, y))
@@ -8503,7 +8965,7 @@ class BrowsePage(QWidget):
         self.sort_combo = None
         self.filter_edit = None
         if sort_options:
-            self.sort_combo = QComboBox()
+            self.sort_combo = GlassComboBox()
             for label, key in sort_options:
                 self.sort_combo.addItem(label, key)
             row.addWidget(self.sort_combo)
@@ -8521,6 +8983,8 @@ class BrowsePage(QWidget):
 
     def restyle(self):
         dark = bool(SETTINGS.get("dark", True))
+        if self.sort_combo is not None and hasattr(self.sort_combo, "restyle"):
+            self.sort_combo.restyle()
         self.status.setStyleSheet(
             f"color: {'rgba(204, 214, 234, 0.90)' if dark else 'rgba(44, 54, 76, 0.92)'}; font-weight: 800; background: transparent;"
         )
@@ -8557,7 +9021,8 @@ class HomeHeroCard(QFrame):
         rg.setColorAt(1.0, accent(0))
         painter.fillRect(r, QBrush(rg))
         painter.restore()
-        draw_glass_bevel_rim(painter, outer, self.radius, is_dark=dark, width=2.2)
+        draw_liquid_glass_lens_fx(painter, outer, self.radius, is_dark=dark, fx=glass_fx_for(self), hover=1.0 if self.underMouse() else 0.0)
+        draw_glass_bevel_rim(painter, outer, self.radius, is_dark=dark, width=2.2, fx=glass_fx_for(self), chromatic=1.15)
 
 
 def _backdrop_refraction_uv(widget: QWidget, bd) -> tuple | None:
@@ -8607,18 +9072,74 @@ class LiquidGlassToolbar(QFrame):
                     self._glass_cache = render_liquid_glass_refraction(w, h, rad, dark, bd_rgb, uv)
                     self._glass_key = gkey
                 p.drawPixmap(0, 0, self._glass_cache)
+                fx = glass_fx_for(self)
+                if fx is not None:
+                    r_fx = QRectF(1.0, 1.0, float(w) - 2.0, float(h) - 2.0)
+                    draw_liquid_glass_lens_fx(p, r_fx, rad, is_dark=dark, fx=fx, hover=0.35)
+                    draw_glass_bevel_rim(p, r_fx, rad, is_dark=dark, width=1.6, fx=fx, chromatic=0.0)
                 return
 
         r = QRectF(1.0, 1.0, float(w) - 2.0, float(h) - 2.0)
         draw_apple_liquid_glass(p, r, radius=rad, is_dark=dark, fx=glass_fx_for(self))
 
 
+def _paint_glass_combo(combo: QComboBox, p: QPainter, hv: float):
+    w, h = float(combo.width()), float(combo.height())
+    r = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+    rad = r.height() * 0.5
+    dark = bool(SETTINGS.get("dark", True))
+
+    bg = QLinearGradient(r.topLeft(), r.bottomLeft())
+    if dark:
+        bg.setColorAt(0.0, QColor(255, 255, 255, int(28 + 24 * hv)))
+        bg.setColorAt(1.0, QColor(255, 255, 255, int(14 + 18 * hv)))
+    else:
+        bg.setColorAt(0.0, QColor(255, 255, 255, int(195 + 45 * hv)))
+        bg.setColorAt(1.0, QColor(232, 239, 252, int(170 + 40 * hv)))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(bg)
+    p.drawRoundedRect(r, rad, rad)
+
+    fx = glass_fx_for(combo)
+    draw_liquid_glass_lens_fx(p, r, rad, is_dark=dark, fx=fx, hover=hv)
+    draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.45, alpha_mul=0.70 + 0.30 * hv, fx=fx, chromatic=1.0)
+
+    fg = QColor(246, 250, 255, 245) if dark else QColor(17, 22, 34, 242)
+    f = QFont(FONT_FAMILY, 9, QFont.Weight.Black)
+    p.setFont(f)
+    p.setPen(fg)
+    txt = QFontMetrics(f).elidedText(combo.currentText(), Qt.TextElideMode.ElideRight, max(12, int(w - 42)))
+    p.drawText(QRectF(15.0, 0.0, max(10.0, w - 42.0), h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, txt)
+
+    cx, cy = w - 18.0, h * 0.5
+    p.setPen(QPen(fg, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.drawLine(QPointF(cx - 4.2, cy - 2.0), QPointF(cx, cy + 2.4))
+    p.drawLine(QPointF(cx, cy + 2.4), QPointF(cx + 4.2, cy - 2.0))
+
+
+def _style_glass_combo_popup(combo: QComboBox):
+    dark = bool(SETTINGS.get("dark", True))
+    popup_bg = "#101420" if dark else "#f2f6ff"
+    popup_fg = "#f1f5f9" if dark else "#111622"
+    sel_bg = accent_rgba(0.38) if dark else accent_rgba(0.20)
+    bd = "rgba(255,255,255,0.22)" if dark else "rgba(20,28,48,0.20)"
+    combo.setStyleSheet(
+        f"QComboBox, QFontComboBox {{ background: transparent; border: none; }} "
+        f"QComboBox QAbstractItemView, QFontComboBox QAbstractItemView {{ background: {popup_bg}; color: {popup_fg}; "
+        f"selection-background-color: {sel_bg}; selection-color: {popup_fg}; "
+        f"border: 1.4px solid {bd}; border-radius: 16px; padding: 6px; font-weight: 800; outline: none; }}"
+    )
+    combo.update()
+
+
 class GlassComboBox(QComboBox):
     """Curved iOS 27 Liquid Glass dropdown capsule with vector chevron (no clipped native arrow)."""
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setEditable(False)
         self._hv = 0.0
         self._goal = 0.0
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._tmr = QTimer(self)
         self._tmr.timeout.connect(self._tick)
@@ -8643,58 +9164,52 @@ class GlassComboBox(QComboBox):
         super().leaveEvent(event)
 
     def restyle(self):
-        dark = bool(SETTINGS.get("dark", True))
-        popup_bg = "#101420" if dark else "#f2f6ff"
-        popup_fg = "#f1f5f9" if dark else "#111622"
-        sel_bg = accent_rgba(0.38) if dark else accent_rgba(0.20)
-        bd = "rgba(255,255,255,0.22)" if dark else "rgba(20,28,48,0.20)"
-        self.setStyleSheet(
-            f"QComboBox {{ background: transparent; border: none; }} "
-            f"QComboBox QAbstractItemView {{ background: {popup_bg}; color: {popup_fg}; "
-            f"selection-background-color: {sel_bg}; selection-color: {popup_fg}; "
-            f"border: 1.4px solid {bd}; border-radius: 16px; padding: 6px; font-weight: 800; outline: none; }}"
-        )
-        self.update()
+        _style_glass_combo_popup(self)
 
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        w, h = float(self.width()), float(self.height())
-        r = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
-        rad = r.height() * 0.5
-        dark = bool(SETTINGS.get("dark", True))
-        hv = self._hv
+        _paint_glass_combo(self, p, self._hv)
 
-        bg = QLinearGradient(r.topLeft(), r.bottomLeft())
-        if dark:
-            bg.setColorAt(0.0, QColor(255, 255, 255, int(28 + 22 * hv)))
-            bg.setColorAt(1.0, QColor(255, 255, 255, int(14 + 16 * hv)))
-        else:
-            bg.setColorAt(0.0, QColor(255, 255, 255, int(195 + 45 * hv)))
-            bg.setColorAt(1.0, QColor(232, 239, 252, int(170 + 40 * hv)))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(bg)
-        p.drawRoundedRect(r, rad, rad)
 
-        sheen = QLinearGradient(r.topLeft(), QPointF(r.left(), r.center().y()))
-        sheen.setColorAt(0.0, QColor(255, 255, 255, 38 if dark else 115))
-        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-        p.setBrush(sheen)
-        p.drawRoundedRect(r.adjusted(1.5, 1.0, -1.5, -r.height() * 0.45), rad * 0.85, rad * 0.85)
-        draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.4, alpha_mul=0.68 + 0.30 * hv)
+class GlassFontComboBox(QFontComboBox):
+    """Curved iOS 27 Liquid Glass font dropdown matching GlassComboBox optics."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setEditable(False)
+        self._hv = 0.0
+        self._goal = 0.0
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._tmr = QTimer(self)
+        self._tmr.timeout.connect(self._tick)
 
-        fg = QColor(246, 250, 255, 245) if dark else QColor(17, 22, 34, 242)
-        f = QFont(FONT_FAMILY, 9, QFont.Weight.Black)
-        p.setFont(f)
-        p.setPen(fg)
-        txt = QFontMetrics(f).elidedText(self.currentText(), Qt.TextElideMode.ElideRight, max(12, int(w - 42)))
-        p.drawText(QRectF(15.0, 0.0, max(10.0, w - 42.0), h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, txt)
+    def _tick(self):
+        self._hv += (self._goal - self._hv) * 0.25
+        if abs(self._goal - self._hv) < 0.015:
+            self._hv = self._goal
+            self._tmr.stop()
+        self.update()
 
-        # Rounded chevron vector indicator on right
-        cx, cy = w - 18.0, h * 0.5
-        p.setPen(QPen(fg, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        p.drawLine(QPointF(cx - 4.2, cy - 2.0), QPointF(cx, cy + 2.4))
-        p.drawLine(QPointF(cx, cy + 2.4), QPointF(cx + 4.2, cy - 2.0))
+    def enterEvent(self, event):
+        self._goal = 1.0
+        if not self._tmr.isActive():
+            self._tmr.start(10)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._goal = 0.0
+        if not self._tmr.isActive():
+            self._tmr.start(10)
+        super().leaveEvent(event)
+
+    def restyle(self):
+        _style_glass_combo_popup(self)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        _paint_glass_combo(self, p, self._hv)
 
 
 class GlassCapsuleButton(QAbstractButton):
@@ -8707,6 +9222,7 @@ class GlassCapsuleButton(QAbstractButton):
         self._hv = 0.0
         self._goal = 0.0
         self.setFixedHeight(self._h)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._tmr = QTimer(self)
         self._tmr.timeout.connect(self._tick)
@@ -8784,22 +9300,23 @@ class GlassCapsuleButton(QAbstractButton):
         p.setBrush(bg)
         p.drawRoundedRect(r, rad, rad)
 
-        # Specular glass sheen on top half
-        sheen = QLinearGradient(r.topLeft(), QPointF(r.left(), r.center().y()))
-        sheen.setColorAt(0.0, QColor(255, 255, 255, 72 if self.variant == "accent" else (40 if dark else 115)))
-        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-        p.setBrush(sheen)
-        p.drawRoundedRect(r.adjusted(1.5, 1.0, -1.5, -r.height() * 0.44), rad * 0.85, rad * 0.85)
+        fx = glass_fx_for(self)
+        draw_liquid_glass_lens_fx(
+            p, r, rad, is_dark=dark, fx=fx, hover=hv,
+            press=1.0 if self.isDown() else 0.0,
+            tint=accent_light() if self.variant == "accent" else None,
+        )
 
         if self.variant == "emerald":
             rim_col = QColor(72, 238, 172, int(155 + 65 * hv)) if dark else QColor(15, 132, 84, int(160 + 65 * hv))
             p.setPen(QPen(rim_col, 1.45))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(r, rad, rad)
+            draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.2, alpha_mul=0.55 + 0.35 * hv, tint=QColor(72, 238, 172), fx=fx)
         elif self.variant == "accent":
-            draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.45, alpha_mul=0.88 + 0.12 * hv, tint=accent_light())
+            draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.45, alpha_mul=0.88 + 0.12 * hv, tint=accent_light(), fx=fx)
         else:
-            draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.4, alpha_mul=0.72 + 0.25 * hv)
+            draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.4, alpha_mul=0.72 + 0.25 * hv, fx=fx)
 
         if self.variant == "accent":
             fg = QColor(255, 255, 255)
@@ -8915,8 +9432,10 @@ class MixCard(QAbstractButton):
         p.setBrush(card_bg)
         p.setPen(Qt.PenStyle.NoPen)
         p.drawPath(card_path)
+        fx = glass_fx_for(self)
+        draw_liquid_glass_lens_fx(p, card_r, 26.0, is_dark=dark, fx=fx, hover=hv, press=pr, tint=self.accent_badge if self.accent_badge.isValid() else accent_light())
         draw_glass_bevel_rim(p, card_r, 26.0, is_dark=dark, width=1.25 + 0.55 * hv,
-                             alpha_mul=0.38 + 0.62 * hv, tint=accent_light() if hv > 0.2 else None)
+                             alpha_mul=0.38 + 0.62 * hv, tint=accent_light() if hv > 0.2 else None, fx=fx)
 
         if hv > 0.02 and not GLASS_LOW_DETAIL[0]:
             p.save()
@@ -9109,8 +9628,10 @@ class ArtistSpotCard(QAbstractButton):
         p.setBrush(QColor(255, 255, 255, int(18 + 26 * hv)) if dark else QColor(255, 255, 255, int(170 + 48 * hv)))
         p.setPen(Qt.PenStyle.NoPen)
         p.drawPath(card_path)
+        fx = glass_fx_for(self)
+        draw_liquid_glass_lens_fx(p, card_r, 26.0, is_dark=dark, fx=fx, hover=hv, press=pr, tint=accent_light())
         draw_glass_bevel_rim(p, card_r, 26.0, is_dark=dark, width=1.25 + 0.55 * hv,
-                             alpha_mul=0.38 + 0.62 * hv, tint=accent_light() if hv > 0.2 else None)
+                             alpha_mul=0.38 + 0.62 * hv, tint=accent_light() if hv > 0.2 else None, fx=fx)
         if hv > 0.02 and not GLASS_LOW_DETAIL[0]:
             p.save()
             p.setClipPath(card_path)
@@ -9641,7 +10162,7 @@ class HomePage(SmoothWheelMixin, QScrollArea):
             return
         s = songs[0]
         row = next((i for i, x in enumerate(self.songs) if x.get("id") == s.get("id")), -1)
-        menu = QMenu(self)
+        menu = LiquidGlassMenu(self)
         if row >= 0:
             menu.addAction("▶  Play Now", lambda: self.play_row(row))
         else:
@@ -9862,7 +10383,8 @@ class TopResultCard(QFrame):
         p.fillRect(r, QBrush(rg))
         p.restore()
 
-        draw_glass_bevel_rim(p, r, 30.0, is_dark=dark, width=1.6 + 0.35 * hv, tint=tc if hv > 0.2 else None)
+        draw_liquid_glass_lens_fx(p, r, 30.0, is_dark=dark, fx=glass_fx_for(self), hover=hv, press=pr, tint=tc)
+        draw_glass_bevel_rim(p, r, 30.0, is_dark=dark, width=1.6 + 0.35 * hv, tint=tc if hv > 0.2 else None, fx=glass_fx_for(self))
 
         # 104x104 Song Artwork with ambient shadow + hover Play scrim
         art_r = QRectF(r.left() + 18.0, r.center().y() - 52.0, 104.0, 104.0)
@@ -10008,12 +10530,18 @@ class SearchSongDelegate(QStyledItemDelegate):
             painter.setBrush(bg)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawRoundedRect(r, 22.0, 22.0)
-            draw_glass_bevel_rim(painter, r, 22.0, is_dark=dark, width=1.55, tint=accent_light())
+            fx = glass_fx_for(lst.viewport() if hasattr(lst, "viewport") else lst) if (hov or is_sel) else None
+            if hov:
+                draw_liquid_glass_lens_fx(painter, r, 22.0, is_dark=dark, fx=fx, hover=1.0, tint=accent_light())
+            draw_glass_bevel_rim(painter, r, 22.0, is_dark=dark, width=1.55, tint=accent_light(), fx=fx)
         else:
-            painter.setBrush(QColor(255, 255, 255, 13) if dark else QColor(255, 255, 255, 148))
+            painter.setBrush(QColor(255, 255, 255, 24 if hov else 13) if dark else QColor(255, 255, 255, 190 if hov else 148))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawRoundedRect(r, 22.0, 22.0)
-            draw_glass_bevel_rim(painter, r, 22.0, is_dark=dark, width=1.1, alpha_mul=0.35)
+            fx = glass_fx_for(lst.viewport() if hasattr(lst, "viewport") else lst) if hov else None
+            if hov:
+                draw_liquid_glass_lens_fx(painter, r, 22.0, is_dark=dark, fx=fx, hover=1.0)
+            draw_glass_bevel_rim(painter, r, 22.0, is_dark=dark, width=1.25 if hov else 1.1, alpha_mul=0.72 if hov else 0.35, fx=fx)
 
         # 54x54 Song Artwork Thumbnail
         art_r = QRectF(r.left() + 10.0, r.center().y() - 27.0, 54.0, 54.0)
@@ -10384,7 +10912,7 @@ class SearchPage(SmoothWheelMixin, QScrollArea):
         self.search_input.setPlaceholderText("Search official songs, artists, albums, or offline library…")
         self.search_input.setFixedHeight(42)
         self.search_input.returnPressed.connect(lambda: win.open_search({"q": self.search_input.text().strip(), "source": getattr(self, "_active_src", "all")}))
-        self.btn_search = QPushButton("Search")
+        self.btn_search = LiquidGlassButton("Search", variant="accent")
         self.btn_search.setFixedHeight(42)
         self.btn_search.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_search.clicked.connect(lambda: win.open_search({"q": self.search_input.text().strip(), "source": getattr(self, "_active_src", "all")}))
@@ -10456,10 +10984,7 @@ class SearchPage(SmoothWheelMixin, QScrollArea):
         self.table.restyle()
         self.top_card.update()
         dark = bool(SETTINGS.get("dark", True))
-        self.btn_search.setStyleSheet(
-            f"QPushButton {{ background: {accent_hex()}; color: #ffffff; border: 2px solid rgba(255, 255, 255, 0.48); border-radius: 19px; min-height: 0; padding: 6px 24px; font-weight: 900; font-size: 10pt; }} "
-            f"QPushButton:hover {{ background: {accent_light().name()}; border-color: rgba(255, 255, 255, 0.78); }}"
-        )
+        self.btn_search.update()
         bg = "rgba(255, 255, 255, 0.12)" if dark else "rgba(246, 249, 255, 0.74)"
         bd = "rgba(255, 255, 255, 0.28)" if dark else "rgba(20, 28, 48, 0.20)"
         fg = "rgba(235, 240, 252, 0.92)" if dark else "#111622"
@@ -10569,6 +11094,7 @@ class GlassBackButton(QAbstractButton):
         super().__init__(parent)
         self.label_text = text
         self.setFixedSize(92, 34)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip("Go Back")
         self._hv = 0.0
@@ -10619,9 +11145,12 @@ class GlassBackButton(QAbstractButton):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(bg)
         p.drawRoundedRect(r, rad, rad)
+        fx = glass_fx_for(self) if enabled else None
+        if enabled:
+            draw_liquid_glass_lens_fx(p, r, rad, is_dark=dark, fx=fx, hover=hv, press=1.0 if self.isDown() else 0.0)
         draw_glass_bevel_rim(
             p, r, rad, is_dark=dark, width=1.45,
-            alpha_mul=(0.95 if hv > 0.2 else 0.72) if enabled else 0.35,
+            alpha_mul=(0.95 if hv > 0.2 else 0.72) if enabled else 0.35, fx=fx,
         )
 
         fg = (QColor(246, 250, 255, 248 if enabled else 96) if dark
@@ -10644,6 +11173,7 @@ class DolbyAtmosPillButton(QAbstractButton):
         self._hv = 0.0
         self._goal = 0.0
         self.setFixedHeight(26)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip("Dolby Atmos Spatial Audio — click for spatial controls")
         self._tmr = QTimer(self)
@@ -10706,19 +11236,20 @@ class DolbyAtmosPillButton(QAbstractButton):
         p.setBrush(bg)
         p.drawRoundedRect(r, rad, rad)
 
-        # Specular glass sheen on top half
-        sheen = QLinearGradient(r.topLeft(), QPointF(r.left(), r.center().y()))
-        sheen.setColorAt(0.0, QColor(255, 255, 255, 70 if self._active else (38 if dark else 110)))
-        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-        p.setBrush(sheen)
-        p.drawRoundedRect(r.adjusted(1.5, 1.0, -1.5, -r.height() * 0.42), rad * 0.85, rad * 0.85)
+        fx = glass_fx_for(self)
+        draw_liquid_glass_lens_fx(
+            p, r, rad, is_dark=dark, fx=fx, hover=hv,
+            press=1.0 if self.isDown() else 0.0,
+            tint=QColor(56, 189, 248) if self._active else None,
+        )
 
         if self._active:
             p.setPen(QPen(QColor(186, 230, 253, int(215 + 38 * hv)), 1.4))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(r, rad, rad)
+            draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.2, alpha_mul=0.72 + 0.28 * hv, tint=QColor(186, 230, 253), fx=fx)
         else:
-            draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.35, alpha_mul=(0.95 if hv > 0.2 else 0.72))
+            draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.35, alpha_mul=(0.95 if hv > 0.2 else 0.72), fx=fx)
 
         if self._active:
             fg = QColor(242, 250, 255, 252)
@@ -10749,6 +11280,7 @@ class DetailOrbButton(QAbstractButton):
         super().__init__(parent)
         self.kind = kind
         self.setFixedSize(int(size), int(size))
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         if tooltip:
             self.setToolTip(tooltip)
@@ -10793,7 +11325,9 @@ class DetailOrbButton(QAbstractButton):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(grad)
             p.drawEllipse(r)
-            draw_glass_bevel_rim(p, r, r.width() * 0.5, is_dark=True, width=1.8, alpha_mul=0.95)
+            fx = glass_fx_for(self)
+            draw_liquid_glass_lens_fx(p, r, r.width() * 0.5, is_dark=True, fx=fx, hover=hv, press=1.0 if self.isDown() else 0.0, tint=ac.lighter(135))
+            draw_glass_bevel_rim(p, r, r.width() * 0.5, is_dark=True, width=1.8, alpha_mul=0.95, fx=fx)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(255, 255, 255, 250))
             cx, cy = r.center().x(), r.center().y()
@@ -10818,7 +11352,9 @@ class DetailOrbButton(QAbstractButton):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(bg)
         p.drawEllipse(r)
-        draw_glass_bevel_rim(p, r, r.width() * 0.5, is_dark=dark, width=1.5, alpha_mul=0.95 if hv > 0.2 else 0.72)
+        fx = glass_fx_for(self)
+        draw_liquid_glass_lens_fx(p, r, r.width() * 0.5, is_dark=dark, fx=fx, hover=hv, press=1.0 if self.isDown() else 0.0, tint=accent_light() if hv > 0.2 else None)
+        draw_glass_bevel_rim(p, r, r.width() * 0.5, is_dark=dark, width=1.5, alpha_mul=0.95 if hv > 0.2 else 0.72, fx=fx)
 
         cx, cy = r.center().x(), r.center().y()
         p.setPen(QPen(fg, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
@@ -10992,7 +11528,8 @@ class ConnectPrompt(QWidget):
         text = QLabel("Browse your albums, artists and playlists from Navidrome, Jellyfin\nor any OpenSubsonic server, and play them here.")
         text.setAlignment(Qt.AlignmentFlag.AlignCenter)
         text.setStyleSheet("color: rgba(150, 156, 168, 0.98); font-size: 10.5pt;")
-        self.button = QPushButton("Connect to a server…")
+        self.button = LiquidGlassButton("Connect to a server…", variant="primary")
+        self.button.setFixedHeight(42)
         self.button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.button.clicked.connect(win.open_server_dialog)
         v.addStretch(1)
@@ -11003,9 +11540,7 @@ class ConnectPrompt(QWidget):
         v.addStretch(2)
 
     def restyle(self):
-        self.button.setStyleSheet(f"QPushButton {{ background: {accent_hex()}; color: #ffffff; border: 2px solid rgba(255, 255, 255, 0.42); border-radius: 20px;"
-                                  f" padding: 10px 24px; font-weight: 800; font-size: 10.5pt; }}"
-                                  f" QPushButton:hover {{ background: {accent_light().name()}; }}")
+        self.button.update()
 
 class ServerDialog(LiquidGlassDialog):
     def __init__(self, win):
@@ -11033,14 +11568,14 @@ class ServerDialog(LiquidGlassDialog):
 
         cbtns = QHBoxLayout()
         cbtns.setSpacing(8)
-        btn_cloud_use = QPushButton("Connect to Cloud")
+        btn_cloud_use = LiquidGlassButton("Connect to Cloud", variant="primary")
         btn_cloud_use.setObjectName("primaryGlassBtn")
         btn_cloud_use.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_cloud_use.clicked.connect(self.connect_local_cloud)
-        btn_cloud_up = QPushButton("Upload Song")
+        btn_cloud_up = LiquidGlassButton("Upload Song")
         btn_cloud_up.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_cloud_up.clicked.connect(self.upload_to_cloud)
-        btn_cloud_web = QPushButton("Open Web Player")
+        btn_cloud_web = LiquidGlassButton("Open Web Player")
         btn_cloud_web.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_cloud_web.clicked.connect(self.open_cloud_web)
         cbtns.addWidget(btn_cloud_use)
@@ -11053,7 +11588,7 @@ class ServerDialog(LiquidGlassDialog):
         ev = ext_card.body_layout()
         ev.setSpacing(7)
         ev.addWidget(QLabel("Server type"))
-        self.combo_type = QComboBox()
+        self.combo_type = GlassComboBox()
         self.combo_type.addItem("Navidrome / Subsonic / OpenSubsonic", "subsonic")
         self.combo_type.addItem("Jellyfin", "jellyfin")
         self.combo_type.setCurrentIndex(max(0, self.combo_type.findData(cfg.get("type", "subsonic"))))
@@ -11082,11 +11617,11 @@ class ServerDialog(LiquidGlassDialog):
 
         row = QHBoxLayout()
         row.setSpacing(8)
-        self.btn_disconnect = QPushButton("Disconnect")
+        self.btn_disconnect = LiquidGlassButton("Disconnect", variant="danger")
         self.btn_disconnect.setObjectName("dangerGlassBtn")
         self.btn_disconnect.setVisible(bool(cfg.get("url")))
-        btn_cancel = QPushButton("Cancel")
-        self.btn_connect = QPushButton("Connect")
+        btn_cancel = LiquidGlassButton("Cancel")
+        self.btn_connect = LiquidGlassButton("Connect", variant="primary")
         self.btn_connect.setObjectName("primaryGlassBtn")
         self.btn_connect.setDefault(True)
         self.btn_disconnect.clicked.connect(self.disconnect_clicked)
@@ -11260,6 +11795,7 @@ class ToggleIconButton(QAbstractButton):
         self.kind = kind
         self.mode = "off"                   # shuffle/fullscreen: off/on   repeat: off/all/one
         self.setFixedSize(32, 32)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setToolTip(self._tip_for(self.mode))
 
@@ -11282,9 +11818,19 @@ class ToggleIconButton(QAbstractButton):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         on = self.mode != "off"
         dark = bool(SETTINGS.get("dark", True))
+        hov = self.underMouse()
+        if on or hov:
+            orb = QRectF(1.0, 1.0, float(self.width()) - 2.0, float(self.height()) - 2.0)
+            rad = orb.width() * 0.5
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 34 if on else 22) if dark else QColor(255, 255, 255, 190 if on else 155))
+            painter.drawEllipse(orb)
+            fx = glass_fx_for(self)
+            draw_liquid_glass_lens_fx(painter, orb, rad, is_dark=dark, fx=fx, hover=1.0 if hov else 0.45, tint=accent_light() if on else None)
+            draw_glass_bevel_rim(painter, orb, rad, is_dark=dark, width=1.2, alpha_mul=0.88 if on else 0.70, fx=fx)
         idle = QColor(170, 176, 190) if dark else QColor(88, 94, 108)
         hover = QColor(255, 255, 255) if dark else QColor(20, 22, 28)
-        col = (accent_light() if dark else accent()) if on else (hover if self.underMouse() else idle)
+        col = (accent_light() if dark else accent()) if on else (hover if hov else idle)
         pen = QPen(col, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -11348,6 +11894,7 @@ class HeartButton(QAbstractButton):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedSize(30, 30)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.liked = False
         self._t = 1.0
@@ -11377,6 +11924,17 @@ class HeartButton(QAbstractButton):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        dark = bool(SETTINGS.get("dark", True))
+        hov = self.underMouse()
+        if hov or (self.liked and self.isEnabled()):
+            orb = QRectF(1.0, 1.0, float(self.width()) - 2.0, float(self.height()) - 2.0)
+            rad = orb.width() * 0.5
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 28 if hov else 16) if dark else QColor(255, 255, 255, 175 if hov else 125))
+            painter.drawEllipse(orb)
+            fx = glass_fx_for(self)
+            draw_liquid_glass_lens_fx(painter, orb, rad, is_dark=dark, fx=fx, hover=1.0 if hov else 0.4, tint=accent_light() if self.liked else None)
+            draw_glass_bevel_rim(painter, orb, rad, is_dark=dark, width=1.15, alpha_mul=0.82 if hov else 0.55, fx=fx)
         cx, cy = self.width() / 2.0, self.height() / 2.0 + 1.0
         scale = 1.0 + 0.3 * math.sin(math.pi * self._t)
         painter.translate(cx, cy)
@@ -11499,19 +12057,21 @@ class ChipBar(QWidget):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QBrush(ow_grad))
         painter.drawRoundedRect(outer, orad, orad)
-        draw_glass_bevel_rim(painter, outer, orad, is_dark=dark, width=1.25, alpha_mul=0.58)
+        fx = glass_fx_for(self)
+        draw_glass_bevel_rim(painter, outer, orad, is_dark=dark, width=1.25, alpha_mul=0.58, fx=fx)
 
         pad = 3.0
         seg_w = (w - 2.0 * pad) / n
         pill_h = h - 2.0 * pad
         prad = pill_h * 0.5
 
-        # Hover tint on inactive segment
+        # Hover tint on inactive segment with optical lens shimmer
         if 0 <= self._hover_idx < n and self._hover_idx != self._index_of(self.current):
             hr = QRectF(pad + self._hover_idx * seg_w, pad, seg_w, pill_h)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 255, 255, 24) if dark else QColor(255, 255, 255, 92))
             painter.drawRoundedRect(hr, prad, prad)
+            draw_liquid_glass_lens_fx(painter, hr, prad, is_dark=dark, fx=fx, hover=0.9)
 
         # Floating luminous iOS 27 crystal selection capsule
         px = pad + self._pill_pos * seg_w
@@ -11533,7 +12093,8 @@ class ChipBar(QWidget):
             g.setColorAt(1.0, QColor(236, 242, 255, 232))
             painter.setBrush(QBrush(g))
             painter.drawRoundedRect(pr, prad, prad)
-        draw_glass_bevel_rim(painter, pr, prad, is_dark=dark, width=1.55, alpha_mul=0.95)
+        draw_liquid_glass_lens_fx(painter, pr, prad, is_dark=dark, fx=fx, hover=1.0)
+        draw_glass_bevel_rim(painter, pr, prad, is_dark=dark, width=1.55, alpha_mul=0.95, fx=fx)
 
         # Segment labels (smoothly switch to crisp icons below 42px per pill so nothing overlaps or truncates awkwardly)
         if seg_w < 42.0:
@@ -11675,10 +12236,13 @@ class NavDelegate(QStyledItemDelegate):
         r = QRectF(option.rect).adjusted(2, 2, -2, -2)
 
         if t > 0.01 and not selected:
+            vp = self.parent().viewport() if (self.parent() is not None and hasattr(self.parent(), "viewport")) else self.parent()
+            fx = glass_fx_for(vp)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(255, 255, 255, int(22 * t)) if dark else QColor(255, 255, 255, int(145 * t)))
+            painter.setBrush(QColor(255, 255, 255, int(24 * t)) if dark else QColor(255, 255, 255, int(152 * t)))
             painter.drawRoundedRect(r, 18.0, 18.0)
-            draw_glass_bevel_rim(painter, r, 18.0, is_dark=dark, width=1.6, alpha_mul=t * 0.85)
+            draw_liquid_glass_lens_fx(painter, r, 18.0, is_dark=dark, fx=fx, hover=t)
+            draw_glass_bevel_rim(painter, r, 18.0, is_dark=dark, width=1.6, alpha_mul=t * 0.88, fx=fx)
 
         compact = getattr(self.parent(), "compact", False)
         if dark:
@@ -11778,7 +12342,8 @@ class NavList(HoverFadeMixin, QListWidget):
                 painter.drawRoundedRect(pill.translated(0, 1.5), rad, rad)
                 painter.setBrush(QColor(255, 255, 255, 236))
                 painter.drawRoundedRect(pill, rad, rad)
-            draw_glass_bevel_rim(painter, pill, rad, is_dark=dark, width=1.5, alpha_mul=0.85)
+            draw_liquid_glass_lens_fx(painter, pill, rad, is_dark=dark, fx=glass_fx_for(self.viewport()), hover=0.85)
+            draw_glass_bevel_rim(painter, pill, rad, is_dark=dark, width=1.5, alpha_mul=0.90, fx=glass_fx_for(self.viewport()))
             painter.end()
         super().paintEvent(event)
 
@@ -11797,6 +12362,8 @@ class OfflineTrackDelegate(QStyledItemDelegate):
         r = QRectF(option.rect).adjusted(2, 2, -2, -2)
         rad = 18.0
 
+        vp = self.parent().viewport() if (self.parent() is not None and hasattr(self.parent(), "viewport")) else self.parent()
+        fx = glass_fx_for(vp) if (selected or t > 0.01) else None
         if selected:
             g = QLinearGradient(r.topLeft(), r.bottomRight())
             g.setColorAt(0.0, accent(165 if dark else 200))
@@ -11804,12 +12371,14 @@ class OfflineTrackDelegate(QStyledItemDelegate):
             painter.setBrush(QBrush(g))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawRoundedRect(r, rad, rad)
-            draw_glass_bevel_rim(painter, r, rad, is_dark=dark, width=1.45, tint=accent_light())
+            draw_liquid_glass_lens_fx(painter, r, rad, is_dark=dark, fx=fx, hover=max(t, 0.4), tint=accent_light())
+            draw_glass_bevel_rim(painter, r, rad, is_dark=dark, width=1.45, tint=accent_light(), fx=fx)
         elif t > 0.01:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(255, 255, 255, int(22 * t)) if dark else QColor(255, 255, 255, int(140 * t)))
+            painter.setBrush(QColor(255, 255, 255, int(24 * t)) if dark else QColor(255, 255, 255, int(152 * t)))
             painter.drawRoundedRect(r, rad, rad)
-            draw_glass_bevel_rim(painter, r, rad, is_dark=dark, width=1.2, alpha_mul=t * 0.72)
+            draw_liquid_glass_lens_fx(painter, r, rad, is_dark=dark, fx=fx, hover=t)
+            draw_glass_bevel_rim(painter, r, rad, is_dark=dark, width=1.25, alpha_mul=t * 0.78, fx=fx)
 
         icon_col = QColor(255, 255, 255) if selected else (accent_light() if liked else (QColor(185, 192, 205) if dark else QColor(110, 115, 125)))
         compact = getattr(self.parent(), "compact", False) or (r.width() < 92)
@@ -12107,10 +12676,12 @@ class QuickTile(QAbstractButton):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(255, 255, 255, int(13 + 22 * hv)) if dark else QColor(246, 249, 255, int(142 + 46 * hv)))
         painter.drawPath(path)
+        fx = glass_fx_for(self)
+        draw_liquid_glass_lens_fx(painter, rect, 20.0, is_dark=dark, fx=fx, hover=hv, press=1.0 if self.isDown() else 0.0, tint=accent_light() if hv > 0.2 else None)
         draw_glass_bevel_rim(
             painter, rect, 20.0, is_dark=dark, width=1.15 + 0.45 * hv,
             alpha_mul=0.38 + 0.62 * hv,
-            tint=accent_light() if hv > 0.2 else (None if dark else QColor(90, 110, 148)),
+            tint=accent_light() if hv > 0.2 else (None if dark else QColor(90, 110, 148)), fx=fx,
         )
         painter.save()
         painter.setClipPath(path)
@@ -12429,6 +13000,13 @@ class FrostedGlassFrame(QFrame):
                     )
                     self._glass_key = gkey
                 QPainter(self).drawPixmap(0, 0, self._glass_cache)
+                fx = glass_fx_for(self)
+                if fx is not None:
+                    r_fx = QRectF(0.0, 0.0, float(w), float(h))
+                    rad_fx = self.radius if self.radius > 0.0 else 30.0
+                    gp_fx = QPainter(self)
+                    draw_liquid_glass_lens_fx(gp_fx, r_fx, rad_fx, is_dark=self.is_dark, fx=fx, hover=0.3)
+                    draw_glass_bevel_rim(gp_fx, r_fx, rad_fx, is_dark=self.is_dark, width=1.55, fx=fx, chromatic=0.0)
                 return
 
         gkey = (w, h, float(self.radius), bool(self.is_dark))
@@ -12436,11 +13014,18 @@ class FrostedGlassFrame(QFrame):
             pm = QPixmap(w, h)
             pm.fill(Qt.GlobalColor.transparent)
             gp = QPainter(pm)
-            draw_apple_liquid_glass(gp, QRectF(0.0, 0.0, float(w), float(h)), radius=self.radius, is_dark=self.is_dark, fx=glass_fx_for(self))
+            draw_apple_liquid_glass(gp, QRectF(0.0, 0.0, float(w), float(h)), radius=self.radius, is_dark=self.is_dark, fx=None)
             gp.end()
             self._glass_cache = pm
             self._glass_key = gkey
         QPainter(self).drawPixmap(0, 0, self._glass_cache)
+        fx = glass_fx_for(self)
+        if fx is not None:
+            r_fx = QRectF(0.0, 0.0, float(w), float(h))
+            rad_fx = self.radius if self.radius > 0.0 else 30.0
+            gp_fx = QPainter(self)
+            draw_liquid_glass_lens_fx(gp_fx, r_fx, rad_fx, is_dark=self.is_dark, fx=fx, hover=0.3)
+            draw_glass_bevel_rim(gp_fx, r_fx, rad_fx, is_dark=self.is_dark, width=1.55, fx=fx, chromatic=0.0)
 
 # -------------------------------------------------------------------------
 # FLOATING LIQUID GLASS OVERLAY SEARCH WIDGET
@@ -12969,7 +13554,7 @@ class LyricsSearchDialog(QDialog):
         self.title_in.setPlaceholderText("Song title…")
         self.artist_in = QLineEdit(artist)
         self.artist_in.setPlaceholderText("Artist (optional)…")
-        self.btn_go = QPushButton("Search")
+        self.btn_go = LiquidGlassButton("Search", variant="accent")
         self.btn_go.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_go.clicked.connect(self.run_search)
         self.title_in.returnPressed.connect(self.run_search)
@@ -12990,9 +13575,9 @@ class LyricsSearchDialog(QDialog):
 
         bot = QHBoxLayout()
         bot.addStretch(1)
-        cancel_b = QPushButton("Cancel")
+        cancel_b = LiquidGlassButton("Cancel")
         cancel_b.clicked.connect(self.reject)
-        ok_b = QPushButton("Use Selected")
+        ok_b = LiquidGlassButton("Use Selected", variant="primary")
         ok_b.clicked.connect(self.accept_selected)
         bot.addWidget(cancel_b)
         bot.addWidget(ok_b)
@@ -13286,7 +13871,7 @@ class LyricsPanel(QWidget):
                 event.accept()
                 return
             if event.button() == Qt.MouseButton.RightButton:
-                menu = QMenu(self)
+                menu = LiquidGlassMenu(self)
                 if hit_txt:
                     menu.addAction("Copy Lyric Line", lambda t=hit_txt: self.copy_line_requested.emit(t))
                 if self.synced:
@@ -13307,7 +13892,7 @@ class LyricsPanel(QWidget):
                 event.accept()
                 return
         elif event.button() == Qt.MouseButton.RightButton:
-            menu = QMenu(self)
+            menu = LiquidGlassMenu(self)
             menu.addAction("Search Online Lyrics…", self.search_lyrics_requested.emit)
             menu.exec(self.mapToGlobal(event.position().toPoint()))
             event.accept()
@@ -13509,7 +14094,9 @@ class NowPlayingPlayBar(QFrame):
         painter.fillRect(r, QBrush(sheen))
         painter.restore()
 
-        draw_glass_bevel_rim(painter, outer, self.radius, is_dark=self.is_dark, width=1.65, tint=hi or t_col)
+        fx = glass_fx_for(self)
+        draw_liquid_glass_lens_fx(painter, outer, self.radius, is_dark=self.is_dark, fx=fx, hover=0.45 if self.underMouse() else 0.0, tint=hi or t_col)
+        draw_glass_bevel_rim(painter, outer, self.radius, is_dark=self.is_dark, width=1.65, tint=hi or t_col, fx=fx)
 
 
 class NowPlayingGlassCard(QFrame):
@@ -13589,11 +14176,7 @@ class OxygenAssistantDialog(LiquidGlassDialog):
             ("Dolby Atmos", "enable dolby atmos"),
             ("What's Playing", "what song is playing"),
         ):
-            b = QPushButton(lbl)
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setStyleSheet(
-                "QPushButton { border-radius: 14px; padding: 5px 11px; font-size: 8.5pt; font-weight: 800; }"
-            )
+            b = LiquidGlassButton(lbl, variant="pill", compact=True)
             b.clicked.connect(lambda _=False, c=cmd: self._submit(c))
             quick_row.addWidget(b)
         quick_row.addStretch(1)
@@ -13970,6 +14553,10 @@ class OxygenMusic(QMainWindow):
             self.stage._live_pos_fn = self.player.position
         self.init_bg_video()
         self.init_dot_cursor()
+        self._lg_filter = _LiquidGlassEventFilter(self)
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.installEventFilter(self._lg_filter)
         self.init_tray()
         self.init_mpris()
         self.connect_signals()
@@ -14185,11 +14772,8 @@ class OxygenMusic(QMainWindow):
         np_top_row.setContentsMargins(0, 0, 0, 0)
         np_top_row.setSpacing(8)
 
-        self.np_util_pill = QFrame()
+        self.np_util_pill = LiquidGlassCapsuleFrame(radius=17.0)
         self.np_util_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.np_util_pill.setStyleSheet(
-            "QFrame { background: rgba(255, 255, 255, 0.13); border: 1.4px solid rgba(255, 255, 255, 0.22); border-radius: 17px; }"
-        )
         np_util_row = QHBoxLayout(self.np_util_pill)
         np_util_row.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
         np_util_row.setContentsMargins(8, 2, 8, 2)
@@ -14212,50 +14796,34 @@ class OxygenMusic(QMainWindow):
         np_util_row.addWidget(self.np_btn_queue)
         np_top_row.addWidget(self.np_util_pill)
 
-        np_pill_qss = (
-            "QPushButton { background: rgba(255, 255, 255, 0.13); border: 1.3px solid rgba(255, 255, 255, 0.22); "
-            "border-radius: 15px; padding: 5px 11px; font-size: 8.4pt; font-weight: 900; color: rgba(246, 248, 255, 0.96); } "
-            "QPushButton:hover { background: rgba(255, 255, 255, 0.24); border-color: rgba(255, 255, 255, 0.48); }"
-        )
-
-        self.np_sync_pill = QPushButton("⏱ Sync")
-        self.np_sync_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.np_sync_pill = LiquidGlassButton("⏱ Sync", variant="pill", compact=True)
         self.np_sync_pill.setToolTip("Adjust lyrics timing offset (or right-click any lyric line to snap it to now)")
         self.np_sync_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.np_sync_pill.setStyleSheet(np_pill_qss)
         self.np_sync_pill.clicked.connect(self.open_lyrics_sync_menu)
         np_top_row.addWidget(self.np_sync_pill)
 
-        self.np_vibe_pill = QPushButton("✨ Vibe ▾")
-        self.np_vibe_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.np_vibe_pill = LiquidGlassButton("✨ Vibe ▾", variant="pill", compact=True)
         self.np_vibe_pill.setToolTip("Audio Vibe (Slowed / Sped Up / Reverb / Bass) & Sleep Timer")
         self.np_vibe_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.np_vibe_pill.setStyleSheet(np_pill_qss)
         self.np_vibe_pill.clicked.connect(self.open_vibe_menu)
         np_top_row.addWidget(self.np_vibe_pill)
 
-        self.np_ai_pill = QPushButton("⚡ AI Enhance ▾")
-        self.np_ai_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.np_ai_pill = LiquidGlassButton("⚡ AI Enhance ▾", variant="pill", compact=True)
         self.np_ai_pill.setToolTip("Adaptive AI Audio Mastering (Studio / Vocal Clarity / Bass / Hi-Res Upscale)")
         self.np_ai_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.np_ai_pill.setStyleSheet(np_pill_qss)
         self.np_ai_pill.clicked.connect(self.open_ai_enhance_menu)
         np_top_row.addWidget(self.np_ai_pill)
 
-        self.np_source_pill = QPushButton("♫  OxygenMusic  ▾")
+        self.np_source_pill = LiquidGlassButton("♫  OxygenMusic  ▾", variant="pill", compact=True)
         self.np_source_pill.setMinimumWidth(72)
-        self.np_source_pill.setCursor(Qt.CursorShape.PointingHandCursor)
         self.np_source_pill.setToolTip("Switch lyrics version or search online lyrics")
         self.np_source_pill.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        self.np_source_pill.setStyleSheet(np_pill_qss)
         self.np_source_pill.clicked.connect(self.open_lyrics_menu)
         np_top_row.addWidget(self.np_source_pill)
 
-        self.np_assistant_pill = QPushButton("🎙 Ask AI")
-        self.np_assistant_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.np_assistant_pill = LiquidGlassButton("🎙 Ask AI", variant="pill", compact=True)
         self.np_assistant_pill.setToolTip("Open AI Song Assistant & Amazon Alexa Control (Ctrl+Space)")
         self.np_assistant_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.np_assistant_pill.setStyleSheet(np_pill_qss)
         self.np_assistant_pill.clicked.connect(self.open_assistant_dialog)
         np_top_row.addWidget(self.np_assistant_pill)
 
@@ -14456,8 +15024,7 @@ class OxygenMusic(QMainWindow):
         qtitle.setStyleSheet("font-size: 12pt; font-weight: 700;")
         self.queue_count = QLabel("")
         self.queue_count.setStyleSheet("font-size: 8.5pt; color: rgba(150, 156, 168, 0.95);")
-        btn_clear_queue = QPushButton("Clear")
-        btn_clear_queue.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_clear_queue = LiquidGlassButton("Clear", variant="pill", compact=True)
         btn_clear_queue.clicked.connect(self.clear_queue)
         qh.addWidget(qtitle)
         qh.addWidget(self.queue_count)
@@ -14853,7 +15420,7 @@ class OxygenMusic(QMainWindow):
         self.toast(f"Lyrics synced ({self._lyrics_offset_ms / 1000.0:+.1f}s)", 1600)
 
     def open_lyrics_sync_menu(self):
-        menu = QMenu(self)
+        menu = LiquidGlassMenu(self)
         menu.addAction("Earlier (-5.0s)", lambda: self._nudge_lyrics_offset(-5000))
         menu.addAction("Earlier (-2.0s)", lambda: self._nudge_lyrics_offset(-2000))
         menu.addAction("Earlier (-0.5s)", lambda: self._nudge_lyrics_offset(-500))
@@ -14949,7 +15516,7 @@ class OxygenMusic(QMainWindow):
         dlg.exec()
 
     def open_lyrics_menu(self):
-        menu = QMenu(self)
+        menu = LiquidGlassMenu(self)
         menu.addAction("Search Online Lyrics…", self.open_lyrics_search_dialog)
         if self._lyrics_candidates:
             menu.addSeparator()
@@ -14986,10 +15553,14 @@ class OxygenMusic(QMainWindow):
         self._sync_layout_checkbox("show_queue", opened)
 
     def tick_glass(self):
-        GLASS_LIGHT[2] = False
-        if GLASS_RIPPLES:
-            GLASS_RIPPLES.clear()
         now = time.monotonic()
+        if GLASS_RIPPLES:
+            GLASS_RIPPLES[:] = [rp for rp in GLASS_RIPPLES if (now - rp[2]) < RIPPLE_LIFE]
+            hw = self._lg_filter.last_widget() if hasattr(self, "_lg_filter") else None
+            if hw is not None:
+                self._lg_filter._repaint_widget_cleanly(hw)
+        if SETTINGS.get("glass_fx", "full") == "off" or not SETTINGS.get("liquid_glass_mouse", True):
+            GLASS_LIGHT[2] = False
         dt = max(0.01, min(0.15, now - getattr(self, "_glass_last", now)))
         self._glass_last = now
         if self.isVisible() and not self.isMinimized() and SETTINGS.get("glass_fx", "full") != "off":
@@ -15040,9 +15611,11 @@ class OxygenMusic(QMainWindow):
                 QListWidget {{ background: rgba(255, 255, 255, 0.05); border: 1.2px solid rgba(255, 255, 255, 0.14); border-radius: 22px; font-weight: 700; }}
                 QSlider::groove:horizontal {{ height: 6px; background: rgba(255, 255, 255, 0.20); border-radius: 3px; }}
                 QSlider::sub-page:horizontal {{ background: {accent_hex()}; border-radius: 3px; }}
-                QSlider::handle:horizontal {{ background: rgba(255, 255, 255, 0.85); border: 1.6px solid #ffffff; width: 20px; height: 14px; margin: -5px 0; border-radius: 7px; }}
+                QSlider::handle:horizontal {{ background: rgba(255, 255, 255, 0.56); border: 1.6px solid rgba(255, 255, 255, 0.92); width: 22px; height: 14px; margin: -5px 0; border-radius: 7px; }}
+                QSlider::handle:horizontal:hover {{ background: rgba(255, 255, 255, 0.84); border-color: {accent_light().name()}; }}
                 QSlider::groove:vertical {{ width: 6px; background: rgba(255, 255, 255, 0.20); border-radius: 3px; }}
-                QSlider::handle:vertical {{ background: rgba(255, 255, 255, 0.85); border: 1.6px solid #ffffff; width: 14px; height: 20px; margin: 0 -5px; border-radius: 7px; }}
+                QSlider::handle:vertical {{ background: rgba(255, 255, 255, 0.56); border: 1.6px solid rgba(255, 255, 255, 0.92); width: 14px; height: 22px; margin: 0 -5px; border-radius: 7px; }}
+                QSlider::handle:vertical:hover {{ background: rgba(255, 255, 255, 0.84); border-color: {accent_light().name()}; }}
                 QScrollBar:vertical {{ background: transparent; width: 8px; margin: 6px 2px 6px 0; }}
                 QScrollBar::handle:vertical {{ background: rgba(255, 255, 255, 0.26); border-radius: 4px; min-height: 28px; }}
                 QScrollBar::handle:vertical:hover {{ background: rgba(255, 255, 255, 0.46); }}
@@ -15076,9 +15649,11 @@ class OxygenMusic(QMainWindow):
                 QListWidget {{ background: rgba(242, 246, 255, 0.56); border: 1.3px solid rgba(20, 28, 48, 0.16); border-radius: 22px; font-weight: 800; }}
                 QSlider::groove:horizontal {{ height: 6px; background: rgba(17, 22, 34, 0.18); border-radius: 3px; }}
                 QSlider::sub-page:horizontal {{ background: {accent_hex()}; border-radius: 3px; }}
-                QSlider::handle:horizontal {{ background: #ffffff; border: 1.6px solid rgba(20, 28, 48, 0.45); width: 20px; height: 14px; margin: -5px 0; border-radius: 7px; }}
+                QSlider::handle:horizontal {{ background: rgba(255, 255, 255, 0.76); border: 1.6px solid rgba(255, 255, 255, 0.98); width: 22px; height: 14px; margin: -5px 0; border-radius: 7px; }}
+                QSlider::handle:horizontal:hover {{ background: #ffffff; border-color: {accent_hex()}; }}
                 QSlider::groove:vertical {{ width: 6px; background: rgba(17, 22, 34, 0.18); border-radius: 3px; }}
-                QSlider::handle:vertical {{ background: #ffffff; border: 1.6px solid rgba(20, 28, 48, 0.45); width: 14px; height: 20px; margin: 0 -5px; border-radius: 7px; }}
+                QSlider::handle:vertical {{ background: rgba(255, 255, 255, 0.76); border: 1.6px solid rgba(255, 255, 255, 0.98); width: 14px; height: 22px; margin: 0 -5px; border-radius: 7px; }}
+                QSlider::handle:vertical:hover {{ background: #ffffff; border-color: {accent_hex()}; }}
                 QScrollBar:vertical {{ background: transparent; width: 8px; margin: 6px 2px 6px 0; }}
                 QScrollBar::handle:vertical {{ background: rgba(20, 28, 48, 0.30); border-radius: 4px; min-height: 28px; }}
                 QScrollBar::handle:vertical:hover {{ background: rgba(20, 28, 48, 0.52); }}
@@ -15105,23 +15680,12 @@ class OxygenMusic(QMainWindow):
             frame.update()
         self.lyrics_panel.is_dark = self.is_dark_mode
         self.lyrics_panel.update()
-        pill_bg = "rgba(255, 255, 255, 0.11)" if self.is_dark_mode else "rgba(246, 249, 255, 0.72)"
-        pill_hov = "rgba(255, 255, 255, 0.22)" if self.is_dark_mode else "rgba(255, 255, 255, 0.94)"
-        pill_bd = "rgba(255, 255, 255, 0.18)" if self.is_dark_mode else "rgba(20, 28, 48, 0.20)"
-        pill_fg = "rgba(242, 245, 252, 0.96)" if self.is_dark_mode else "#111622"
-        pill_style = (
-            f"QPushButton {{ background: {pill_bg}; border: 1.2px solid {pill_bd}; border-radius: 14px; "
-            f"padding: 5px 10px; font-size: 8.2pt; font-weight: 800; color: {pill_fg}; }} "
-            f"QPushButton:hover {{ background: {pill_hov}; border-color: {'rgba(255,255,255,0.46)' if self.is_dark_mode else accent_hex()}; }}"
-        )
-        self.np_sync_pill.setStyleSheet(pill_style)
+        self.np_sync_pill.update()
         if hasattr(self, "np_vibe_pill"):
-            self.np_vibe_pill.setStyleSheet(pill_style)
-        self.np_source_pill.setStyleSheet(pill_style)
+            self.np_vibe_pill.update()
+        self.np_source_pill.update()
         self.update_server_button()
-        self.np_util_pill.setStyleSheet(
-            f"QFrame {{ background: {pill_bg}; border: 1.2px solid {pill_bd}; border-radius: 16px; }}"
-        )
+        self.np_util_pill.update()
         self.attached_search.is_dark = self.is_dark_mode
         self.attached_search.outer_frame.is_dark = self.is_dark_mode
         self.attached_search.outer_frame.update()
@@ -15238,7 +15802,7 @@ class OxygenMusic(QMainWindow):
         self._customize.show()
 
     def show_stage_menu(self, global_pos):
-        menu = QMenu(self)
+        menu = LiquidGlassMenu(self)
         fs_label = "Exit full screen   Esc" if getattr(self, "_is_video_fullscreen", False) else "Full screen   F11"
         menu.addAction(fs_label, self.toggle_fullscreen)
         menu.addSeparator()
@@ -15376,7 +15940,7 @@ class OxygenMusic(QMainWindow):
             menu.addAction("Turn off sleep timer", lambda: self.set_sleep_timer("off"))
 
     def open_vibe_menu(self):
-        menu = QMenu(self)
+        menu = LiquidGlassMenu(self)
         self._populate_vibe_actions(menu)
         menu.addSeparator()
         atmos_sub = menu.addMenu("Dolby Atmos Spatial")
@@ -15402,18 +15966,9 @@ class OxygenMusic(QMainWindow):
         short = {"studio": "Studio", "vocal": "Vocal", "bass": "Bass", "hires": "Hi-Res"}.get(prof, "Studio")
         txt = f"⚡ AI: {short} ▾" if on else "⚡ AI Enhance ▾"
         pill.setText(txt)
-        if on:
-            pill.setStyleSheet(
-                f"QPushButton {{ background: {accent_rgba(0.45)}; border: 1.5px solid {accent_light(195).name(QColor.NameFormat.HexArgb)}; "
-                f"border-radius: 15px; padding: 5px 11px; font-size: 8.4pt; font-weight: 900; color: #ffffff; }} "
-                f"QPushButton:hover {{ background: {accent_rgba(0.62)}; border-color: #ffffff; }}"
-            )
-        else:
-            pill.setStyleSheet(
-                "QPushButton { background: rgba(255, 255, 255, 0.13); border: 1.3px solid rgba(255, 255, 255, 0.22); "
-                "border-radius: 15px; padding: 5px 11px; font-size: 8.4pt; font-weight: 900; color: rgba(246, 248, 255, 0.96); } "
-                "QPushButton:hover { background: rgba(255, 255, 255, 0.24); border-color: rgba(255, 255, 255, 0.48); }"
-            )
+        if hasattr(pill, "set_variant"):
+            pill.set_variant("accent" if on else "pill")
+        pill.update()
 
     def set_ai_enhance_enabled(self, enabled: bool, announce: bool = True):
         SETTINGS["ai_enhance"] = bool(enabled)
@@ -15461,7 +16016,7 @@ class OxygenMusic(QMainWindow):
         menu.addAction("AI Mastering Tuning…", lambda: self.open_customize(section="ai"))
 
     def open_ai_enhance_menu(self):
-        menu = QMenu(self)
+        menu = LiquidGlassMenu(self)
         self._populate_ai_actions(menu)
         btn = getattr(self, "np_ai_pill", None)
         if btn is not None:
@@ -15548,7 +16103,7 @@ class OxygenMusic(QMainWindow):
         menu.addAction("Spatial Tuning…", lambda: self.open_customize(section="atmos"))
 
     def open_atmos_menu(self):
-        menu = QMenu(self)
+        menu = LiquidGlassMenu(self)
         self._populate_atmos_actions(menu)
         btn = getattr(self, "np_atmos_btn", None)
         if btn is not None:
@@ -17159,7 +17714,7 @@ class OxygenMusic(QMainWindow):
     def _offline_table_menu(self, songs, pos):
         if not songs:
             return
-        menu = QMenu(self)
+        menu = LiquidGlassMenu(self)
         menu.addAction("▶  Play Now", lambda: self._play_offline_table_row(
             next((i for i, s in enumerate(self.page_search.offline_table.songs) if s is songs[0]), 0)))
         menu.addAction("⏭  Play next", lambda: self.add_to_queue(songs, next_up=True))
@@ -17216,7 +17771,7 @@ class OxygenMusic(QMainWindow):
             self._offline_table_menu(songs, pos)
             return
         if tr.get("source") or tr.get("url") or tr.get("direct_url"):
-            menu = QMenu(self)
+            menu = LiquidGlassMenu(self)
             menu.addAction("▶  Play Now", lambda: self._play_search_song_dict(tr))
             menu.addAction("⏭  Play next", lambda: self.add_to_queue(songs, next_up=True))
             menu.addAction("＋  Add to queue", lambda: self.add_to_queue(songs))
@@ -17309,7 +17864,7 @@ class OxygenMusic(QMainWindow):
         self.fetch_songs_for(entry, kind, lambda songs: self.play_songs(songs, 0))
 
     def on_card_context(self, entry, kind, pos):
-        menu = QMenu(self)
+        menu = LiquidGlassMenu(self)
         menu.addAction("▶  Play", lambda: self.on_card_play(entry, kind))
         menu.addAction("⏭  Play next", lambda: self.fetch_songs_for(entry, kind, lambda s: self.add_to_queue(s, next_up=True)))
         menu.addAction("＋  Add to queue", lambda: self.fetch_songs_for(entry, kind, self.add_to_queue))
@@ -17321,7 +17876,7 @@ class OxygenMusic(QMainWindow):
         if not songs:
             return
         s0 = songs[0]
-        menu = QMenu(self)
+        menu = LiquidGlassMenu(self)
 
         def _play_now():
             pg_songs = self.page_detail.songs if self.pages.currentWidget() is self.page_detail else []
@@ -17796,7 +18351,7 @@ class OxygenMusic(QMainWindow):
         if not it:
             return
         row = self.queue_list.row(it)
-        menu = QMenu(self)
+        menu = LiquidGlassMenu(self)
         menu.addAction("▶  Play", lambda: self.play_queue_index(row))
         menu.addAction("✖  Remove from queue", lambda: self.remove_from_queue(row))
         menu.exec(self.queue_list.mapToGlobal(pos))
@@ -17946,6 +18501,11 @@ class OxygenMusic(QMainWindow):
         self.update_dot_cursor(force=True)
 
     def update_dot_cursor(self, force=False):
+        cur_pos = QCursor.pos()
+        if SETTINGS.get("glass_fx", "full") != "off" and SETTINGS.get("liquid_glass_mouse", True):
+            GLASS_LIGHT[0] = float(cur_pos.x())
+            GLASS_LIGHT[1] = float(cur_pos.y())
+            GLASS_LIGHT[2] = True
         if not SETTINGS.get("dot_cursor", True):
             if self._dot_active:
                 QApplication.restoreOverrideCursor()
@@ -17955,7 +18515,6 @@ class OxygenMusic(QMainWindow):
         now = time.monotonic()
         dt = max(0.005, min(0.05, now - getattr(self, "_dot_last_mono", now)))
         self._dot_last_mono = now
-        cur_pos = QCursor.pos()
         pressed = bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
         prev_pos = self._dot_last_pos
         moved = (cur_pos != prev_pos) or (pressed != self._dot_last_btn)
@@ -18256,7 +18815,7 @@ class OxygenMusic(QMainWindow):
         path = item.data(Qt.ItemDataRole.UserRole)
         raw_t = item.data(Qt.ItemDataRole.ToolTipRole) or item.text().replace("♫  ", "").replace("♥  ", "")
         sd = self._local_song_dict(path, raw_title=raw_t)
-        menu = QMenu(self)
+        menu = LiquidGlassMenu(self)
         menu.addAction("▶  Play Now", lambda: self.play_track_at_row(row))
         menu.addAction("⏭  Play next", lambda s=sd: self.add_to_queue([s], next_up=True))
         menu.addAction("＋  Add to queue", lambda s=sd: self.add_to_queue([s]))
