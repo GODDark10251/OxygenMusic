@@ -144,7 +144,7 @@ UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "2.9.0"
+APP_VERSION = "2.9.1"
 GITHUB_REPO = "GODDark10251/OxygenMusic"
 
 
@@ -189,8 +189,8 @@ DEFAULT_SETTINGS = {
     "bg_dim": 62,
     "bg_video_offset": 0,
     "show_center_cover": True,     # album cover in the middle of the visualizer
-    "dot_cursor": True,            # optical Liquid Glass crystal lens & velocity cursor
-    "liquid_glass_mouse": True,    # live mouse-tracking optical lens & prismatic edge dispersion across all options
+    "dot_cursor": True,            # clean Liquid Glass crystal pointer & hover lens (no glow)
+    "liquid_glass_mouse": True,    # frosted click ripples across Liquid Glass options
     "viz_style": "aurora",         # aurora / wave / peaks / bars / dots
     "viz_color": "sync",           # sync / accent / rainbow / mono
     "viz_gain": 1.0,
@@ -1189,22 +1189,6 @@ def draw_glass_bevel_rim(painter: QPainter, rect: QRectF, radius: float, is_dark
 
     painter.setPen(QPen(QBrush(rim), width))
     painter.drawRoundedRect(outer_r, radius, radius)
-
-    # Cursor-reactive specular rim catchlight that tracks mouse proximity along edges
-    if fx is not None:
-        lx, ly = float(fx[0]), float(fx[1])
-        cx = max(rect.left(), min(rect.right(), lx))
-        cy = max(rect.top(), min(rect.bottom(), ly))
-        dist = math.hypot(lx - cx, ly - cy)
-        reach = max(68.0, min(180.0, max(rect.width(), rect.height()) * 0.55))
-        if dist < reach:
-            k = (1.0 - dist / reach) ** 1.35
-            flare = QRadialGradient(QPointF(lx, ly), max(38.0, min(145.0, max(rect.width(), rect.height()) * 0.45)))
-            flare.setColorAt(0.0, _c(QColor(255, 255, 255), int(210 * k)))
-            flare.setColorAt(0.45, _c(tc.lighter(145) if tc else QColor(196, 236, 255), int(120 * k)))
-            flare.setColorAt(1.0, QColor(255, 255, 255, 0))
-            painter.setPen(QPen(QBrush(flare), width + 0.7))
-            painter.drawRoundedRect(outer_r, radius, radius)
     painter.restore()
 
 
@@ -1236,25 +1220,9 @@ def draw_liquid_glass_lens_fx(painter: QPainter, rect: QRectF, radius: float, is
     bounce.setColorAt(1.0, QColor(bc.red(), bc.green(), bc.blue(), int((18 + 20 * hover) if is_dark else (32 + 24 * hover))))
     painter.fillRect(QRectF(rect.left(), rect.bottom() - bot_h, rect.width(), bot_h), QBrush(bounce))
 
-    # Cursor-following crystal lens dome + subtle prismatic caustic ring
+    # Crisp frosted ripple wave when clicking inside an option (no cursor glow blob)
     if fx is not None:
-        lx, ly, ripples, widget = fx[0], fx[1], fx[2], fx[3]
-        cx = max(rect.left(), min(rect.right(), lx))
-        cy = max(rect.top(), min(rect.bottom(), ly))
-        dist = math.hypot(lx - cx, ly - cy)
-        reach = max(64.0, min(150.0, max(rect.width(), rect.height()) * 0.45))
-        if dist < reach:
-            prox = (1.0 - dist / reach) ** 1.25
-            dome_r = max(32.0, min(98.0, max(rect.width(), rect.height()) * 0.48))
-            dome = QRadialGradient(QPointF(lx, ly), dome_r)
-            center_a = int((62 + 42 * hover + 28 * press) * prox) if is_dark else int((96 + 44 * hover + 24 * press) * prox)
-            dome.setColorAt(0.0, QColor(255, 255, 255, min(255, center_a)))
-            mc = tint.lighter(155) if (tint is not None and tint.isValid()) else QColor(196, 236, 255)
-            dome.setColorAt(0.42, QColor(mc.red(), mc.green(), mc.blue(), int((30 + 24 * hover) * prox)))
-            dome.setColorAt(0.75, QColor(255, 206, 232, int(14 * prox)))
-            dome.setColorAt(1.0, QColor(mc.red(), mc.green(), mc.blue(), 0))
-            painter.fillRect(rect, QBrush(dome))
-
+        ripples, widget = fx[2], fx[3]
         if ripples and widget is not None:
             now = time.monotonic()
             for gx, gy, t0 in ripples:
@@ -1268,8 +1236,8 @@ def draw_liquid_glass_lens_fx(painter: QPainter, rect: QRectF, radius: float, is
                         fade = (1.0 - frac) ** 1.5
                         wg = QRadialGradient(QPointF(rx, ry), rr)
                         wg.setColorAt(0.0, QColor(255, 255, 255, 0))
-                        wg.setColorAt(0.62, QColor(215, 240, 255, int(48 * fade)))
-                        wg.setColorAt(0.84, QColor(255, 255, 255, int(84 * fade)))
+                        wg.setColorAt(0.62, QColor(215, 240, 255, int(42 * fade)))
+                        wg.setColorAt(0.84, QColor(255, 255, 255, int(74 * fade)))
                         wg.setColorAt(1.0, QColor(255, 255, 255, 0))
                         painter.fillRect(rect, QBrush(wg))
     painter.restore()
@@ -2059,11 +2027,9 @@ class VideoUrlWorker(QThread):
 _DOT_CURSORS = {}
 
 def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q: int = 0, angle_q: int = 0) -> QCursor:
-    """2x HiDPI Luminous Glass Cursor with Flash-style velocity motion-blur comet trails."""
+    """2x HiDPI crisp Liquid Glass pointer & clear optical lens cursor (zero outer glow/trail)."""
     dark = bool(SETTINGS.get("dark", True))
-    sq = max(0, min(5, int(speed_q)))
-    aq = (int(angle_q) % 24) if sq > 0 else 0
-    key = (kind, int(hover_q), int(press_q), sq, aq, dark, ACCENT.rgb())
+    key = (kind, int(hover_q), int(press_q), 0, 0, dark, ACCENT.rgb())
     if key in _DOT_CURSORS:
         return _DOT_CURSORS[key]
     if len(_DOT_CURSORS) > 480:
@@ -2073,8 +2039,7 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
             except StopIteration:
                 break
 
-    has_trail = (sq > 0)
-    logical = 84 if has_trail else 60
+    logical = 48
     dpr = 2.0
     pm = QPixmap(int(logical * dpr), int(logical * dpr))
     pm.setDevicePixelRatio(dpr)
@@ -2085,58 +2050,9 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
     acc = accent()
     acc_hi = accent_light()
 
-    def _draw_motion_blur(tip_pt: QPointF, base_r: float = 5.5):
-        if sq <= 0:
-            return
-        ang = aq * (math.pi / 12.0)
-        tx, ty = math.cos(ang), math.sin(ang)
-        px_v, py_v = -ty, tx
-        trail_len = 13.0 + sq * 4.8
-        tail_pt = QPointF(tip_pt.x() + tx * trail_len, tip_pt.y() + ty * trail_len)
-
-        # Flash plasma comet cone blur
-        cg = QLinearGradient(tip_pt, tail_pt)
-        c0 = QColor(acc_hi); c0.setAlpha(int(120 + 20 * sq))
-        c1 = QColor(acc); c1.setAlpha(int(55 + 14 * sq))
-        cg.setColorAt(0.0, c0)
-        cg.setColorAt(0.45, c1)
-        cg.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 0))
-        for w_mul, a_mul in ((1.9, 0.38), (1.05, 0.72), (0.48, 0.95)):
-            gp = QLinearGradient(tip_pt, tail_pt)
-            ga = QColor(acc_hi if w_mul < 1.0 else acc)
-            ga.setAlpha(int((115 + 18 * sq) * a_mul))
-            gp.setColorAt(0.0, ga)
-            gp.setColorAt(0.55, QColor(acc.red(), acc.green(), acc.blue(), int((64 + 10 * sq) * a_mul)))
-            gp.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 0))
-            p.setPen(QPen(QBrush(gp), max(1.6, base_r * w_mul), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            p.drawLine(tip_pt, tail_pt)
-
-        # Crisp lightning / speed-line streaks trailing on edges
-        for offset, len_f, lw in ((-3.8, 0.92, 1.15), (3.8, 0.85, 1.15), (0.0, 1.05, 1.45)):
-            s0 = QPointF(tip_pt.x() + px_v * offset + tx * 2.5, tip_pt.y() + py_v * offset + ty * 2.5)
-            s1 = QPointF(tip_pt.x() + px_v * offset + tx * (trail_len * len_f), tip_pt.y() + py_v * offset + ty * (trail_len * len_f))
-            sg = QLinearGradient(s0, s1)
-            sg.setColorAt(0.0, QColor(255, 255, 255, int(135 + 20 * sq)))
-            sg.setColorAt(0.35, QColor(acc_hi.red(), acc_hi.green(), acc_hi.blue(), int(95 + 15 * sq)))
-            sg.setColorAt(1.0, QColor(acc_hi.red(), acc_hi.green(), acc_hi.blue(), 0))
-            p.setPen(QPen(QBrush(sg), lw, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            p.drawLine(s0, s1)
-
-        # 5 cascading Flash afterimage orbs
-        p.setPen(Qt.PenStyle.NoPen)
-        for gi in range(5, 0, -1):
-            frac = gi / 5.0
-            gp_pt = QPointF(tip_pt.x() + tx * (trail_len * frac * 0.86), tip_pt.y() + ty * (trail_len * frac * 0.86))
-            gr = max(1.5, base_r * (1.0 - 0.52 * frac))
-            gc = QColor(acc_hi if gi <= 2 else acc)
-            gc.setAlpha(int((135 - gi * 22) * (0.45 + 0.11 * sq)))
-            p.setBrush(gc)
-            p.drawEllipse(gp_pt, gr, gr)
-
     if kind == "text":
         cx, cy = logical / 2.0, logical / 2.0
-        _draw_motion_blur(QPointF(cx, cy), 4.2)
-        p.setPen(QPen(QColor(acc.red(), acc.green(), acc.blue(), 85), 4.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setPen(QPen(QColor(0, 0, 0, 95), 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawLine(QPointF(cx, cy - 9.0), QPointF(cx, cy + 9.0))
         fg = QColor(246, 248, 255, 245) if dark else QColor(24, 28, 38, 240)
         p.setPen(QPen(fg, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
@@ -2150,15 +2066,7 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
 
     if kind == "resize":
         cx, cy = logical / 2.0, logical / 2.0
-        _draw_motion_blur(QPointF(cx, cy), 5.0)
-        glow = QRadialGradient(QPointF(cx, cy), 13.0)
-        g0 = QColor(acc_hi); g0.setAlpha(68)
-        glow.setColorAt(0.0, g0)
-        glow.setColorAt(1.0, QColor(0, 0, 0, 0))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(glow))
-        p.drawEllipse(QPointF(cx, cy), 13.0, 13.0)
-        p.setPen(QPen(QColor(0, 0, 0, 95), 3.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setPen(QPen(QColor(0, 0, 0, 105), 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         p.drawLine(QPointF(cx - 8.5, cy), QPointF(cx + 8.5, cy))
         p.setPen(QPen(QColor(255, 255, 255, 245), 1.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         p.drawLine(QPointF(cx - 8.5, cy), QPointF(cx + 8.5, cy))
@@ -2173,50 +2081,36 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
 
     if hv > 0.05:
         c = QPointF(logical / 2.0, logical / 2.0)
-        _draw_motion_blur(c, 6.2)
-        ring_r = 12.2 + 3.6 * hv - 2.6 * pr
+        ring_r = 11.8 + 3.4 * hv - 2.4 * pr
 
-        # Outer optical refraction glow
-        aura = QRadialGradient(c, ring_r + 7.5)
-        a0 = QColor(acc_hi); a0.setAlpha(int(72 * hv))
-        a1 = QColor(200, 238, 255, int(34 * hv))
-        aura.setColorAt(0.0, a0)
-        aura.setColorAt(0.62, a1)
-        aura.setColorAt(1.0, QColor(0, 0, 0, 0))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QBrush(aura))
-        p.drawEllipse(c, ring_r + 7.5, ring_r + 7.5)
-
-        # Ultra-clear crystal lens dome (see-through optical center, no opaque dark/white center dot!)
+        # Ultra-clear crystal lens dome (pure transparent center, zero outer glow/aura)
         fill_g = QRadialGradient(QPointF(c.x() - ring_r * 0.34, c.y() - ring_r * 0.34), ring_r * 1.45)
-        fill_g.setColorAt(0.0, QColor(255, 255, 255, int(74 * hv)))
-        fill_g.setColorAt(0.42, QColor(255, 255, 255, int(14 * hv)))
-        fill_g.setColorAt(0.82, QColor(210, 238, 255, int(28 * hv)))
-        fill_g.setColorAt(1.0, QColor(255, 255, 255, int(72 * hv)))
+        fill_g.setColorAt(0.0, QColor(255, 255, 255, int(68 * hv)))
+        fill_g.setColorAt(0.45, QColor(255, 255, 255, int(10 * hv)))
+        fill_g.setColorAt(0.84, QColor(210, 238, 255, int(24 * hv)))
+        fill_g.setColorAt(1.0, QColor(255, 255, 255, int(66 * hv)))
         p.setBrush(QBrush(fill_g))
 
-        # Prismatic chromatic dispersion rim (coral/peach -> pearl white -> cyan/violet like iOS 27 Liquid Glass)
+        # Prismatic chromatic dispersion rim (no fuzzy outer halo)
         disp_rim = QLinearGradient(QPointF(c.x() - ring_r, c.y() - ring_r), QPointF(c.x() + ring_r, c.y() + ring_r))
         disp_rim.setColorAt(0.0, QColor(255, 206, 188, 245))
         disp_rim.setColorAt(0.28, QColor(255, 255, 255, 252))
         disp_rim.setColorAt(0.65, QColor(175, 234, 255, 235))
         disp_rim.setColorAt(1.0, QColor(255, 198, 232, 242))
-        p.setPen(QPen(QBrush(disp_rim), 1.9))
+        p.setPen(QPen(QBrush(disp_rim), 1.85))
         p.drawEllipse(c, ring_r, ring_r)
 
-        # Curved top-left specular crescent reflection inside glass dome
         cres = QPainterPath()
         cres.arcMoveTo(QRectF(c.x() - ring_r * 0.78, c.y() - ring_r * 0.78, ring_r * 1.56, ring_r * 1.56), 112.0)
         cres.arcTo(QRectF(c.x() - ring_r * 0.78, c.y() - ring_r * 0.78, ring_r * 1.56, ring_r * 1.56), 112.0, 68.0)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QColor(255, 255, 255, int(215 * hv)), 1.65, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setPen(QPen(QColor(255, 255, 255, int(215 * hv)), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawPath(cres)
 
-        # Bottom-right cool internal caustic arc
         caust = QPainterPath()
         caust.arcMoveTo(QRectF(c.x() - ring_r * 0.80, c.y() - ring_r * 0.80, ring_r * 1.60, ring_r * 1.60), -68.0)
         caust.arcTo(QRectF(c.x() - ring_r * 0.80, c.y() - ring_r * 0.80, ring_r * 1.60, ring_r * 1.60), -68.0, 56.0)
-        p.setPen(QPen(QColor(184, 232, 255, int(155 * hv)), 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setPen(QPen(QColor(184, 232, 255, int(150 * hv)), 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawPath(caust)
 
         p.end()
@@ -2224,33 +2118,8 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
         _DOT_CURSORS[key] = cur
         return cur
 
-    # Sculpted crystal Liquid Glass pointer (translucent glass prism + chromatic bevel rim)
-    ox = float(logical // 2) if has_trail else 8.0
-    oy = float(logical // 2) if has_trail else 5.5
-    if has_trail:
-        ang = aq * (math.pi / 12.0)
-        tx, ty = math.cos(ang), math.sin(ang)
-        trail_len = 14.0 + sq * 5.0
-        _draw_motion_blur(QPointF(ox + 4.5, oy + 7.5), 5.4)
-        for gi in (3, 2, 1):
-            frac = gi / 3.0
-            gox = ox + tx * (trail_len * frac * 0.72)
-            goy = oy + ty * (trail_len * frac * 0.72)
-            ga = QPainterPath()
-            ga.moveTo(gox, goy)
-            ga.lineTo(gox + 0.3, goy + 17.4)
-            ga.lineTo(gox + 4.9, goy + 13.1)
-            ga.lineTo(gox + 8.0, goy + 19.6)
-            ga.lineTo(gox + 10.6, goy + 18.4)
-            ga.lineTo(gox + 7.4, goy + 11.9)
-            ga.lineTo(gox + 13.4, goy + 11.3)
-            ga.closeSubpath()
-            ghost_col = QColor(acc_hi if gi == 1 else acc)
-            ghost_col.setAlpha(int((118 - gi * 28) * (0.45 + 0.11 * sq)))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(ghost_col)
-            p.drawPath(ga)
-
+    # Sculpted frosted Liquid Glass crystal pointer (crisp bevel, zero radial glow or trail)
+    ox, oy = 8.0, 5.5
     arrow = QPainterPath()
     arrow.moveTo(ox, oy)
     arrow.lineTo(ox + 0.3, oy + 17.4)
@@ -2261,44 +2130,35 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
     arrow.lineTo(ox + 13.4, oy + 11.3)
     arrow.closeSubpath()
 
-    glow = QRadialGradient(QPointF(ox + 4.5, oy + 8.0), 15.5)
-    gc = QColor(acc_hi); gc.setAlpha((62 + 12 * sq) if dark else (42 + 10 * sq))
-    glow.setColorAt(0.0, gc)
-    glow.setColorAt(1.0, QColor(0, 0, 0, 0))
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QBrush(glow))
-    p.drawEllipse(QPointF(ox + 4.5, oy + 8.0), 15.5, 15.5)
-
-    for i, a in enumerate((28, 14, 6)):
-        p.save()
-        p.translate(0.0, 0.9 + i * 0.45)
-        p.setPen(QPen(QColor(0, 0, 0, a), 1.4 + i * 0.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        p.setBrush(QColor(0, 0, 0, a))
-        p.drawPath(arrow)
-        p.restore()
+    # Thin crisp contact shadow for legibility on light/dark glass (zero wide colored glow)
+    p.save()
+    p.translate(0.0, 1.1)
+    p.setPen(QPen(QColor(0, 0, 0, 44), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.setBrush(QColor(0, 0, 0, 32))
+    p.drawPath(arrow)
+    p.restore()
 
     fill_g = QLinearGradient(QPointF(ox, oy), QPointF(ox + 12, oy + 18))
     if dark:
-        fill_g.setColorAt(0.0, QColor(255, 255, 255, 212))
-        fill_g.setColorAt(0.55, QColor(218, 236, 255, 178))
-        fill_g.setColorAt(1.0, QColor(acc_hi.red(), acc_hi.green(), acc_hi.blue(), 196))
+        fill_g.setColorAt(0.0, QColor(255, 255, 255, 226))
+        fill_g.setColorAt(0.58, QColor(220, 236, 255, 198))
+        fill_g.setColorAt(1.0, QColor(acc_hi.red(), acc_hi.green(), acc_hi.blue(), 205))
         rim_g = QLinearGradient(QPointF(ox, oy), QPointF(ox + 12, oy + 18))
         rim_g.setColorAt(0.0, QColor(255, 255, 255, 252))
-        rim_g.setColorAt(0.50, QColor(186, 234, 255, 230))
-        rim_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 230))
+        rim_g.setColorAt(0.55, QColor(186, 234, 255, 228))
+        rim_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 220))
     else:
-        fill_g.setColorAt(0.0, QColor(246, 250, 255, 224))
-        fill_g.setColorAt(0.58, QColor(206, 224, 248, 205))
-        fill_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 215))
+        fill_g.setColorAt(0.0, QColor(246, 250, 255, 235))
+        fill_g.setColorAt(0.58, QColor(210, 226, 248, 218))
+        fill_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 220))
         rim_g = QLinearGradient(QPointF(ox, oy), QPointF(ox + 12, oy + 18))
         rim_g.setColorAt(0.0, QColor(255, 255, 255, 248))
         rim_g.setColorAt(0.55, QColor(36, 52, 82, 220))
-        rim_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 232))
-    p.setPen(QPen(QBrush(rim_g), 1.55, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        rim_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 225))
+    p.setPen(QPen(QBrush(rim_g), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
     p.setBrush(QBrush(fill_g))
     p.drawPath(arrow)
 
-    # Crisp glass edge specular streak along leading pointer spine
     p.setPen(QPen(QColor(255, 255, 255, 225), 1.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
     p.drawLine(QPointF(ox + 1.2, oy + 2.2), QPointF(ox + 1.4, oy + 13.0))
     p.end()
@@ -2346,7 +2206,9 @@ class _LiquidGlassEventFilter(QObject):
                     prev = self._hover_w
                     self._hover_w = w
                     self._repaint_widget_cleanly(prev)
-                self._repaint_widget_cleanly(w)
+                    self._repaint_widget_cleanly(w)
+                elif GLASS_RIPPLES or et == QEvent.Type.MouseButtonPress:
+                    self._repaint_widget_cleanly(w)
         elif et == QEvent.Type.Leave:
             if obj is self._hover_w:
                 self._repaint_widget_cleanly(obj)
@@ -7602,7 +7464,7 @@ class CustomizeDialog(LiquidGlassDialog):
 
         self.sw_dot = LiquidToggleSwitch(SETTINGS["dot_cursor"])
         self.sw_dot.toggled.connect(lambda c: (self.set_setting("dot_cursor", bool(c)), self.win.update_dot_cursor(force=True)))
-        fx_card.add_row("Liquid Glass Crystal Cursor", "Optical magnifying glass pointer & motion-blur comet trails", self.sw_dot)
+        fx_card.add_row("Liquid Glass Crystal Cursor", "Clean frosted glass arrow & clear optical lens pointer (no glow)", self.sw_dot)
 
         self.sw_lg_mouse = LiquidToggleSwitch(bool(SETTINGS.get("liquid_glass_mouse", True)))
         self.sw_lg_mouse.toggled.connect(lambda c: (
@@ -7610,7 +7472,7 @@ class CustomizeDialog(LiquidGlassDialog):
             self.win.restyle_all(),
             self.restyle(),
         ))
-        fx_card.add_row("Mouse-Tracking Glass Optics", "Real-time optical specular lens & chromatic rim glow across all options", self.sw_lg_mouse)
+        fx_card.add_row("Liquid Glass Click Ripples", "Subtle frosted ripple wave when clicking Liquid Glass controls", self.sw_lg_mouse)
 
         self.combo_fx = GlassComboBox()
         for label, key in (("Full 60/120 Hz Glass", "full"),
@@ -18512,35 +18374,11 @@ class OxygenMusic(QMainWindow):
                 self._dot_active = False
                 self._dot_kind = self._dot_key = None
             return
-        now = time.monotonic()
-        dt = max(0.005, min(0.05, now - getattr(self, "_dot_last_mono", now)))
-        self._dot_last_mono = now
         pressed = bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
         prev_pos = self._dot_last_pos
         moved = (cur_pos != prev_pos) or (pressed != self._dot_last_btn)
 
-        if cur_pos != prev_pos and prev_pos is not None:
-            ivx = (cur_pos.x() - prev_pos.x()) / dt
-            ivy = (cur_pos.y() - prev_pos.y()) / dt
-            self._dot_vx += (ivx - self._dot_vx) * 0.52
-            self._dot_vy += (ivy - self._dot_vy) * 0.52
-        else:
-            decay = math.exp(-dt * 20.0)
-            self._dot_vx *= decay
-            self._dot_vy *= decay
-
-        vmag = math.hypot(self._dot_vx, self._dot_vy)
-        goal_spd = min(1.0, max(0.0, (vmag - 150.0) / 1350.0)) if vmag > 150.0 else 0.0
-        if goal_spd > self._dot_spd:
-            self._dot_spd += (goal_spd - self._dot_spd) * 0.65
-        else:
-            self._dot_spd *= math.exp(-dt * 18.0)
-            if self._dot_spd < 0.03:
-                self._dot_spd = 0.0
-        spd_q = min(5, int(round(self._dot_spd * 5.0)))
-        ang_q = (int(round(math.atan2(-self._dot_vy, -self._dot_vx) / (math.pi / 12.0))) % 24) if spd_q > 0 else 0
-
-        if not force and not moved and spd_q == 0 and self._dot_hover == self._dot_last_goal and self._dot_press in (0.0, 1.0):
+        if not force and not moved and self._dot_hover == self._dot_last_goal and self._dot_press in (0.0, 1.0):
             return
         if moved or force:
             self._dot_last_pos = cur_pos
@@ -18565,7 +18403,7 @@ class OxygenMusic(QMainWindow):
         if abs((1.0 if pressed else 0.0) - self._dot_press) < 0.07:
             self._dot_press = 1.0 if pressed else 0.0
         self._dot_kind = "press" if pressed else ("hover" if hover_goal else extra)
-        key = (extra, round(self._dot_hover * 4), round(self._dot_press * 4), spd_q, ang_q)
+        key = (extra, round(self._dot_hover * 4), round(self._dot_press * 4), 0, 0)
         if key == self._dot_key and self._dot_active and not force:
             return
         self._dot_key = key
