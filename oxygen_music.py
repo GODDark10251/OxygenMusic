@@ -144,7 +144,7 @@ UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "2.9.2"
+APP_VERSION = "2.9.3"
 GITHUB_REPO = "GODDark10251/OxygenMusic"
 
 
@@ -309,12 +309,35 @@ def save_settings():
 
 # Live accent colour + font: every widget reads these when it paints / restyles
 ACCENT = QColor("#eb0029")
+_SONG_SYNC_ACCENT = None
 FONT_FAMILY = DEFAULT_FONT
 
-def apply_global_style_settings():
-    global ACCENT, FONT_FAMILY
-    c = QColor(SETTINGS.get("accent", "#eb0029"))
-    ACCENT = c if c.isValid() else QColor("#eb0029")
+def _vibrant_song_accent(col: QColor, dark: bool = True) -> QColor:
+    """Adapt an extracted song tint into a vivid, legible UI & cursor accent preserving exact hue."""
+    c = QColor(col)
+    if not c.isValid():
+        base = QColor(SETTINGS.get("accent", "#eb0029"))
+        return base if base.isValid() else QColor("#eb0029")
+    h, s, v, _ = c.getHsvF()
+    if h < 0.0:
+        base = QColor(SETTINGS.get("accent", "#eb0029"))
+        return base if base.isValid() else QColor("#eb0029")
+    if s < 0.14:
+        base = QColor(SETTINGS.get("accent", "#eb0029"))
+        return base if base.isValid() else QColor("#eb0029")
+    sat = max(0.60, min(0.94, s * 1.15))
+    val = max(0.76, min(0.96, v * 1.18)) if dark else max(0.42, min(0.68, v * 0.82))
+    return QColor.fromHsvF(h, sat, val)
+
+def apply_global_style_settings(song_color: QColor | None = None):
+    global ACCENT, FONT_FAMILY, _SONG_SYNC_ACCENT
+    if song_color is not None and QColor(song_color).isValid() and SETTINGS.get("dynamic_color", True):
+        _SONG_SYNC_ACCENT = _vibrant_song_accent(song_color, bool(SETTINGS.get("dark", True)))
+        ACCENT = QColor(_SONG_SYNC_ACCENT)
+    else:
+        _SONG_SYNC_ACCENT = None
+        c = QColor(SETTINGS.get("accent", "#eb0029"))
+        ACCENT = c if c.isValid() else QColor("#eb0029")
     FONT_FAMILY = SETTINGS.get("font") or DEFAULT_FONT
     app = QApplication.instance()
     if app is not None:
@@ -2051,32 +2074,32 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
 
         # Ultra-clear crystal lens dome (pure transparent center, zero outer glow/aura)
         fill_g = QRadialGradient(QPointF(c.x() - ring_r * 0.34, c.y() - ring_r * 0.34), ring_r * 1.45)
-        fill_g.setColorAt(0.0, QColor(255, 255, 255, int(68 * hv)))
-        fill_g.setColorAt(0.45, QColor(255, 255, 255, int(10 * hv)))
-        fill_g.setColorAt(0.84, QColor(210, 238, 255, int(24 * hv)))
-        fill_g.setColorAt(1.0, QColor(255, 255, 255, int(66 * hv)))
+        fill_g.setColorAt(0.0, QColor(255, 255, 255, int(72 * hv)))
+        fill_g.setColorAt(0.45, QColor(acc_hi.red(), acc_hi.green(), acc_hi.blue(), int(18 * hv)))
+        fill_g.setColorAt(0.84, QColor(acc.red(), acc.green(), acc.blue(), int(46 * hv)))
+        fill_g.setColorAt(1.0, QColor(255, 255, 255, int(70 * hv)))
         p.setBrush(QBrush(fill_g))
 
-        # Prismatic chromatic dispersion rim (no fuzzy outer halo)
+        # Song-synced chromatic dispersion rim (no fuzzy outer halo)
         disp_rim = QLinearGradient(QPointF(c.x() - ring_r, c.y() - ring_r), QPointF(c.x() + ring_r, c.y() + ring_r))
-        disp_rim.setColorAt(0.0, QColor(255, 206, 188, 245))
-        disp_rim.setColorAt(0.28, QColor(255, 255, 255, 252))
-        disp_rim.setColorAt(0.65, QColor(175, 234, 255, 235))
-        disp_rim.setColorAt(1.0, QColor(255, 198, 232, 242))
-        p.setPen(QPen(QBrush(disp_rim), 1.85))
+        disp_rim.setColorAt(0.0, QColor(255, 255, 255, 248))
+        disp_rim.setColorAt(0.32, QColor(acc_hi.red(), acc_hi.green(), acc_hi.blue(), 246))
+        disp_rim.setColorAt(0.68, QColor(acc.red(), acc.green(), acc.blue(), 242))
+        disp_rim.setColorAt(1.0, QColor(255, 255, 255, 240))
+        p.setPen(QPen(QBrush(disp_rim), 1.95))
         p.drawEllipse(c, ring_r, ring_r)
 
         cres = QPainterPath()
         cres.arcMoveTo(QRectF(c.x() - ring_r * 0.78, c.y() - ring_r * 0.78, ring_r * 1.56, ring_r * 1.56), 112.0)
         cres.arcTo(QRectF(c.x() - ring_r * 0.78, c.y() - ring_r * 0.78, ring_r * 1.56, ring_r * 1.56), 112.0, 68.0)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QColor(255, 255, 255, int(215 * hv)), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setPen(QPen(QColor(255, 255, 255, int(220 * hv)), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawPath(cres)
 
         caust = QPainterPath()
         caust.arcMoveTo(QRectF(c.x() - ring_r * 0.80, c.y() - ring_r * 0.80, ring_r * 1.60, ring_r * 1.60), -68.0)
         caust.arcTo(QRectF(c.x() - ring_r * 0.80, c.y() - ring_r * 0.80, ring_r * 1.60, ring_r * 1.60), -68.0, 56.0)
-        p.setPen(QPen(QColor(184, 232, 255, int(150 * hv)), 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setPen(QPen(QColor(acc_hi.red(), acc_hi.green(), acc_hi.blue(), int(185 * hv)), 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawPath(caust)
 
         p.end()
@@ -2106,21 +2129,21 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
 
     fill_g = QLinearGradient(QPointF(ox, oy), QPointF(ox + 12, oy + 18))
     if dark:
-        fill_g.setColorAt(0.0, QColor(255, 255, 255, 226))
-        fill_g.setColorAt(0.58, QColor(220, 236, 255, 198))
-        fill_g.setColorAt(1.0, QColor(acc_hi.red(), acc_hi.green(), acc_hi.blue(), 205))
+        fill_g.setColorAt(0.0, QColor(255, 255, 255, 232))
+        fill_g.setColorAt(0.45, QColor(acc_hi.red(), acc_hi.green(), acc_hi.blue(), 224))
+        fill_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 238))
         rim_g = QLinearGradient(QPointF(ox, oy), QPointF(ox + 12, oy + 18))
         rim_g.setColorAt(0.0, QColor(255, 255, 255, 252))
-        rim_g.setColorAt(0.55, QColor(186, 234, 255, 228))
-        rim_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 220))
+        rim_g.setColorAt(0.48, QColor(acc_hi.red(), acc_hi.green(), acc_hi.blue(), 242))
+        rim_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 248))
     else:
-        fill_g.setColorAt(0.0, QColor(246, 250, 255, 235))
-        fill_g.setColorAt(0.58, QColor(210, 226, 248, 218))
-        fill_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 220))
+        fill_g.setColorAt(0.0, QColor(250, 252, 255, 240))
+        fill_g.setColorAt(0.45, QColor(acc_hi.red(), acc_hi.green(), acc_hi.blue(), 230))
+        fill_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 242))
         rim_g = QLinearGradient(QPointF(ox, oy), QPointF(ox + 12, oy + 18))
         rim_g.setColorAt(0.0, QColor(255, 255, 255, 248))
-        rim_g.setColorAt(0.55, QColor(36, 52, 82, 220))
-        rim_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 225))
+        rim_g.setColorAt(0.50, QColor(acc.red(), acc.green(), acc.blue(), 235))
+        rim_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 245))
     p.setPen(QPen(QBrush(rim_g), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
     p.setBrush(QBrush(fill_g))
     p.drawPath(arrow)
@@ -3298,7 +3321,12 @@ class UpdateCheckWorker(QThread):
     checked = pyqtSignal(bool, dict, str)
 
     def run(self):
-        hdrs = {"User-Agent": f"OxygenMusic/{APP_VERSION}", "Accept": "application/vnd.github+json"}
+        hdrs = {
+            "User-Agent": f"OxygenMusic/{APP_VERSION}",
+            "Accept": "application/vnd.github+json",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+        }
         latest_ver = APP_VERSION
         tag_name = f"v{APP_VERSION}"
         notes = ""
@@ -3306,6 +3334,7 @@ class UpdateCheckWorker(QThread):
         tar_url = ""
         html_url = f"https://github.com/{GITHUB_REPO}"
         got_any = False
+        cb = int(time.time())
 
         try:
             r_rel = requests.get(
@@ -3345,6 +3374,8 @@ class UpdateCheckWorker(QThread):
                     v = tn.lstrip("vV")
                     if _is_newer_version(v, latest_ver) or not tar_url:
                         if _is_newer_version(v, latest_ver) or (not notes and v == latest_ver):
+                            if _is_newer_version(v, latest_ver):
+                                pkg_asset_url = ""
                             latest_ver = v
                             tag_name = tn
                             tar_url = str(tg.get("tarball_url") or tg.get("zipball_url") or tar_url)
@@ -3353,8 +3384,9 @@ class UpdateCheckWorker(QThread):
 
         try:
             r_pkg = requests.get(
-                f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/PKGBUILD",
-                headers={"User-Agent": hdrs["User-Agent"]}, timeout=5,
+                f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/PKGBUILD?cb={cb}",
+                headers={"User-Agent": hdrs["User-Agent"], "Cache-Control": "no-cache", "Pragma": "no-cache"},
+                timeout=6,
             )
             if r_pkg.ok:
                 got_any = True
@@ -3364,7 +3396,8 @@ class UpdateCheckWorker(QThread):
                     if _is_newer_version(pv, latest_ver):
                         latest_ver = pv
                         tag_name = f"v{pv}"
-                        tar_url = f"https://github.com/{GITHUB_REPO}/archive/refs/heads/main.tar.gz"
+                        pkg_asset_url = ""
+                        tar_url = f"https://github.com/{GITHUB_REPO}/archive/refs/heads/main.tar.gz?cb={cb}"
         except Exception:
             pass
 
@@ -3388,8 +3421,18 @@ class UpdateCheckWorker(QThread):
         self.checked.emit(True, info, "")
 
 
+def _read_app_version_from_file(py_path: Path) -> str:
+    """Parse APP_VERSION directly from an installed or extracted oxygen_music.py file."""
+    try:
+        head = Path(py_path).read_text(encoding="utf-8", errors="ignore")[:24000]
+        m = re.search(r'(?m)^APP_VERSION\s*=\s*["\']([^"\']+)["\']', head)
+        return m.group(1).strip() if m else ""
+    except Exception:
+        return ""
+
+
 class UpdateDownloadWorker(QThread):
-    """Downloads release archive/package, verifies Python syntax compilation & builds Arch .pkg.tar.zst."""
+    """Downloads release archive/package, verifies APP_VERSION + syntax & builds Arch .pkg.tar.zst."""
     progress = pyqtSignal(int, str)
     finished_update = pyqtSignal(bool, dict, str)
 
@@ -3407,7 +3450,7 @@ class UpdateDownloadWorker(QThread):
 
             pkg_asset = str(self.info.get("pkg_asset_url") or "").strip()
             tar_url = str(self.info.get("source_tar_url") or "").strip()
-            hdrs = {"User-Agent": f"OxygenMusic/{APP_VERSION}"}
+            hdrs = {"User-Agent": f"OxygenMusic/{APP_VERSION}", "Cache-Control": "no-cache"}
             built_pkg = ""
             src_dir = ""
 
@@ -3457,6 +3500,9 @@ class UpdateDownloadWorker(QThread):
                 py_srv = src_p / "oxygencloud_server.py"
                 if not py_main.exists():
                     raise RuntimeError("Downloaded archive missing oxygen_music.py")
+                dl_ver = _read_app_version_from_file(py_main)
+                if _is_newer_version(ver, APP_VERSION) and dl_ver and not _is_newer_version(dl_ver, APP_VERSION):
+                    raise RuntimeError(f"Downloaded archive is still v{dl_ver} (expected v{ver}); retry shortly.")
                 chk = subprocess.run(
                     [sys.executable, "-m", "py_compile", str(py_main)] + ([str(py_srv)] if py_srv.exists() else []),
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20, **_subproc_run_kwargs()
@@ -3466,14 +3512,18 @@ class UpdateDownloadWorker(QThread):
 
                 if shutil.which("makepkg") and (src_p / "PKGBUILD").exists():
                     self.progress.emit(75, "Building verified Arch Linux package…")
+                    mk_env = dict(os.environ)
+                    mk_env["PKGDEST"] = src_dir
                     mk = subprocess.run(
-                        ["makepkg", "-fc"], cwd=src_dir,
+                        ["makepkg", "-fc"], cwd=src_dir, env=mk_env,
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120, **_subproc_run_kwargs()
                     )
                     if mk.returncode == 0:
                         pkgs = sorted(src_p.glob("*.pkg.tar.zst"), key=lambda x: x.stat().st_mtime, reverse=True)
                         if pkgs:
                             built_pkg = str(pkgs[0])
+                    elif not os.access(str(Path(__file__).resolve().parent), os.W_OK):
+                        raise RuntimeError(f"Package build failed: {(mk.stderr or mk.stdout or 'makepkg error').strip()[:160]}")
             else:
                 raise RuntimeError("No downloadable release archive found.")
 
@@ -3484,19 +3534,24 @@ class UpdateDownloadWorker(QThread):
 
 
 class UpdateInstallWorker(QThread):
-    """Applies verified downloaded update either directly in-place or via Polkit `pkexec pacman -U`."""
+    """Applies verified downloaded update via writable copy, Polkit `pkexec`, or interactive `sudo -S`, then verifies disk APP_VERSION."""
     finished_install = pyqtSignal(bool, bool, str)  # ok, needs_restart, message
+    needs_auth = pyqtSignal(dict, str)              # artifact, reason
 
-    def __init__(self, artifact: dict):
+    def __init__(self, artifact: dict, sudo_password: str = ""):
         super().__init__()
         self.artifact = dict(artifact or {})
+        self._sudo_password = str(sudo_password or "")
 
     def run(self):
+        pw = self._sudo_password
+        self._sudo_password = ""
         try:
             ver = str(self.artifact.get("version") or "latest")
             pkg_path = str(self.artifact.get("pkg_path") or "")
             src_dir = str(self.artifact.get("src_dir") or "")
-            cur_dir = Path(__file__).resolve().parent
+            cur_file = Path(__file__).resolve()
+            cur_dir = cur_file.parent
 
             # User-writable install (e.g. git workspace / portable folder) -> update directly in place
             if src_dir and os.access(str(cur_dir), os.W_OK):
@@ -3505,31 +3560,66 @@ class UpdateInstallWorker(QThread):
                     sp = s_p / fn
                     if sp.exists():
                         shutil.copy2(sp, cur_dir / fn)
-                self.finished_install.emit(True, True, f"Updated directly to v{ver}. Click Restart App to launch the new version.")
+                disk_ver = _read_app_version_from_file(cur_file)
+                if _is_newer_version(ver, APP_VERSION) and disk_ver and _parse_semver(disk_ver) < _parse_semver(ver):
+                    self.finished_install.emit(False, False, f"Copy completed but disk version is still v{disk_ver}.")
+                    return
+                self.finished_install.emit(True, True, f"Updated directly to v{disk_ver or ver}. Click Restart App to launch.")
                 return
 
-            # System Arch Linux package -> install cleanly via official Polkit GUI authentication
+            # System Arch Linux package -> elevate via root, sudo -S (when prompted), or pkexec
             if pkg_path and os.path.exists(pkg_path) and shutil.which("pacman"):
+                kw = _subproc_run_kwargs()
                 if os.geteuid() == 0:
-                    cmd = ["pacman", "-U", "--noconfirm", pkg_path]
+                    proc = subprocess.run(["pacman", "-U", "--noconfirm", pkg_path],
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180, **kw)
+                elif pw and shutil.which("sudo"):
+                    proc = subprocess.run(["sudo", "-S", "-k", "pacman", "-U", "--noconfirm", pkg_path],
+                                          input=pw + "\n", stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180, **kw)
                 elif shutil.which("pkexec"):
-                    cmd = ["pkexec", "pacman", "-U", "--noconfirm", pkg_path]
+                    proc = subprocess.run(["pkexec", "pacman", "-U", "--noconfirm", pkg_path],
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180, **kw)
+                    err_low = ((proc.stderr or "") + " " + (proc.stdout or "")).lower()
+                    if proc.returncode != 0 and shutil.which("sudo") and (
+                        proc.returncode in (126, 127)
+                        or "authentication agent" in err_low
+                        or "dismissed" in err_low
+                        or "not authorized" in err_low
+                    ):
+                        self.needs_auth.emit(dict(self.artifact), "Enter administrator password to complete installation.")
+                        return
+                elif shutil.which("sudo"):
+                    self.needs_auth.emit(dict(self.artifact), "Enter administrator password to complete installation.")
+                    return
                 else:
                     self.finished_install.emit(False, False, f"Package ready at:\n{pkg_path}\nRun: sudo pacman -U \"{pkg_path}\"")
                     return
-                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180, **_subproc_run_kwargs())
+
                 if proc.returncode == 0:
-                    self.finished_install.emit(True, True, f"OxygenMusic v{ver} installed! Click Restart App now.")
+                    disk_ver = _read_app_version_from_file(cur_file)
+                    if _is_newer_version(ver, APP_VERSION) and (not disk_ver or _parse_semver(disk_ver) <= _parse_semver(APP_VERSION)):
+                        self.finished_install.emit(
+                            False, False,
+                            f"pacman exited cleanly but {cur_file} is still v{disk_ver or APP_VERSION}.\nPackage kept at: {pkg_path}",
+                        )
+                        return
+                    self.finished_install.emit(True, True, f"Verified OxygenMusic v{disk_ver or ver} installed! Click Restart App now.")
                 else:
+                    err_txt = (proc.stderr or proc.stdout or "").strip()
+                    if pw and ("incorrect password" in err_txt.lower() or "sorry, try again" in err_txt.lower()):
+                        self.needs_auth.emit(dict(self.artifact), "Incorrect password — try again or cancel to install manually.")
+                        return
                     self.finished_install.emit(
                         False, False,
-                        f"Install canceled or requires terminal permission.\nPackage built at: {pkg_path}\nRun: sudo pacman -U \"{pkg_path}\""
+                        f"Install failed ({err_txt[:120] or 'permission canceled'}).\nPackage ready: {pkg_path}",
                     )
                 return
 
             self.finished_install.emit(False, False, "No writable app path or Arch package found to install.")
         except Exception as e:
             self.finished_install.emit(False, False, str(e))
+        finally:
+            pw = ""
 
 # -------------------------------------------------------------------------
 # CUSTOM DRAWN CIRCLED DOWNLOAD BUTTON
@@ -7934,8 +8024,20 @@ class CustomizeDialog(LiquidGlassDialog):
                 self.upd_status_lbl.setText(f"Update available: v{lv} (current v{APP_VERSION})")
             else:
                 self.upd_status_lbl.setText(f"You are on the latest version (v{APP_VERSION})")
-        if info.get("has_update"):
-            self.upd_btn_install.setText(f"Download & Install v{info.get('latest_version')}")
+        if st.get("needs_restart"):
+            lv = info.get("latest_version") or (st.get("artifact") or {}).get("version") or APP_VERSION
+            self.upd_btn_install.setText(f"Installed v{lv}")
+            self.upd_btn_install.setEnabled(False)
+            self.upd_btn_restart.setText(f"Restart App (Launch v{lv})")
+            if hasattr(self.upd_btn_restart, "set_variant"):
+                self.upd_btn_restart.set_variant("emerald")
+        elif info.get("has_update"):
+            lv = info.get("latest_version")
+            art = st.get("artifact") or {}
+            if art and str(art.get("version") or "") == str(lv or ""):
+                self.upd_btn_install.setText(f"Install v{lv} Now")
+            else:
+                self.upd_btn_install.setText(f"Download & Install v{lv}")
         else:
             self.upd_btn_install.setText("Reinstall Latest Release")
         if info.get("notes"):
@@ -10989,9 +11091,12 @@ class DolbyAtmosPillButton(QAbstractButton):
         hv = self._hv
 
         bg = QLinearGradient(r.topLeft(), r.bottomRight())
+        sync_on = bool(SETTINGS.get("dynamic_color", True))
+        ac_c = accent() if sync_on else QColor(14, 165, 233)
+        ac_hi = accent_light() if sync_on else QColor(56, 189, 248)
         if self._active:
-            bg.setColorAt(0.0, QColor(14, 165, 233, int(205 + 40 * hv)) if dark else QColor(10, 132, 255, int(218 + 30 * hv)))
-            bg.setColorAt(1.0, QColor(10, 132, 255, int(185 + 45 * hv)) if dark else QColor(56, 189, 248, int(200 + 35 * hv)))
+            bg.setColorAt(0.0, _with_alpha(ac_c, int(200 + 42 * hv)) if dark else _with_alpha(ac_c, int(218 + 30 * hv)))
+            bg.setColorAt(1.0, _with_alpha(ac_hi, int(175 + 45 * hv)) if dark else _with_alpha(ac_hi, int(200 + 35 * hv)))
         elif dark:
             bg.setColorAt(0.0, QColor(255, 255, 255, int(26 + 24 * hv)))
             bg.setColorAt(1.0, QColor(255, 255, 255, int(14 + 18 * hv)))
@@ -11007,14 +11112,15 @@ class DolbyAtmosPillButton(QAbstractButton):
         draw_liquid_glass_lens_fx(
             p, r, rad, is_dark=dark, fx=fx, hover=hv,
             press=1.0 if self.isDown() else 0.0,
-            tint=QColor(56, 189, 248) if self._active else None,
+            tint=ac_hi if self._active else None,
         )
 
         if self._active:
-            p.setPen(QPen(QColor(186, 230, 253, int(215 + 38 * hv)), 1.4))
+            rim_c = ac_hi.lighter(125)
+            p.setPen(QPen(_with_alpha(rim_c, int(215 + 38 * hv)), 1.4))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(r, rad, rad)
-            draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.2, alpha_mul=0.72 + 0.28 * hv, tint=QColor(186, 230, 253), fx=fx)
+            draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.2, alpha_mul=0.72 + 0.28 * hv, tint=rim_c, fx=fx)
         else:
             draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.35, alpha_mul=(0.95 if hv > 0.2 else 0.72), fx=fx)
 
@@ -11472,7 +11578,7 @@ def dominant_color_from_image(img):
         for x in range(20):
             c = QColor(small.pixel(x, y))
             s, v = c.hsvSaturationF(), c.valueF()
-            if v < 0.08 or v > 0.96:
+            if v < 0.08 or (v > 0.985 and s < 0.10):
                 continue
             wgt = 0.22 + (s * 0.78) * (v ** 1.05)
             tr += c.red() * wgt
@@ -11556,11 +11662,11 @@ def extract_cover_palette(pm) -> list:
     return out
 
 class ToggleIconButton(QAbstractButton):
-    """Shuffle / repeat / fullscreen icon with active accent state and indicator dot."""
+    """Shuffle / repeat / fullscreen / search / tools icon with active accent highlight."""
     def __init__(self, kind: str, parent=None):
         super().__init__(parent)
         self.kind = kind
-        self.mode = "off"                   # shuffle/fullscreen: off/on   repeat: off/all/one
+        self.mode = "off"                   # shuffle/fullscreen/more: off/on   repeat: off/all/one
         self.setFixedSize(32, 32)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -11573,6 +11679,8 @@ class ToggleIconButton(QAbstractButton):
             return "Exit full screen  (F11 / Esc)" if mode == "on" else "Full screen  (F11)"
         if self.kind == "search":
             return "Quick online search  (Ctrl+K)"
+        if self.kind == "more":
+            return "Audio effects, Vibe, AI & Lyrics tools"
         return "Repeat"
 
     def set_mode(self, mode: str):
@@ -11635,6 +11743,16 @@ class ToggleIconButton(QAbstractButton):
                     painter.drawLine(QPointF(cx, cy), QPointF(cx, cy + 4.0 * dy))
         elif self.kind == "search":
             draw_sf_icon(painter, "search", QPointF(16.0, 16.0), 14.5, col)
+        elif self.kind == "more":
+            # Crisp 3-row curved equalizer/tune bars (zero dots)
+            painter.setPen(QPen(col, 1.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            for row_y, knob_x in ((10.5, 19.5), (16.0, 12.5), (21.5, 18.0)):
+                painter.drawLine(QPointF(8.5, row_y), QPointF(23.5, row_y))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(col)
+                painter.drawRoundedRect(QRectF(knob_x - 2.3, row_y - 1.8, 4.6, 3.6), 1.8, 1.8)
+                painter.setPen(QPen(col, 1.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
         else:
             top = QPainterPath()
             top.moveTo(8, 17); top.lineTo(8, 14); top.quadTo(8, 11, 11, 11); top.lineTo(21, 11)
@@ -14537,44 +14655,33 @@ class OxygenMusic(QMainWindow):
         self.np_btn_queue.clicked.connect(self.toggle_queue)
         self.np_btn_search = ToggleIconButton("search")
         self.np_btn_search.clicked.connect(self.toggle_now_search)
+        self.np_btn_more = ToggleIconButton("more")
+        self.np_btn_more.clicked.connect(self.open_np_tools_menu)
         np_util_row.addWidget(self.np_btn_heart)
         np_util_row.addWidget(self.np_vol_icon)
         np_util_row.addWidget(self.np_vol_slider)
         np_util_row.addSpacing(4)
         np_util_row.addWidget(self.np_btn_search)
         np_util_row.addWidget(self.np_btn_queue)
+        np_util_row.addWidget(self.np_btn_more)
         np_top_row.addWidget(self.np_util_pill)
 
-        self.np_sync_pill = LiquidGlassButton("⏱ Sync", variant="pill", compact=True)
-        self.np_sync_pill.setToolTip("Adjust lyrics timing offset (or right-click any lyric line to snap it to now)")
-        self.np_sync_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        # Keep extra top-bar option pills hidden in compact tools menu so the bar stays uncluttered
+        self.np_sync_pill = LiquidGlassButton("⏱ Sync", variant="pill", compact=True, parent=self.np_card)
         self.np_sync_pill.clicked.connect(self.open_lyrics_sync_menu)
-        np_top_row.addWidget(self.np_sync_pill)
-
-        self.np_vibe_pill = LiquidGlassButton("✨ Vibe ▾", variant="pill", compact=True)
-        self.np_vibe_pill.setToolTip("Audio Vibe (Slowed / Sped Up / Reverb / Bass) & Sleep Timer")
-        self.np_vibe_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.np_sync_pill.hide()
+        self.np_vibe_pill = LiquidGlassButton("✨ Vibe ▾", variant="pill", compact=True, parent=self.np_card)
         self.np_vibe_pill.clicked.connect(self.open_vibe_menu)
-        np_top_row.addWidget(self.np_vibe_pill)
-
-        self.np_ai_pill = LiquidGlassButton("⚡ AI Enhance ▾", variant="pill", compact=True)
-        self.np_ai_pill.setToolTip("Adaptive AI Audio Mastering (Studio / Vocal Clarity / Bass / Hi-Res Upscale)")
-        self.np_ai_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.np_vibe_pill.hide()
+        self.np_ai_pill = LiquidGlassButton("⚡ AI Enhance ▾", variant="pill", compact=True, parent=self.np_card)
         self.np_ai_pill.clicked.connect(self.open_ai_enhance_menu)
-        np_top_row.addWidget(self.np_ai_pill)
-
-        self.np_source_pill = LiquidGlassButton("♫  OxygenMusic  ▾", variant="pill", compact=True)
-        self.np_source_pill.setMinimumWidth(72)
-        self.np_source_pill.setToolTip("Switch lyrics version or search online lyrics")
-        self.np_source_pill.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.np_ai_pill.hide()
+        self.np_source_pill = LiquidGlassButton("♫  OxygenMusic  ▾", variant="pill", compact=True, parent=self.np_card)
         self.np_source_pill.clicked.connect(self.open_lyrics_menu)
-        np_top_row.addWidget(self.np_source_pill)
-
-        self.np_assistant_pill = LiquidGlassButton("🎙 Ask AI", variant="pill", compact=True)
-        self.np_assistant_pill.setToolTip("Open AI Song Assistant & Amazon Alexa Control (Ctrl+Space)")
-        self.np_assistant_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.np_source_pill.hide()
+        self.np_assistant_pill = LiquidGlassButton("🎙 Ask AI", variant="pill", compact=True, parent=self.np_card)
         self.np_assistant_pill.clicked.connect(self.open_assistant_dialog)
-        np_top_row.addWidget(self.np_assistant_pill)
+        self.np_assistant_pill.hide()
 
         np_top_row.addStretch(1)
         npc_shell.addLayout(np_top_row)
@@ -15020,9 +15127,10 @@ class OxygenMusic(QMainWindow):
         if int(pos) != getattr(self, "_stall_last_pos", -1):
             self._stall_last_pos = int(pos)
             self._stall_attempts = 0
-            if (hasattr(self, "_stall_timer") and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
-                    and self.player.source().toString().startswith("http")):
-                self._stall_timer.start(2600)
+            if hasattr(self, "_stall_timer") and self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                src_s = self.player.source().toString()
+                if src_s.startswith("http") or bool(getattr(self, "eq_active_file", "")):
+                    self._stall_timer.start(2400)
         txt = self.fmt(pos)
         self.lbl_time_curr.setText(txt)
         self.slider_progress.sync_hardware_pos(pos)
@@ -15168,8 +15276,14 @@ class OxygenMusic(QMainWindow):
         self.set_lyrics_offset(int(pos) - int(line_ts_ms), persist=True)
         self.toast(f"Lyrics synced ({self._lyrics_offset_ms / 1000.0:+.1f}s)", 1600)
 
-    def open_lyrics_sync_menu(self):
-        menu = LiquidGlassMenu(self)
+    def _anchor_np_menu_pos(self, btn=None):
+        """Return safe screen anchor point even when Now Playing pills are hidden."""
+        for cand in (btn, getattr(self, "np_btn_more", None), getattr(self, "np_util_pill", None)):
+            if cand is not None and cand.isVisible():
+                return cand.mapToGlobal(QPoint(0, cand.height() + 6))
+        return QCursor.pos()
+
+    def _populate_lyrics_sync_actions(self, menu):
         menu.addAction("Earlier (-5.0s)", lambda: self._nudge_lyrics_offset(-5000))
         menu.addAction("Earlier (-2.0s)", lambda: self._nudge_lyrics_offset(-2000))
         menu.addAction("Earlier (-0.5s)", lambda: self._nudge_lyrics_offset(-500))
@@ -15182,7 +15296,42 @@ class OxygenMusic(QMainWindow):
         menu.addSeparator()
         hint = menu.addAction("Tip: Right-click any lyric line to snap it to now")
         hint.setEnabled(False)
-        menu.exec(self.np_sync_pill.mapToGlobal(QPoint(0, self.np_sync_pill.height() + 6)))
+
+    def _populate_lyrics_source_actions(self, menu):
+        menu.addAction("Search Online Lyrics…", self.open_lyrics_search_dialog)
+        if self._lyrics_candidates:
+            menu.addSeparator()
+            for cand in self._lyrics_candidates[:8]:
+                lbl = cand.get("label", "Lyrics")
+                act = menu.addAction(lbl)
+                act.setCheckable(True)
+                act.setChecked(lbl == self._lyrics_active_label)
+                act.triggered.connect(lambda _=False, c=cand: self._apply_lyrics_candidate(c, save_sidecar=True))
+
+    def open_np_tools_menu(self):
+        menu = LiquidGlassMenu(self)
+        ai_sub = menu.addMenu("⚡ AI Audio Enhancement")
+        self._populate_ai_actions(ai_sub)
+        atmos_sub = menu.addMenu("🔊 Dolby Atmos Spatial")
+        self._populate_atmos_actions(atmos_sub)
+        vibe_sub = menu.addMenu("✨ Audio Vibe & Sleep Timer")
+        self._populate_vibe_actions(vibe_sub)
+        vibe_sub.addSeparator()
+        sleep_sub = vibe_sub.addMenu("🌙 Sleep Timer")
+        self._populate_sleep_actions(sleep_sub)
+        menu.addSeparator()
+        sync_sub = menu.addMenu("⏱ Lyrics Timing Offset")
+        self._populate_lyrics_sync_actions(sync_sub)
+        src_sub = menu.addMenu("♫ Lyrics Source & Search")
+        self._populate_lyrics_source_actions(src_sub)
+        menu.addSeparator()
+        menu.addAction("🎙 Ask AI / Alexa Assistant  (Ctrl+Space)", self.open_assistant_dialog)
+        menu.exec(self._anchor_np_menu_pos(getattr(self, "np_btn_more", None)))
+
+    def open_lyrics_sync_menu(self):
+        menu = LiquidGlassMenu(self)
+        self._populate_lyrics_sync_actions(menu)
+        menu.exec(self._anchor_np_menu_pos(getattr(self, "np_sync_pill", None)))
 
     def fetch_lyrics_for_track(self, title: str, artist: str = "", source: str = "", duration_ms: int = 0,
                                source_label: str = "", raw_title: str = "", page_url: str = ""):
@@ -15266,16 +15415,8 @@ class OxygenMusic(QMainWindow):
 
     def open_lyrics_menu(self):
         menu = LiquidGlassMenu(self)
-        menu.addAction("Search Online Lyrics…", self.open_lyrics_search_dialog)
-        if self._lyrics_candidates:
-            menu.addSeparator()
-            for cand in self._lyrics_candidates[:8]:
-                lbl = cand.get("label", "Lyrics")
-                act = menu.addAction(lbl)
-                act.setCheckable(True)
-                act.setChecked(lbl == self._lyrics_active_label)
-                act.triggered.connect(lambda _=False, c=cand: self._apply_lyrics_candidate(c, save_sidecar=True))
-        menu.exec(self.np_source_pill.mapToGlobal(QPoint(0, self.np_source_pill.height() + 6)))
+        self._populate_lyrics_source_actions(menu)
+        menu.exec(self._anchor_np_menu_pos(getattr(self, "np_source_pill", None)))
 
     def toggle_sidebar(self):
         self.sidebar_container.toggle()
@@ -15412,6 +15553,10 @@ class OxygenMusic(QMainWindow):
         self.is_dark_mode = bool(dark)
         SETTINGS["dark"] = self.is_dark_mode
         save_settings()
+        cur_tint = getattr(self.stage, "tint", None) if (self.current_title and self.current_title != "No track loaded") else None
+        apply_global_style_settings(cur_tint if SETTINGS.get("dynamic_color", True) else None)
+        _DOT_CURSORS.clear()
+        self.update_dot_cursor(force=True)
         self.restyle_all()
 
     def restyle_all(self):
@@ -15460,9 +15605,9 @@ class OxygenMusic(QMainWindow):
                     self.btn_shuffle, self.btn_repeat, self.btn_fullscreen, self.btn_heart, self.btn_queue_toggle,
                     self.np_btn_play, self.np_btn_prev, self.np_btn_next, self.np_slider_progress,
                     self.np_vol_icon, self.np_vol_slider, self.np_btn_shuffle, self.np_btn_repeat,
-                    self.np_btn_search, self.np_btn_heart, self.np_btn_queue,
+                    self.np_btn_search, self.np_btn_heart, self.np_btn_queue, getattr(self, "np_btn_more", None),
                     getattr(self, "np_atmos_btn", None), getattr(self, "np_ai_pill", None), getattr(self, "np_assistant_pill", None),
-                    self.library_list.viewport(), self.page_home.tiles):
+                    self.nav.viewport(), self.library_list.viewport(), self.track_list.viewport(), self.page_home.tiles):
             if wdg is not None:
                 wdg.update()
         self.set_display_title(self.current_title, self.current_sub)
@@ -15470,8 +15615,18 @@ class OxygenMusic(QMainWindow):
         if dlg is not None and dlg.isVisible():
             dlg.restyle()
 
+    def sync_app_accent(self, tint_color=None):
+        """Sync app-wide accent color and Liquid Glass mouse cursor to the active song tint."""
+        prev_rgb = ACCENT.rgb()
+        apply_global_style_settings(tint_color if SETTINGS.get("dynamic_color", True) else None)
+        if ACCENT.rgb() != prev_rgb:
+            _DOT_CURSORS.clear()
+            self.update_dot_cursor(force=True)
+            self.restyle_all()
+
     def apply_appearance(self):
-        apply_global_style_settings()
+        cur_tint = getattr(self.stage, "tint", None) if (self.current_title and self.current_title != "No track loaded") else None
+        apply_global_style_settings(cur_tint if SETTINGS.get("dynamic_color", True) else None)
         _DOT_CURSORS.clear()
         self.update_dot_cursor(force=True)
         self.restyle_all()
@@ -15687,7 +15842,7 @@ class OxygenMusic(QMainWindow):
         self._populate_atmos_actions(atmos_sub)
         sub = menu.addMenu("🌙 Sleep timer")
         self._populate_sleep_actions(sub)
-        menu.exec(self.np_vibe_pill.mapToGlobal(QPoint(0, self.np_vibe_pill.height() + 6)))
+        menu.exec(self._anchor_np_menu_pos(getattr(self, "np_vibe_pill", None)))
 
     # ------------------------- Adaptive AI Audio Mastering -------------------------
     def _ai_cfg(self) -> dict:
@@ -15758,11 +15913,7 @@ class OxygenMusic(QMainWindow):
     def open_ai_enhance_menu(self):
         menu = LiquidGlassMenu(self)
         self._populate_ai_actions(menu)
-        btn = getattr(self, "np_ai_pill", None)
-        if btn is not None:
-            menu.exec(btn.mapToGlobal(QPoint(0, btn.height() + 6)))
-        else:
-            menu.exec()
+        menu.exec(self._anchor_np_menu_pos(getattr(self, "np_ai_pill", None)))
 
     # ------------------------- Dolby Atmos Spatial Audio -------------------------
     def _atmos_cfg(self) -> dict:
@@ -15913,7 +16064,8 @@ class OxygenMusic(QMainWindow):
         self.eq_token = 0
         self.eq_worker = None
         self._eq_workers = []
-        self._eq_swap = None           # (position_ms, was_playing) while the source is being swapped
+        self._eq_swap = None           # [position_ms, was_playing, target_url_str, seen_loading] while swapping source
+        self._swapping_ui = False
         self.eq_timer = QTimer(self)
         self.eq_timer.setSingleShot(True)
         self.eq_timer.timeout.connect(self.apply_equalizer)
@@ -16062,16 +16214,22 @@ class OxygenMusic(QMainWindow):
         self.set_eq_status((" + ".join(parts) + " active") if parts else "Audio active")
 
     def swap_source(self, target: str, processed_file: str):
-        """Load `target` into the player at the same position, keeping play/pause state."""
-        pos = self.player.position()
-        was_playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
-        self._eq_swap = (pos, was_playing)
+        """Load `target` into the player cleanly at the same position without Qt6 FFmpeg teardown stall."""
+        pos = max(0, int(self.player.position()))
+        was_playing = (
+            self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+            or bool(getattr(self, "_swapping_ui", False))
+        )
+        url = QUrl(target) if "://" in target else QUrl.fromLocalFile(target)
+        self._swapping_ui = bool(was_playing)
+        self._eq_swap = [pos, was_playing, url.toString(), False]
         self.eq_active_file = processed_file
         if hasattr(self, "stage"):
             self.stage.clear_live_spectrum()
         if getattr(self, "_live_analyzer", None) is not None:
             self._live_analyzer.reset()
-        url = QUrl(target) if "://" in target else QUrl.fromLocalFile(target)
+        # Stopping first clears previous source teardown cleanly so LoadedMedia never fires prematurely
+        self.player.stop()
         self.player.setSource(url)
 
     def cleanup_eq_cache(self):
@@ -17909,6 +18067,8 @@ class OxygenMusic(QMainWindow):
             return
         self._stream_token += 1
         self.current_filepath = ""
+        self._eq_swap = None
+        self._swapping_ui = False
         self._reset_track_progress()
         url = self.client.stream_url(e["id"])
         self.player.setSource(QUrl(url))
@@ -18032,7 +18192,7 @@ class OxygenMusic(QMainWindow):
             pass
 
     def set_now_cover(self, pm):
-        """Cover of the playing song: trim letterbox bars, update playbar, Now Playing card & backdrop."""
+        """Cover of the playing song: trim bars, update playbar, card, backdrop, whole app accent & cursor."""
         clean_pm = trim_cover_bars(pm) if (pm is not None and not pm.isNull()) else pm
         had_cov = self.now_cover_pm is not None
         self.now_cover_pm = clean_pm
@@ -18048,14 +18208,21 @@ class OxygenMusic(QMainWindow):
             self.np_card.set_cover(clean_pm)
         self.stage.tint = tint
         self.stage.set_cover(clean_pm)
+        if clean_pm is not None and SETTINGS.get("dynamic_color", True):
+            self.sync_app_accent(tint)
+        elif not SETTINGS.get("dynamic_color", True) or self.current_title in ("", "No track loaded"):
+            self.sync_app_accent(None)
         self._save_mpris_cover(clean_pm)
 
     def _on_video_tint(self, col):
         if self.now_cover_pm is None and SETTINGS.get("dynamic_color", True):
             self.backdrop.set_tint(col)
+            self.sync_app_accent(col)
 
     def refresh_dynamic_color(self):
         self.set_now_cover(self.now_cover_pm)
+        if not SETTINGS.get("dynamic_color", True):
+            self.sync_app_accent(None)
         self.page_detail.update()
 
     def refresh_queue_view(self):
@@ -18499,11 +18666,14 @@ class OxygenMusic(QMainWindow):
         self.track_list.itemDoubleClicked.connect(lambda item: self.play_track_at_row(self.track_list.row(item)))
 
     def _on_playback_state_changed(self, st):
-        playing = (st == QMediaPlayer.PlaybackState.PlayingState)
+        swapping = bool(getattr(self, "_swapping_ui", False) and getattr(self, "_eq_swap", None) is not None)
+        playing = (st == QMediaPlayer.PlaybackState.PlayingState) or swapping
         if hasattr(self, "_stall_timer"):
-            if playing and self.player.source().toString().startswith("http"):
-                self._stall_timer.start(2600)
-            else:
+            if st == QMediaPlayer.PlaybackState.PlayingState and (
+                self.player.source().toString().startswith("http") or bool(getattr(self, "eq_active_file", ""))
+            ):
+                self._stall_timer.start(2400)
+            elif not swapping:
                 self._stall_timer.stop()
         self.btn_play.set_playing(playing)
         if hasattr(self, "np_btn_play"):
@@ -18599,6 +18769,7 @@ class OxygenMusic(QMainWindow):
                 self.current_source = ""
                 self._sync_heart_ui(False)
                 self.set_display_title("No track loaded")
+                self.set_now_cover(None)
             try:
                 if os.path.exists(path):
                     os.remove(path)
@@ -18611,6 +18782,14 @@ class OxygenMusic(QMainWindow):
                 QMessageBox.critical(self, "Error", f"Could not delete track:\n{e}")
 
     def on_media_status_changed(self, status):
+        if self._eq_swap is not None:
+            if self.player.source().toString() != self._eq_swap[2]:
+                return
+            if status == QMediaPlayer.MediaStatus.LoadingMedia:
+                self._eq_swap[3] = True
+                return
+            if not self._eq_swap[3]:
+                return  # Ignore stale teardown LoadedMedia before LoadingMedia of new source
         if status in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia):
             spd = float(getattr(self, "_vibe_speed", 1.0) or 1.0)
             if abs(self.player.playbackRate() - spd) > 0.01:
@@ -18624,7 +18803,7 @@ class OxygenMusic(QMainWindow):
                 self._stall_timer.start(450)
         elif status == QMediaPlayer.MediaStatus.BufferedMedia:
             self._stall_attempts = 0
-            if hasattr(self, "_stall_timer") and not self.player.source().toString().startswith("http"):
+            if hasattr(self, "_stall_timer") and not self.player.source().toString().startswith("http") and not self._eq_swap:
                 self._stall_timer.stop()
 
         ready_for_swap = (
@@ -18632,44 +18811,71 @@ class OxygenMusic(QMainWindow):
             or (status == QMediaPlayer.MediaStatus.LoadedMedia and self.player.source().isLocalFile())
         )
         if self._eq_swap and ready_for_swap:
-            pos, was_playing = self._eq_swap       # source swap ready: resume cleanly at exact position
+            pos, was_playing, _url, _seen = self._eq_swap
             self._eq_swap = None
-            if pos > 0:
-                self.player.setPosition(pos)
-            if was_playing:
-                self.player.play()
-                QTimer.singleShot(80, lambda: self.player.play() if self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState and not self._eq_swap else None)
-            self.cleanup_eq_cache()
+            def _resume_swapped():
+                self._swapping_ui = False
+                if self._eq_swap is not None:
+                    return
+                if pos > 0:
+                    self.player.setPosition(pos)
+                if was_playing:
+                    self.player.play()
+                    self._stall_last_pos = -1
+                    self._stall_attempts = 0
+                    if hasattr(self, "_stall_timer"):
+                        self._stall_timer.start(1600)
+                    QTimer.singleShot(110, lambda: self.player.play() if self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState and self._eq_swap is None else None)
+                else:
+                    self._on_playback_state_changed(self.player.playbackState())
+                self.cleanup_eq_cache()
+            QTimer.singleShot(0, _resume_swapped)
         elif status == QMediaPlayer.MediaStatus.EndOfMedia:
+            self._swapping_ui = False
             if hasattr(self, "_stall_timer"):
                 self._stall_timer.stop()
             self.on_track_finished()
 
     def _recover_if_stalled(self):
-        """Automatically unstick Qt6 FFmpeg HTTP streams or hot-swap to completed local SSD cache."""
+        """Automatically unstick HTTP streams or post-swap audio so playback never freezes in middle."""
+        if getattr(self, "_eq_swap", None) is not None:
+            return
         if self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState and self.player.mediaStatus() != QMediaPlayer.MediaStatus.StalledMedia:
             return
         cur_src = self.player.source().toString()
-        if not cur_src.startswith("http"):
+        is_http = cur_src.startswith("http")
+        is_eq = bool(getattr(self, "eq_active_file", "")) and self.player.source().isLocalFile()
+        if not is_http and not is_eq:
             return
         if self._stall_attempts >= 4:
+            if is_eq and self.current_source:
+                self.eq_active_file = ""
+                cur_pos = max(0, int(self.player.position()))
+                tgt = self.current_source
+                url = QUrl(tgt) if "://" in tgt else QUrl.fromLocalFile(tgt)
+                self._eq_swap = [cur_pos, True, url.toString(), False]
+                self.player.stop()
+                self.player.setSource(url)
             return
         cur_pos = int(self.player.position())
         stalled_state = (self.player.mediaStatus() == QMediaPlayer.MediaStatus.StalledMedia)
         if not stalled_state and cur_pos > self._stall_last_pos:
             self._stall_last_pos = cur_pos
-            self._stall_timer.start(2600)
+            if is_http:
+                self._stall_timer.start(2600)
             return
 
         self._stall_attempts += 1
-        if cur_src.startswith("http://127.0.0.1:"):
+        if is_http and cur_src.startswith("http://127.0.0.1:"):
             stem = os.path.splitext(os.path.basename(cur_src.split("?", 1)[0]))[0]
             cached = get_stream_proxy().find_cached_file(stem)
             if cached and os.path.exists(cached):
-                self._eq_swap = (max(0, cur_pos), True)
-                self.player.setSource(QUrl.fromLocalFile(cached))
+                u = QUrl.fromLocalFile(cached)
+                self._eq_swap = [max(0, cur_pos), True, u.toString(), False]
+                self.player.stop()
+                self.player.setSource(u)
                 return
-        # Equivalent of the manual Pause -> Play kick so FFmpeg resumes immediately
+        # Kick Qt6 FFmpeg audio sink via Pause -> Play
         self.player.pause()
         QTimer.singleShot(45, self.player.play)
         self._stall_timer.start(1000)
@@ -18700,6 +18906,8 @@ class OxygenMusic(QMainWindow):
                 title = self.track_list.item(i).data(Qt.ItemDataRole.ToolTipRole) or title
                 break
         self.current_filepath = path
+        self._eq_swap = None
+        self._swapping_ui = False
         self._reset_track_progress()
         self._stall_attempts = 0
         self.player.setSource(QUrl.fromLocalFile(path))
@@ -18867,6 +19075,8 @@ class OxygenMusic(QMainWindow):
             return
         if success and stream_url:
             self.current_filepath = ""
+            self._eq_swap = None
+            self._swapping_ui = False
             self._reset_track_progress()
             self._stall_attempts = 0
             self._play_started_monot = time.monotonic()
@@ -19099,14 +19309,7 @@ class OxygenMusic(QMainWindow):
                 or (art.get("src_dir") and os.path.isdir(str(art["src_dir"])))
             )
         ):
-            self._update_state["busy"] = True
-            self._update_state["progress"] = 100
-            self._update_state["status"] = f"Installing verified v{art.get('version', 'latest')}…"
-            self._sync_update_ui()
-            iw = UpdateInstallWorker(art)
-            iw.finished_install.connect(self._on_update_installed)
-            self._keep_worker(iw)
-            iw.start()
+            self._start_update_install(art)
             return
 
         self._update_state["busy"] = True
@@ -19123,6 +19326,42 @@ class OxygenMusic(QMainWindow):
         self._keep_worker(dw)
         dw.start()
 
+    def _start_update_install(self, artifact: dict, sudo_password: str = ""):
+        ver = artifact.get("version") or "latest"
+        self._update_state["busy"] = True
+        self._update_state["progress"] = 100
+        self._update_state["status"] = f"Installing verified v{ver}…"
+        self._sync_update_ui()
+        iw = UpdateInstallWorker(artifact, sudo_password=sudo_password)
+        iw.needs_auth.connect(self._on_update_needs_auth)
+        iw.finished_install.connect(self._on_update_installed)
+        self._keep_worker(iw)
+        iw.start()
+
+    def _on_update_needs_auth(self, artifact: dict, reason: str):
+        self._update_state["busy"] = False
+        ver = (artifact or {}).get("version") or "latest"
+        self._update_state["status"] = f"{reason} (v{ver})"
+        self._sync_update_ui()
+        pw, ok = QInputDialog.getText(
+            self,
+            f"Install OxygenMusic v{ver}",
+            f"{reason}\n\nPassword:",
+            QLineEdit.EchoMode.Password,
+        )
+        if ok and pw:
+            self._start_update_install(artifact, sudo_password=pw)
+            pw = ""
+            return
+        pw = ""
+        pkg = (artifact or {}).get("pkg_path") or ""
+        msg = f"Administrator permission needed for v{ver}.\nRun: sudo pacman -U \"{pkg}\"" if pkg else "Administrator permission needed."
+        self._update_state["status"] = msg
+        self._sync_update_ui()
+        if pkg:
+            QApplication.clipboard().setText(f'sudo pacman -U "{pkg}"')
+            self.toast("Install canceled — pacman command copied to clipboard", 3200)
+
     def _on_update_downloaded(self, ok: bool, artifact: dict, err: str, install_after: bool):
         if not ok:
             self._update_state["busy"] = False
@@ -19136,17 +19375,12 @@ class OxygenMusic(QMainWindow):
         if not install_after:
             self._update_state["busy"] = False
             self._update_state["progress"] = 100
-            self._update_state["status"] = f"v{ver} downloaded and verified — click Download & Install to apply."
+            self._update_state["status"] = f"v{ver} downloaded — click Install v{ver} Now to apply."
             self._sync_update_ui()
-            self.toast(f"Update v{ver} downloaded and ready!", 2600)
+            self.toast(f"Update v{ver} downloaded and ready to install!", 2600)
             return
 
-        self._update_state["status"] = f"Installing v{ver}…"
-        self._sync_update_ui()
-        iw = UpdateInstallWorker(artifact)
-        iw.finished_install.connect(self._on_update_installed)
-        self._keep_worker(iw)
-        iw.start()
+        self._start_update_install(artifact)
 
     def _on_update_installed(self, ok: bool, needs_restart: bool, msg: str):
         self._update_state["busy"] = False
@@ -19159,11 +19393,14 @@ class OxygenMusic(QMainWindow):
             pkg = (self._update_state.get("artifact") or {}).get("pkg_path")
             if pkg:
                 QApplication.clipboard().setText(f'sudo pacman -U "{pkg}"')
-            self.toast("Install ready — command copied or run shown command", 3200)
+            self.toast("Update not installed yet — check Settings -> Updates", 3200)
 
     def restart_application(self):
         self._cleanup_on_exit()
-        os.execv(sys.executable, [sys.executable, os.path.abspath(__file__)])
+        bin_p = Path("/usr/bin/oxygenmusic")
+        cur_p = Path(__file__).resolve()
+        target = str(bin_p) if (bin_p.exists() and bin_p.resolve() == cur_p) else str(cur_p)
+        os.execv(sys.executable, [sys.executable, target])
 
     def execute_ai_command(self, text: str, callback=None) -> str:
         """Parse and execute an Alexa-style song or playback command on OxygenMusic."""
