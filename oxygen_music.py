@@ -144,7 +144,7 @@ UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "2.9.4"
+APP_VERSION = "2.9.5"
 GITHUB_REPO = "GODDark10251/OxygenMusic"
 
 
@@ -4734,7 +4734,7 @@ class Fluid120HzProgressBar(QWidget):
 
 
 class WavyProgressBar(Fluid120HzProgressBar):
-    """Fluid Pixel/Apple-style wavy played progress line dynamically synced to audio rhythm and energy."""
+    """Calm, stable Pixel/Apple-style wavy played progress line with smooth end tapers."""
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedHeight(26)
@@ -4770,20 +4770,15 @@ class WavyProgressBar(Fluid120HzProgressBar):
             self.hover_t = goal_h
             dirty = True
 
-        st = getattr(self, "_stage_ref", None)
-        energy = float(getattr(st, "_e_energy", 0.0)) if st is not None else 0.0
-        bass = float(getattr(st, "_e_bass", 0.0)) if st is not None else 0.0
-        beat = float(getattr(st, "_beat_pulse", 0.0)) if st is not None else 0.0
-        drive = min(1.0, energy * 1.4 + bass * 0.55 + beat * 0.45)
-
+        # Smooth, steady phase & calm uniform wave amplitude (no jittery trembling)
         if self.is_playing and not GLASS_LOW_DETAIL[0]:
-            amp_goal = 2.0 + 2.4 * drive + 0.65 * self.hover_t
-            self._wave_phase = (self._wave_phase + dt * (2.5 + 2.6 * drive)) % (2.0 * math.pi)
+            amp_goal = 2.55 + 0.55 * self.hover_t
+            self._wave_phase = (self._wave_phase + dt * 2.25) % (2.0 * math.pi)
             dirty = True
         else:
             amp_goal = 0.0
-        amp_k = 1.0 - math.exp(-dt * (12.0 if amp_goal > 0.0 else 9.0))
-        if abs(amp_goal - self._wave_amp) > 0.02:
+        amp_k = 1.0 - math.exp(-dt * (10.0 if amp_goal > 0.0 else 8.0))
+        if abs(amp_goal - self._wave_amp) > 0.015:
             self._wave_amp += (amp_goal - self._wave_amp) * amp_k
             dirty = True
         else:
@@ -4823,24 +4818,20 @@ class WavyProgressBar(Fluid120HzProgressBar):
         if cur_x + 4.0 < w - pad:
             painter.drawLine(QPointF(cur_x + 4.0, cy), QPointF(w - pad, cy))
 
-        # Organic audio-synced Pixel wave cleanly cosine-tapered at both ends
+        # Calm single-frequency wave with smooth raised-cosine tapers at both caps
         played_w = cur_x - pad
         if played_w > 2.0:
             end_x = max(pad, cur_x - 3.0)
             wave_span = max(1.0, end_x - pad)
-            amp = self._wave_amp if self._wave_amp > 0.04 else (2.1 if self.is_playing else 0.0)
-            freq = 0.145
+            amp = self._wave_amp if self._wave_amp > 0.03 else (2.45 if self.is_playing else 0.0)
+            freq = 0.092
             steps = max(12, int(round(wave_span / 1.5)))
             path = QPainterPath()
             for i in range(steps + 1):
                 px = pad + (i / float(steps)) * wave_span
                 d_edge = min(px - pad, end_x - px)
                 taper = 0.5 * (1.0 - math.cos(min(1.0, max(0.0, d_edge) / 14.0) * math.pi))
-                dy = (
-                    math.sin(px * freq - self._wave_phase) * 0.78
-                    + math.sin(px * (freq * 1.65) + self._wave_phase * 0.65) * 0.22
-                )
-                py = cy + amp * taper * dy
+                py = cy + amp * taper * math.sin(px * freq - self._wave_phase)
                 if i == 0:
                     path.moveTo(px, py)
                 else:
@@ -4854,10 +4845,10 @@ class WavyProgressBar(Fluid120HzProgressBar):
 
             painter.setBrush(Qt.BrushStyle.NoBrush)
             if dark:
-                glow_col = QColor(acc_l.red(), acc_l.green(), acc_l.blue(), int(56 + 32 * ht))
-                painter.setPen(QPen(glow_col, 6.4 + 1.2 * ht, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                glow_col = QColor(acc_l.red(), acc_l.green(), acc_l.blue(), int(46 + 26 * ht))
+                painter.setPen(QPen(glow_col, 5.8 + 1.0 * ht, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
                 painter.drawPath(path)
-            painter.setPen(QPen(QBrush(wg), 3.1 + 0.5 * ht, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.setPen(QPen(QBrush(wg), 3.0 + 0.5 * ht, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             painter.drawPath(path)
 
         # Thick Liquid Glass optical needle capsule playhead synced to accent
@@ -5005,7 +4996,7 @@ class AnimatedPlayPauseButton(QAbstractButton):
     def __init__(self, parent=None, glass_pill=False):
         super().__init__(parent)
         self.glass_pill = bool(glass_pill)
-        self.setFixedSize(*( (56, 48) if self.glass_pill else (52, 52) ))
+        self.setFixedSize(*( (58, 54) if self.glass_pill else (52, 52) ))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMouseTracking(True)
         self.is_playing, self.morph_ratio, self.hover_scale = False, 0.0, 1.0
@@ -5075,7 +5066,7 @@ class AnimatedPlayPauseButton(QAbstractButton):
         center = QPointF(w / 2.0, h / 2.0)
         dark_ui = bool(SETTINGS.get("dark", True))
         if self.glass_pill:
-            d = 48.0 * self.hover_scale
+            d = 44.0 * self.hover_scale
             pr = QRectF(center.x() - d / 2.0, center.y() - d / 2.0, d, d)
             st = getattr(self, "_stage_ref", None)
             t_col = getattr(st, "_bg_tint", None) if st is not None else None
@@ -5103,15 +5094,16 @@ class AnimatedPlayPauseButton(QAbstractButton):
                     fill_g.setColorAt(1.0, QColor(12, 16, 26, max(165, fa - 25)))
                     halo_col = QColor(20, 26, 40)
                     glyph = QColor(255, 255, 255, 248)
-            bloom_a = int((38 if dark_ui else 22) + 28 * self.morph_ratio + (self.hover_scale - 1.0) * 180)
+            bloom_a = int((34 if dark_ui else 20) + 22 * self.morph_ratio + (self.hover_scale - 1.0) * 160)
             if bloom_a > 0:
-                rg = QRadialGradient(center, 33.0 * self.hover_scale)
-                hc = QColor(halo_col); hc.setAlpha(max(0, min(140, bloom_a)))
-                rg.setColorAt(0.35, hc)
+                bloom_r = min(float(w), float(h)) * 0.5 - 1.0
+                rg = QRadialGradient(center, bloom_r)
+                hc = QColor(halo_col); hc.setAlpha(max(0, min(125, bloom_a)))
+                rg.setColorAt(0.45, hc)
                 rg.setColorAt(1.0, QColor(halo_col.red(), halo_col.green(), halo_col.blue(), 0))
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QBrush(rg))
-                painter.drawEllipse(center, 33.0 * self.hover_scale, 33.0 * self.hover_scale)
+                painter.drawEllipse(center, bloom_r, bloom_r)
             painter.setBrush(QBrush(fill_g))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawEllipse(pr)
@@ -13838,58 +13830,64 @@ class LyricsPanel(QWidget):
             painter.setBrush(QBrush(aura))
             painter.drawEllipse(QPointF(cx, cy), aura_r, aura_r)
 
-            # Smooth Liquid-Wave closed orbital ribbon + 96 dense audio-synced perimeter needles
+            # Symmetric, calm, circular Liquid Wave corona + 96 evenly balanced perimeter bars
             heights = getattr(st, "current_heights", None) if st is not None else None
             is_act = bool(heights is not None and len(heights) > 0 and getattr(st, "playing", False))
+            wave_col = accent_light() if self.is_dark else accent()
+            n_pts = 96
 
-            def _sample_radial(u01: float, layer_off: float = 0.0) -> float:
+            # Build symmetric 2-fold balanced radial values + periodic circular Gaussian smoothing so there are zero erratic one-sided spikes
+            vals = []
+            for k in range(n_pts):
+                u01 = k / float(n_pts)
+                sym = 0.5 - 0.5 * math.cos(u01 * math.tau * 2.0)  # smooth 4-quadrant / 2-fold symmetry around the circle
                 if is_act:
-                    fold = abs(2.0 * u01 - 1.0)
-                    f_idx = fold * (len(heights) - 1)
+                    f_idx = sym * (len(heights) - 1) * 0.85
                     i0 = max(0, min(len(heights) - 1, int(f_idx)))
                     i1 = max(0, min(len(heights) - 1, i0 + 1))
                     t = f_idx - i0
                     v = float(heights[i0]) * (1.0 - t) + float(heights[i1]) * t
-                    rip = 0.08 * math.sin(u01 * math.tau * 3.0 + phase * 1.4 + layer_off)
-                    return max(0.04, min(1.15, v * 1.08 + rip * min(1.0, energy * 2.2 + 0.35)))
-                return 0.14 + 0.09 * math.sin(phase * 1.3 + u01 * math.tau * 3.0 + layer_off)
+                    vals.append(min(0.85, max(0.05, v * 0.82 + 0.06 * pulse)))
+                else:
+                    vals.append(0.14 + 0.07 * math.sin(phase * 1.1 + u01 * math.tau * 3.0))
 
-            wave_col = accent_light() if self.is_dark else accent()
-            n_wave = 112
-            for w_idx, (r_pad, sc_r, fill_a, stroke_a, l_off) in enumerate((
-                (10.0, 0.72, 42, 130, 0.9),
-                (5.0, 0.56, 62, 195, -0.4),
-            )):
-                pts = []
-                for wi in range(n_wave):
-                    u01 = wi / float(n_wave)
-                    ang = u01 * math.tau + phase * (0.22 if w_idx == 0 else -0.16)
-                    amp = _sample_radial(u01, l_off)
-                    rr = ring_r + r_pad + amp * ring_r * sc_r
-                    pts.append(QPointF(cx + math.cos(ang) * rr, cy + math.sin(ang) * rr))
-                wpath = QPainterPath()
-                start_mid = QPointF((pts[-1].x() + pts[0].x()) * 0.5, (pts[-1].y() + pts[0].y()) * 0.5)
-                wpath.moveTo(start_mid)
-                for wi in range(n_wave):
-                    nxt = pts[(wi + 1) % n_wave]
-                    mid = QPointF((pts[wi].x() + nxt.x()) * 0.5, (pts[wi].y() + nxt.y()) * 0.5)
-                    wpath.quadTo(pts[wi], mid)
-                wpath.closeSubpath()
-                fc = QColor(wave_col); fc.setAlpha(int(fill_a * (0.85 if self.is_dark else 0.65)))
-                sc = QColor(wave_col.lighter(120) if self.is_dark else wave_col); sc.setAlpha(stroke_a)
-                painter.setBrush(fc)
-                painter.setPen(QPen(sc, 1.5))
-                painter.drawPath(wpath)
+            for _ in range(3):
+                vals = [
+                    0.22 * vals[(k - 1) % n_pts] + 0.56 * vals[k] + 0.22 * vals[(k + 1) % n_pts]
+                    for k in range(n_pts)
+                ]
 
-            n_spokes = 96
-            for k in range(n_spokes):
-                u01 = k / float(n_spokes)
-                ang = u01 * math.tau + phase * 0.18
-                amp = _sample_radial(u01)
+            rot = phase * 0.08
+            pts = []
+            for k in range(n_pts):
+                ang = (k / float(n_pts)) * math.tau + rot
+                rr = ring_r + 6.0 + vals[k] * ring_r * 0.44
+                pts.append(QPointF(cx + math.cos(ang) * rr, cy + math.sin(ang) * rr))
+
+            wpath = QPainterPath()
+            start_mid = QPointF((pts[-1].x() + pts[0].x()) * 0.5, (pts[-1].y() + pts[0].y()) * 0.5)
+            wpath.moveTo(start_mid)
+            for k in range(n_pts):
+                nxt = pts[(k + 1) % n_pts]
+                mid = QPointF((pts[k].x() + nxt.x()) * 0.5, (pts[k].y() + nxt.y()) * 0.5)
+                wpath.quadTo(pts[k], mid)
+            wpath.closeSubpath()
+
+            fc = QColor(wave_col); fc.setAlpha(46 if self.is_dark else 34)
+            sc = QColor(wave_col.lighter(120) if self.is_dark else wave_col); sc.setAlpha(155)
+            painter.setBrush(fc)
+            painter.setPen(QPen(sc, 1.5))
+            painter.drawPath(wpath)
+
+            for k in range(n_pts):
+                u01 = k / float(n_pts)
+                ang = u01 * math.tau + rot
+                amp = vals[k]
                 r0 = ring_r + 3.5
-                r1 = r0 + 6.5 + amp * ring_r * 0.58
-                col = st._sync_band_color(abs(2.0 * u01 - 1.0), amp, int(135 + 115 * min(1.0, amp))) if (st is not None and hasattr(st, "_sync_band_color")) else QColor(wave_col)
-                painter.setPen(QPen(col, 1.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                r1 = r0 + 5.0 + amp * ring_r * 0.40
+                col = QColor(wave_col.lighter(115) if self.is_dark else wave_col)
+                col.setAlpha(int(120 + 115 * min(1.0, amp)))
+                painter.setPen(QPen(col, 1.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
                 painter.drawLine(
                     QPointF(cx + math.cos(ang) * r0, cy + math.sin(ang) * r0),
                     QPointF(cx + math.cos(ang) * r1, cy + math.sin(ang) * r1),
