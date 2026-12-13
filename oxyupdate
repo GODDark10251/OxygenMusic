@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_URL="https://github.com/GODDark10251/OxygenMusic.git"
+RAW_PY="https://raw.githubusercontent.com/GODDark10251/OxygenMusic/main/oxygen_music.py"
+FORCE=0
+
+for arg in "$@"; do
+    case "$arg" in
+        -f|--force) FORCE=1 ;;
+        -h|--help)
+            echo "Usage: oxyupdate [--force]"
+            echo "Update OxygenMusic to the latest release from GitHub via Arch package build."
+            exit 0
+            ;;
+    esac
+done
+
+if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    echo "Run 'oxyupdate' as your normal user (not sudo); makepkg will ask for sudo only during pacman install."
+    exit 1
+fi
+
+cur_ver="not-installed"
+if [[ -f /usr/share/oxygenmusic/oxygen_music.py ]]; then
+    cur_ver="$(python3 -c 'import re,pathlib; m=re.search(r"APP_VERSION\s*=\s*\"([^\"]+)\"", pathlib.Path("/usr/share/oxygenmusic/oxygen_music.py").read_text(errors="ignore")); print(m.group(1) if m else "0")')"
+fi
+
+echo "Current OxygenMusic version: ${cur_ver}"
+echo "Checking latest version from GitHub..."
+
+remote_py_head="$(curl -fsSL -H "Cache-Control: no-cache" -H "Pragma: no-cache" "${RAW_PY}?t=$(date +%s)" | head -n 220)"
+new_ver="$(printf '%s\n' "${remote_py_head}" | python3 -c 'import sys,re; m=re.search(r"APP_VERSION\s*=\s*\"([^\"]+)\"", sys.stdin.read()); print(m.group(1) if m else "")')"
+
+if [[ -z "${new_ver}" ]]; then
+    echo "Could not read remote APP_VERSION from GitHub."
+    exit 1
+fi
+
+is_newer=1
+if [[ "${cur_ver}" != "not-installed" && "${FORCE}" -eq 0 ]]; then
+    is_newer="$(python3 -c '
+import re, sys
+def pv(s): return tuple(int(x) for x in re.findall(r"\d+", s)[:4]) or (0,)
+a, b = pv(sys.argv[1]), pv(sys.argv[2])
+ml = max(len(a), len(b))
+print(1 if (a + (0,)*(ml-len(a))) > (b + (0,)*(ml-len(b))) else 0)
+' "${new_ver}" "${cur_ver}")"
+fi
+
+if [[ "${is_newer}" -eq 0 ]]; then
+    echo "OxygenMusic is already up to date (v${cur_ver}). Use 'oxyupdate --force' to reinstall."
+    exit 0
+fi
+
+echo "Updating OxygenMusic: ${cur_ver} -> v${new_ver}..."
+workdir="$(mktemp -d)"
+trap 'rm -rf "${workdir}"' EXIT
+
+git clone --depth 1 "${REPO_URL}" "${workdir}/OxygenMusic"
+cd "${workdir}/OxygenMusic"
+makepkg -si --noconfirm
+
+echo "Done! OxygenMusic v${new_ver} is installed."

@@ -144,7 +144,7 @@ UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "2.9.5"
+APP_VERSION = "2.9.6"
 GITHUB_REPO = "GODDark10251/OxygenMusic"
 
 
@@ -312,6 +312,14 @@ ACCENT = QColor("#eb0029")
 _SONG_SYNC_ACCENT = None
 FONT_FAMILY = DEFAULT_FONT
 
+def _contrast_on(bg: QColor, a: int = 252) -> QColor:
+    """Return high-contrast dark obsidian or crisp white text/glyph color for `bg`."""
+    c = QColor(bg)
+    if not c.isValid():
+        return QColor(255, 255, 255, a)
+    lum = (0.299 * c.redF()) + (0.587 * c.greenF()) + (0.114 * c.blueF())
+    return QColor(14, 18, 28, a) if lum > 0.64 else QColor(255, 255, 255, a)
+
 def _vibrant_song_accent(col: QColor, dark: bool = True) -> QColor:
     """Adapt an extracted song tint into a vivid, legible UI & cursor accent preserving exact hue."""
     c = QColor(col)
@@ -319,12 +327,11 @@ def _vibrant_song_accent(col: QColor, dark: bool = True) -> QColor:
         base = QColor(SETTINGS.get("accent", "#eb0029"))
         return base if base.isValid() else QColor("#eb0029")
     h, s, v, _ = c.getHsvF()
-    if h < 0.0:
-        base = QColor(SETTINGS.get("accent", "#eb0029"))
-        return base if base.isValid() else QColor("#eb0029")
-    if s < 0.14:
-        base = QColor(SETTINGS.get("accent", "#eb0029"))
-        return base if base.isValid() else QColor("#eb0029")
+    if h < 0.0 or s < 0.14:
+        # Monochrome / grayscale / black-and-white cover art: sync to sleek platinum silver or charcoal slate
+        if dark:
+            return QColor.fromHsvF(0.60, min(0.06, max(0.0, s * 0.45)), max(0.76, min(0.88, 0.76 + 0.12 * v)))
+        return QColor.fromHsvF(0.60, min(0.08, max(0.0, s * 0.50)), max(0.28, min(0.42, 0.28 + 0.12 * v)))
     sat = max(0.60, min(0.94, s * 1.15))
     val = max(0.76, min(0.96, v * 1.18)) if dark else max(0.42, min(0.68, v * 0.82))
     return QColor.fromHsvF(h, sat, val)
@@ -643,12 +650,19 @@ def draw_oxygen_emblem(painter: QPainter, rect: QRectF, on_light: bool = True, s
     if sync_col is not None and QColor(sync_col).isValid():
         sc = QColor(sync_col)
         sh, ss, sv, _ = sc.getHsvF()
-        sh = max(0.0, sh)
-        c_top = QColor.fromHsvF((sh - 0.03) % 1.0, min(1.0, max(0.65, ss)), min(0.95, max(0.75, sv)))
-        c_left = QColor.fromHsvF((sh + 0.03) % 1.0, min(1.0, max(0.55, ss * 0.88)), min(0.98, max(0.84, sv * 1.12)))
-        c_bot = sc.darker(118)
-        c_right = QColor.fromHsvF((sh + 0.07) % 1.0, min(1.0, max(0.62, ss)), min(0.95, max(0.78, sv)))
-        segments = ((56, 88, c_top), (166, 62, c_left), (250, 70, c_bot), (-18, 52, c_right))
+        if sh < 0.0 or ss < 0.14:
+            segments = (
+                (56, 88, QColor("#334155")),
+                (166, 62, QColor("#64748b")),
+                (250, 70, QColor("#1e293b")),
+                (-18, 52, QColor("#94a3b8")),
+            )
+        else:
+            c_top = QColor.fromHsvF((sh - 0.03) % 1.0, min(1.0, max(0.65, ss)), min(0.95, max(0.75, sv)))
+            c_left = QColor.fromHsvF((sh + 0.03) % 1.0, min(1.0, max(0.55, ss * 0.88)), min(0.98, max(0.84, sv * 1.12)))
+            c_bot = sc.darker(118)
+            c_right = QColor.fromHsvF((sh + 0.07) % 1.0, min(1.0, max(0.62, ss)), min(0.95, max(0.78, sv)))
+            segments = ((56, 88, c_top), (166, 62, c_left), (250, 70, c_bot), (-18, 52, c_right))
     else:
         segments = (
             (56, 88, QColor("#EA4335")),    # Google Red (top)
@@ -1493,7 +1507,7 @@ class LiquidGlassButton(QPushButton):
             tint = acl
             bg.setColorAt(0.0, _with_alpha(ac, int((228 + 25 * hv) * en_a)))
             bg.setColorAt(1.0, _with_alpha(acl, int((202 + 40 * hv) * en_a)))
-            fg = QColor(255, 255, 255, int(252 * en_a))
+            fg = _contrast_on(ac, int(252 * en_a))
         elif var == "danger":
             tint = QColor(255, 110, 130)
             bg.setColorAt(0.0, QColor(235, 38, 66, int((58 + 52 * hv) * en_a)))
@@ -1569,15 +1583,20 @@ class LiquidGlassMenu(QMenu):
     def _apply_glass_qss(self):
         dark = bool(SETTINGS.get("dark", True))
         fg = "#f4f7fc" if dark else "#111622"
+        sel_fg = _contrast_on(accent()).name()
         dis_fg = "rgba(215, 224, 240, 0.38)" if dark else "rgba(20, 26, 40, 0.36)"
         sep = "rgba(255, 255, 255, 0.14)" if dark else "rgba(18, 24, 42, 0.12)"
         self.setStyleSheet(
             f"QMenu {{ background: transparent; border: none; padding: 8px 6px; color: {fg}; font-weight: 800; }} "
             f"QMenu::item {{ background: transparent; color: {fg}; padding: 8px 24px 8px 18px; border-radius: 14px; font-weight: 800; }} "
-            f"QMenu::item:selected {{ background: transparent; color: #ffffff; }} "
+            f"QMenu::item:selected {{ background: transparent; color: {sel_fg}; }} "
             f"QMenu::item:disabled {{ color: {dis_fg}; }} "
             f"QMenu::separator {{ height: 1px; background: {sep}; margin: 5px 10px; }}"
         )
+
+    def showEvent(self, event):
+        self._apply_glass_qss()
+        super().showEvent(event)
 
     def addMenu(self, *args):
         if len(args) == 1 and isinstance(args[0], str):
@@ -4012,10 +4031,13 @@ class PureVisualizerStage(QWidget):
             else:
                 self.target_heights *= 0.90
         else:
-            # Minimal low breathing only during brief startup before first decoded audio buffer arrives
-            x = self._bar_x * (math.pi * 2.4)
-            wave = 0.05 + 0.03 * np.sin(x - self.spatial_phase * 2.2)
-            self.target_heights = np.clip(wave, 0.02, 0.09).astype(np.float32)
+            # Reactive rhythmic warmup motion during initial stream buffering before decoded PCM arrives
+            x = self._bar_x * (math.pi * 3.0)
+            ph = self.spatial_phase * 2.8
+            pulse_env = 0.65 + 0.35 * math.sin(ph * 0.85)
+            bass_env = np.exp(-((self._bar_x - 0.12) / 0.24) ** 2) * (0.28 + 0.16 * abs(math.sin(ph * 1.15)))
+            wave = (0.14 + 0.12 * np.sin(x - ph) + 0.08 * np.cos(x * 1.7 + ph * 1.3)) * pulse_env + bass_env
+            self.target_heights = np.clip(wave, 0.06, 0.48).astype(np.float32)
 
     def physics_tick(self):
         now = time.monotonic()
@@ -4174,10 +4196,11 @@ class PureVisualizerStage(QWidget):
             return c
         # Default "sync": authentic atmospheric song-sync colors aligned smoothly with the album art
         ah, asat, aval, _ = base.getHsvF()
-        if ah < 0.0 or asat < 0.08:
-            fh, fs, _, _ = accent().getHsvF()
-            ah = max(0.0, fh)
-            asat = max(0.32, fs * 0.72)
+        if ah < 0.0 or asat < 0.14:
+            # Monochrome / grayscale / black-and-white cover art: keep clean silver-slate sync, never fake hue
+            sat = min(0.08, max(0.0, asat * 0.55))
+            val = min(1.0, (0.78 + 0.22 * min(1.0, intensity + 0.40 * self._beat_pulse)) if self.is_dark else (0.36 + 0.24 * min(1.0, intensity + 0.30 * self._beat_pulse)))
+            return QColor.fromHsvF(0.60, sat, val, a / 255.0)
         hue_shift = (
             -0.016 * self._e_bass
             + 0.032 * (self._e_centroid - 0.35)
@@ -5118,7 +5141,8 @@ class AnimatedPlayPauseButton(QAbstractButton):
                 glyph = QColor(12, 13, 18) if dark_ui else QColor(255, 255, 255)
                 glow_base = QColor(255, 255, 255) if dark_ui else QColor(0, 0, 0)
             else:
-                top, bottom, glyph, glow_base = accent(245), accent_dark(255), QColor("#ffffff"), accent()
+                top, bottom = accent(245), accent_dark(255)
+                glyph, glow_base = _contrast_on(top, 252), accent()
 
             glow_a = int(max(0, min(255, 25 + 45 * self.morph_ratio + (self.hover_scale - 1.0) * 400)))
             glow = QRadialGradient(center, 26.0)
@@ -5165,19 +5189,20 @@ class AnimatedPlayPauseButton(QAbstractButton):
         m = self.morph_ratio
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(glyph)
-        p1_x = center.x() - (6.5 - 2.0 * m)
-        p1_w, p1_h = 3.8 + (1.0 * (1.0 - m)), 15.0 - (4.0 * (1.0 - m))
-        painter.drawRoundedRect(QRectF(p1_x, center.y() - p1_h / 2.0, p1_w, p1_h), 1.8, 1.8)
-        if m > 0.05:
+        if m > 0.03:
             painter.setOpacity(float(m))
+            p1_w, p1_h = 3.8 + (0.6 * (1.0 - m)), 15.0 - (3.0 * (1.0 - m))
+            p1_x = center.x() - (6.5 - 1.5 * m)
+            painter.drawRoundedRect(QRectF(p1_x, center.y() - p1_h / 2.0, p1_w, p1_h), 1.8, 1.8)
             painter.drawRoundedRect(QRectF(center.x() + (2.8 * m), center.y() - p1_h / 2.0, p1_w, p1_h), 1.8, 1.8)
             painter.setOpacity(1.0)
-        if m < 0.95:
+        if m < 0.97:
             painter.setOpacity(float(1.0 - m))
             play_tip = QPainterPath()
-            play_tip.moveTo(center.x() - 3.8, center.y() - 7.5)
-            play_tip.lineTo(center.x() + 8.2, center.y())
-            play_tip.lineTo(center.x() - 3.8, center.y() + 7.5)
+            play_tip.moveTo(center.x() - 4.2, center.y() - 7.6)
+            play_tip.lineTo(center.x() + 8.4, center.y())
+            play_tip.lineTo(center.x() - 4.2, center.y() + 7.6)
+            play_tip.closeSubpath()
             painter.drawPath(play_tip)
             painter.setOpacity(1.0)
 
@@ -6054,9 +6079,12 @@ def draw_user_avatar_circle(p: QPainter, rect: QRectF, user: dict | None, pm: QP
         sy = max(0, (sc.height() - int(s)) // 2)
         p.drawPixmap(rect, sc, QRectF(sx, sy, s, s))
     elif signed_in:
-        base = QColor((user or {}).get("avatar_color") or accent().name())
-        if not base.isValid():
+        if SETTINGS.get("dynamic_color", True) and _SONG_SYNC_ACCENT is not None:
             base = accent()
+        else:
+            base = QColor((user or {}).get("avatar_color") or accent().name())
+            if not base.isValid():
+                base = accent()
         grad = QRadialGradient(rect.center() - QPointF(s * 0.16, s * 0.18), s * 0.72)
         grad.setColorAt(0.0, base.lighter(135))
         grad.setColorAt(1.0, base.darker(128))
@@ -9211,7 +9239,7 @@ class GlassCapsuleButton(QAbstractButton):
             draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.4, alpha_mul=0.72 + 0.25 * hv, fx=fx)
 
         if self.variant == "accent":
-            fg = QColor(255, 255, 255)
+            fg = _contrast_on(accent(), 255)
         elif self.variant == "pearl":
             fg = QColor(16, 18, 26) if dark else QColor(255, 255, 255)
         elif self.variant == "emerald":
@@ -11148,7 +11176,7 @@ class DolbyAtmosPillButton(QAbstractButton):
             draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.35, alpha_mul=(0.95 if hv > 0.2 else 0.72), fx=fx)
 
         if self._active:
-            fg = QColor(242, 250, 255, 252)
+            fg = _contrast_on(ac_c, 252) if sync_on else QColor(242, 250, 255, 252)
         elif dark:
             fg = QColor(225, 232, 246, int(215 + 38 * hv))
         else:
@@ -11225,7 +11253,7 @@ class DetailOrbButton(QAbstractButton):
             draw_liquid_glass_lens_fx(p, r, r.width() * 0.5, is_dark=True, fx=fx, hover=hv, press=1.0 if self.isDown() else 0.0, tint=ac.lighter(135))
             draw_glass_bevel_rim(p, r, r.width() * 0.5, is_dark=True, width=1.8, alpha_mul=0.95, fx=fx)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(255, 255, 255, 250))
+            p.setBrush(_contrast_on(ac, 250))
             cx, cy = r.center().x(), r.center().y()
             d = s * 0.19
             tri = QPainterPath()
@@ -11609,12 +11637,14 @@ def dominant_color_from_image(img):
             tb += c.blue() * wgt
             tw += wgt
     if tw <= 0.0:
-        return None
+        return QColor("#b8c0cc")
     col = QColor(int(tr / tw), int(tg / tw), int(tb / tw))
     h, s, v, _ = col.getHsvF()
     h = max(h, 0.0)
     if s > 0.16:
         s = max(s * 0.92, 0.28)
+    else:
+        s = min(s, 0.10)
     return QColor.fromHsvF(h, min(s, 0.92), min(max(v, 0.52), 0.92))
 
 def dominant_color(pm):
@@ -11624,22 +11654,22 @@ def dominant_color(pm):
     return dominant_color_from_image(pm.toImage())
 
 def _boost_vivid_color(c: QColor, min_sat: float = 0.56, min_val: float = 0.52, max_val: float = 0.94) -> QColor:
-    """Lift muted/dark sampled pixels into jewel-toned luminous aurora colors (never muddy grey-brown)."""
+    """Lift muted/dark sampled pixels into jewel-toned luminous aurora colors (preserving monochrome covers cleanly)."""
     h, s, v, _ = c.getHsvF()
-    if h < 0.0:
-        return accent_light()
-    s = min(1.0, max(s * 1.18, min_sat if s > 0.06 else 0.45))
+    if h < 0.0 or s < 0.14:
+        return QColor.fromHsvF(0.60, min(0.08, max(0.0, s * 0.50)), min(max_val, max(v, min_val)))
+    s = min(1.0, max(s * 1.18, min_sat))
     v = min(max_val, max(v, min_val))
     return QColor.fromHsvF(h, s, v)
 
 def _atmosphere_highlight(c: QColor, dark: bool = True) -> QColor:
-    """Material-You tonal highlight adapted naturally to the cover's warm/cool atmosphere."""
+    """Material-You tonal highlight adapted naturally to the cover's warm/cool/monochrome atmosphere."""
     if c is None or not c.isValid():
         return QColor(224, 218, 212) if dark else accent()
     h, s, v, _ = c.getHsvF()
-    if h < 0.0:
-        return QColor(224, 224, 232) if dark else QColor(68, 74, 88)
-    sat = min(0.72, max(s * 0.82, 0.14 if s > 0.04 else 0.08))
+    if h < 0.0 or s < 0.14:
+        return QColor(224, 226, 234) if dark else QColor(68, 74, 88)
+    sat = min(0.72, max(s * 0.82, 0.14))
     val = min(0.92, max(0.76, v * 1.16)) if dark else min(0.68, max(0.38, v * 0.85))
     return QColor.fromHsvF(h, sat, val)
 
@@ -12804,7 +12834,8 @@ class AmbientBackdrop(QWidget):
             pastel_cols = []
             for c in cols:
                 ch, cs, _cv, _ = c.getHsvF()
-                pastel_cols.append(QColor.fromHsvF(max(0.0, ch), min(0.85, max(0.52, cs)), 0.80))
+                adj_s = min(0.08, cs) if (ch < 0.0 or cs < 0.14) else min(0.85, max(0.52, cs))
+                pastel_cols.append(QColor.fromHsvF(max(0.0, ch), adj_s, 0.80))
             cols = pastel_cols
         orbs = (
             (0.14 + 0.06 * math.sin(ph * 0.55), 0.18 + 0.07 * math.cos(ph * 0.42), 0.56, cols[0], 116 if self.is_dark else 104),
@@ -13235,24 +13266,26 @@ class LyricsWorker(QThread):
                 except Exception:
                     pass
 
-            # Funk / Phonk / Instrumental beats have no lyrics (skip automatic online lookup)
-            if not self.force_online and not synced and not plain and is_instrumental_or_funk(self.title, self.artist, self.raw_title):
-                self.ready.emit(self.token, [], "", "__FUNK_NO_LYRICS__", [])
-                return
-
-            # 2. Online free synced/plain lyrics via LRCLIB (smart multi-query + candidate scoring)
+            # 2. Online free synced/plain lyrics via LRCLIB (includes funk/phonk tracks & slowed/remix variants)
             if (self.force_online or (not synced and not plain)) and self.title and self.title != "No track loaded":
                 a_clean, t_clean = split_track_title(self.raw_title or self.title)
-                q_title = (t_clean or self.title).strip()
-                base_title = re.sub(
-                    r'(?i)\b(unplugged|acoustic|slowed|reverb|lofi|lo-fi|remix|version|theme|ost)\b',
-                    ' ', q_title,
-                )
-                base_title = re.sub(r'\s+', ' ', base_title).strip(' -–—') or q_title
                 q_artist_raw = (self.artist or a_clean or "").strip()
                 q_artist = _humanize_name(q_artist_raw)
                 if q_artist.lower() in ("offline", "youtube music", "soundcloud", "home", "stream", "oxygenmusic", "unknown artist", "various artists"):
                     q_artist = ""
+                if self.title and self.artist and _norm_lyrics_key(t_clean) == _norm_lyrics_key(q_artist):
+                    q_title = self.title.strip()
+                else:
+                    q_title = (self.title or t_clean).strip()
+                    if not self.artist and t_clean and _norm_lyrics_key(t_clean) != _norm_lyrics_key(q_artist):
+                        q_title = t_clean.strip()
+                base_title = re.sub(
+                    r'(?i)\b(unplugged|acoustic|ultra\s+slowed|super\s+slowed|slowed\s*\+?\s*reverb|'
+                    r'slowed|reverb|bass\s+boosted|sped\s+up|lofi|lo-fi|remix|version|theme|ost|original)\b',
+                    ' ', q_title,
+                )
+                base_title = re.sub(r'\(\s*\)|\[\s*\]', ' ', base_title)
+                base_title = re.sub(r'\s+', ' ', base_title).strip(' -–—()[]') or q_title
                 hints = extract_title_hints(self.raw_title)
                 headers = {"User-Agent": "OxygenMusic/2.2 (https://github.com/GODDark10251/OxygenMusic)"}
 
@@ -13552,6 +13585,9 @@ class LyricsPanel(QWidget):
         self._last_w = 0
         self._stage_ref = None
         self._line_focus = {}
+        self._enter_t = 1.0
+        self._shock_rings = []
+        self._prev_orb_pulse = 0.0
         self._last_tick = time.monotonic()
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -13600,15 +13636,16 @@ class LyricsPanel(QWidget):
         self.active_idx = 0 if self.synced else -1
         self.hover_idx = -1
         self._line_focus.clear()
+        self._enter_t = 0.0 if (self.synced or self.plain_lines) else 1.0
         self.scroll_y = 0.0
         self.target_scroll_y = 0.0
         self._manual_until = 0.0
         if not self.synced and not self.plain_lines:
-            self.empty_text = empty_reason or "No lyrics available for this track"
+            self.empty_text = empty_reason or "No lyrics available — Synced Visualizer Active"
         self._relayout_blocks()
         self._evaluate_active(self._effective_pos_ms(), immediate=True)
         self.update()
-        if self._is_playing and self.synced:
+        if self._enter_t < 1.0 or (self._is_playing and self.synced):
             self._wake()
 
     def _evaluate_active(self, eff_pos_ms: int, immediate: bool = False):
@@ -13688,8 +13725,11 @@ class LyricsPanel(QWidget):
         if self._is_playing and self.synced:
             self._evaluate_active(self._effective_pos_ms())
         dirty = False
+        if self._enter_t < 1.0:
+            self._enter_t = min(1.0, self._enter_t + dt * 3.1)
+            dirty = True
         diff = self.target_scroll_y - self.scroll_y
-        k_scr = 1.0 - math.exp(-dt * 9.5)
+        k_scr = 1.0 - math.exp(-dt * 8.4)
         if abs(diff) > 0.25:
             self.scroll_y += diff * k_scr
             dirty = True
@@ -13719,7 +13759,7 @@ class LyricsPanel(QWidget):
 
         if dirty:
             self.update()
-        elif not (self._is_playing and self.synced):
+        elif not (self._is_playing and self.synced) and self._enter_t >= 1.0:
             self._anim.stop()
 
     def wheelEvent(self, event):
@@ -13810,46 +13850,65 @@ class LyricsPanel(QWidget):
             if time.monotonic() >= self._manual_until:
                 self._center_active(immediate=True)
         if not self._block_rects:
-            # Kinetic Orbital Spatial Halo + Live Spectrum Ring for Phonk/Instrumental/Empty lyrics state
+            # Viral-style Circular Spectrum-Orb Spatial Visualizer (lR4WqX2YpH8 + Liquid Glass harmony)
             st = getattr(self, "_stage_ref", None)
             cx, cy = w * 0.5, h * 0.44
+            now_mono = time.monotonic()
             pulse = float(getattr(st, "_beat_pulse", 0.0)) if st is not None else 0.0
             energy = float(getattr(st, "_e_energy", 0.0)) if st is not None else 0.0
+            bass = float(getattr(st, "_e_bass", 0.0)) if st is not None else 0.0
             phase = float(getattr(st, "spatial_phase", 0.0)) if st is not None else 0.0
+            playing_now = bool(getattr(st, "playing", False)) if st is not None else bool(self._is_playing)
             base_col = getattr(st, "_bg_tint", None) or (st._active_tint() if st is not None and hasattr(st, "_active_tint") else accent_light())
             acc_col = _atmosphere_highlight(base_col, dark=self.is_dark)
 
-            ring_r = max(44.0, min(w, h) * 0.165)
-            # Soft ambient halo behind center disc
-            aura_r = ring_r * (2.35 + 0.35 * energy + 0.38 * pulse)
+            if playing_now and pulse > 0.28 and self._prev_orb_pulse <= 0.28:
+                self._shock_rings.append(now_mono)
+            self._prev_orb_pulse = pulse
+            self._shock_rings = [t0 for t0 in self._shock_rings if (now_mono - t0) < 0.95][-5:]
+
+            ring_r = max(46.0, min(w, h) * 0.175)
+            # Soft ambient halo behind center orb synced to song color
+            aura_r = ring_r * (2.35 + 0.42 * energy + 0.45 * pulse)
             aura = QRadialGradient(QPointF(cx, cy), aura_r)
-            ac0 = QColor(acc_col); ac0.setAlpha(int((85 if self.is_dark else 58) + 60 * pulse))
+            ac0 = QColor(acc_col); ac0.setAlpha(int((88 if self.is_dark else 58) + 65 * pulse))
             aura.setColorAt(0.0, ac0)
             aura.setColorAt(1.0, QColor(acc_col.red(), acc_col.green(), acc_col.blue(), 0))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QBrush(aura))
             painter.drawEllipse(QPointF(cx, cy), aura_r, aura_r)
 
-            # Symmetric, calm, circular Liquid Wave corona + 96 evenly balanced perimeter bars
             heights = getattr(st, "current_heights", None) if st is not None else None
-            is_act = bool(heights is not None and len(heights) > 0 and getattr(st, "playing", False))
-            wave_col = accent_light() if self.is_dark else accent()
-            n_pts = 96
+            is_act = bool(heights is not None and len(heights) > 0 and playing_now)
+            wave_col = st._sync_band_color(0.45, max(0.35, energy), 235) if (st is not None and hasattr(st, "_sync_band_color")) else (accent_light() if self.is_dark else accent())
 
-            # Build symmetric 2-fold balanced radial values + periodic circular Gaussian smoothing so there are zero erratic one-sided spikes
+            # Radiating bass beat shockwave rings outside the corona
+            for t0 in self._shock_rings:
+                age = max(0.0, min(1.0, (now_mono - t0) / 0.95))
+                sr_ring = ring_r * (1.22 + 1.15 * (1.0 - (1.0 - age) ** 2))
+                rc = QColor(wave_col)
+                rc.setAlpha(int((145 if self.is_dark else 115) * ((1.0 - age) ** 1.6)))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(rc, max(1.2, 2.8 * (1.0 - age))))
+                painter.drawEllipse(QPointF(cx, cy), sr_ring, sr_ring)
+
+            # Symmetric circular Liquid Wave corona + 96 perimeter needles synced dynamically
+            n_pts = 96
             vals = []
             for k in range(n_pts):
                 u01 = k / float(n_pts)
-                sym = 0.5 - 0.5 * math.cos(u01 * math.tau * 2.0)  # smooth 4-quadrant / 2-fold symmetry around the circle
+                sym = 0.5 - 0.5 * math.cos(u01 * math.tau * 2.0)
                 if is_act:
                     f_idx = sym * (len(heights) - 1) * 0.85
                     i0 = max(0, min(len(heights) - 1, int(f_idx)))
                     i1 = max(0, min(len(heights) - 1, i0 + 1))
                     t = f_idx - i0
                     v = float(heights[i0]) * (1.0 - t) + float(heights[i1]) * t
-                    vals.append(min(0.85, max(0.05, v * 0.82 + 0.06 * pulse)))
+                    vals.append(min(0.95, max(0.06, v * 0.88 + 0.08 * pulse)))
+                elif playing_now:
+                    vals.append(0.18 + 0.12 * math.sin(phase * 2.2 + u01 * math.tau * 3.0))
                 else:
-                    vals.append(0.14 + 0.07 * math.sin(phase * 1.1 + u01 * math.tau * 3.0))
+                    vals.append(0.11 + 0.04 * math.sin(phase * 1.0 + u01 * math.tau * 3.0))
 
             for _ in range(3):
                 vals = [
@@ -13857,11 +13916,11 @@ class LyricsPanel(QWidget):
                     for k in range(n_pts)
                 ]
 
-            rot = phase * 0.08
+            rot = phase * 0.10
             pts = []
             for k in range(n_pts):
                 ang = (k / float(n_pts)) * math.tau + rot
-                rr = ring_r + 6.0 + vals[k] * ring_r * 0.44
+                rr = ring_r + 6.0 + vals[k] * ring_r * 0.48
                 pts.append(QPointF(cx + math.cos(ang) * rr, cy + math.sin(ang) * rr))
 
             wpath = QPainterPath()
@@ -13873,10 +13932,10 @@ class LyricsPanel(QWidget):
                 wpath.quadTo(pts[k], mid)
             wpath.closeSubpath()
 
-            fc = QColor(wave_col); fc.setAlpha(46 if self.is_dark else 34)
-            sc = QColor(wave_col.lighter(120) if self.is_dark else wave_col); sc.setAlpha(155)
+            fc = QColor(wave_col); fc.setAlpha(48 if self.is_dark else 34)
+            sc = QColor(wave_col.lighter(120) if self.is_dark else wave_col); sc.setAlpha(165)
             painter.setBrush(fc)
-            painter.setPen(QPen(sc, 1.5))
+            painter.setPen(QPen(sc, 1.55))
             painter.drawPath(wpath)
 
             for k in range(n_pts):
@@ -13884,24 +13943,64 @@ class LyricsPanel(QWidget):
                 ang = u01 * math.tau + rot
                 amp = vals[k]
                 r0 = ring_r + 3.5
-                r1 = r0 + 5.0 + amp * ring_r * 0.40
+                r1 = r0 + 5.0 + amp * ring_r * 0.44
                 col = QColor(wave_col.lighter(115) if self.is_dark else wave_col)
-                col.setAlpha(int(120 + 115 * min(1.0, amp)))
-                painter.setPen(QPen(col, 1.85, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                col.setAlpha(int(128 + 122 * min(1.0, amp)))
+                painter.setPen(QPen(col, 1.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
                 painter.drawLine(
                     QPointF(cx + math.cos(ang) * r0, cy + math.sin(ang) * r0),
                     QPointF(cx + math.cos(ang) * r1, cy + math.sin(ang) * r1),
                 )
 
-            # Inner frosted glass spatial ring + note glyph
-            disc_r = ring_r * (1.0 + 0.05 * pulse)
-            painter.setBrush(QColor(255, 255, 255, 26) if self.is_dark else QColor(255, 255, 255, 165))
-            painter.setPen(QPen(QColor(255, 255, 255, 145) if self.is_dark else QColor(255, 255, 255, 220), 2.0))
+            # Inner frosted glass spatial orb + live internal vertical equalizer columns (lR4WqX2YpH8 aesthetic)
+            disc_r = ring_r * (1.0 + 0.06 * pulse + 0.03 * bass)
+            orb_g = QRadialGradient(QPointF(cx - disc_r * 0.25, cy - disc_r * 0.28), disc_r * 1.45)
+            if self.is_dark:
+                orb_g.setColorAt(0.0, QColor(min(255, wave_col.red() // 5 + 32), min(255, wave_col.green() // 5 + 34), min(255, wave_col.blue() // 5 + 42), 185))
+                orb_g.setColorAt(1.0, QColor(8, 10, 16, 225))
+            else:
+                orb_g.setColorAt(0.0, QColor(255, 255, 255, 220))
+                orb_g.setColorAt(1.0, QColor(220, 228, 242, 200))
+            painter.setBrush(QBrush(orb_g))
+            painter.setPen(QPen(QColor(255, 255, 255, 165) if self.is_dark else QColor(255, 255, 255, 235), 2.1))
             painter.drawEllipse(QPointF(cx, cy), disc_r, disc_r)
-            draw_sf_icon(
-                painter, "note", QPointF(cx, cy), disc_r * 0.58,
-                QColor(255, 255, 255, 235) if self.is_dark else QColor(28, 32, 44, 220),
-            )
+
+            painter.save()
+            orb_clip = QPainterPath()
+            orb_clip.addEllipse(QPointF(cx, cy), max(8.0, disc_r - 3.5), max(8.0, disc_r - 3.5))
+            painter.setClipPath(orb_clip)
+            n_cols = 19
+            span_orb = disc_r * 1.38
+            bw_col = max(2.2, (span_orb / float(n_cols)) * 0.58)
+            gap_col = (span_orb - bw_col) / float(max(1, n_cols - 1))
+            painter.setPen(Qt.PenStyle.NoPen)
+            for ci in range(n_cols):
+                uc = (ci / float(max(1, n_cols - 1))) * 2.0 - 1.0  # -1 .. 1 symmetric around center
+                sym_u = abs(uc)
+                if is_act:
+                    fi = sym_u * (len(heights) - 1) * 0.78
+                    j0 = max(0, min(len(heights) - 1, int(fi)))
+                    j1 = max(0, min(len(heights) - 1, j0 + 1))
+                    f_rem = fi - j0
+                    hv_bar = float(heights[j0]) * (1.0 - f_rem) + float(heights[j1]) * f_rem
+                elif playing_now:
+                    hv_bar = 0.24 + 0.16 * math.sin(phase * 3.1 - sym_u * 2.8)
+                else:
+                    hv_bar = 0.08 + 0.03 * math.cos(sym_u * 2.2)
+                env_c = math.sqrt(max(0.18, 1.0 - (uc * 0.88) ** 2))
+                bar_full_h = max(4.5, (disc_r * 1.28) * env_c * min(1.0, 0.16 + hv_bar * 0.92 + 0.12 * pulse))
+                bx = cx + (ci - (n_cols - 1) * 0.5) * gap_col - bw_col * 0.5
+                by = cy - bar_full_h * 0.5
+                bc = QColor(wave_col.lighter(128) if self.is_dark else wave_col)
+                bc.setAlpha(int((145 if playing_now else 72) + 105 * min(1.0, hv_bar)))
+                painter.setBrush(bc)
+                painter.drawRoundedRect(QRectF(bx, by, bw_col, bar_full_h), bw_col * 0.5, bw_col * 0.5)
+            painter.restore()
+            if not playing_now:
+                draw_sf_icon(
+                    painter, "note", QPointF(cx, cy), disc_r * 0.44,
+                    QColor(255, 255, 255, 195) if self.is_dark else QColor(28, 32, 44, 185),
+                )
 
             # Sleek frosted Liquid Glass caption pill neatly below orbital visualizer
             f = QFont(FONT_FAMILY)
@@ -13920,10 +14019,13 @@ class LyricsPanel(QWidget):
             painter.drawText(pill_r, Qt.AlignmentFlag.AlignCenter, txt)
             return
 
+        et = min(1.0, max(0.0, float(getattr(self, "_enter_t", 1.0))))
+        e_ease = 1.0 - (1.0 - et) ** 3
+        slide_dy = (1.0 - e_ease) * 24.0
         base_f = QFont(FONT_FAMILY)
         center_focus = h * 0.44
         for i, (rect, ts, txt) in enumerate(self._block_rects):
-            sr = rect.translated(0.0, -self.scroll_y)
+            sr = rect.translated(0.0, slide_dy - self.scroll_y)
             if sr.bottom() < -20.0 or sr.top() > h + 20.0:
                 continue
 
@@ -13959,7 +14061,7 @@ class LyricsPanel(QWidget):
                 pt_sz = 15.4
                 wt = QFont.Weight.ExtraBold
 
-            alpha = int(max(14, min(255, base_alpha * edge_fade)))
+            alpha = int(max(14, min(255, base_alpha * edge_fade * e_ease)))
             col = QColor(255, 255, 255, alpha) if self.is_dark else QColor(18, 20, 28, alpha)
             base_f.setPointSizeF(pt_sz)
             base_f.setWeight(wt)
@@ -13970,7 +14072,7 @@ class LyricsPanel(QWidget):
                 st = getattr(self, "_stage_ref", None)
                 t_col = getattr(st, "_bg_tint", None) if st is not None else None
                 atmo = _atmosphere_highlight(t_col, dark=self.is_dark) if t_col is not None else accent_light()
-                ga = (focus_t if self._line_focus else 1.0) * edge_fade
+                ga = (focus_t if self._line_focus else 1.0) * edge_fade * e_ease
                 glow_r = sr.adjusted(2.0, -2.0, -2.0, 2.0)
                 pill_rad = min(24.0, glow_r.height() * 0.44)
                 lp = QPainterPath()
@@ -15387,7 +15489,7 @@ class OxygenMusic(QMainWindow):
         self._populate_ai_actions(ai_sub)
         atmos_sub = menu.addMenu("🔊 Dolby Atmos Spatial")
         self._populate_atmos_actions(atmos_sub)
-        vibe_sub = menu.addMenu("✨ Audio Vibe & Sleep Timer")
+        vibe_sub = menu.addMenu("✨ Audio Vibe && Sleep Timer")
         self._populate_vibe_actions(vibe_sub)
         vibe_sub.addSeparator()
         sleep_sub = vibe_sub.addMenu("🌙 Sleep Timer")
@@ -15395,7 +15497,7 @@ class OxygenMusic(QMainWindow):
         menu.addSeparator()
         sync_sub = menu.addMenu("⏱ Lyrics Timing Offset")
         self._populate_lyrics_sync_actions(sync_sub)
-        src_sub = menu.addMenu("♫ Lyrics Source & Search")
+        src_sub = menu.addMenu("♫ Lyrics Source && Search")
         self._populate_lyrics_source_actions(src_sub)
         menu.addSeparator()
         menu.addAction("🎙 Ask AI / Alexa Assistant  (Ctrl+Space)", self.open_assistant_dialog)
@@ -15431,7 +15533,7 @@ class OxygenMusic(QMainWindow):
         self._lyrics_candidates = list(candidates or [])
         if self._lyrics_candidates:
             self._lyrics_active_label = self._lyrics_candidates[0].get("label", "")
-        reason = "Funk / Instrumental track — No lyrics" if _via == "__FUNK_NO_LYRICS__" else ""
+        reason = "No lyrics found — Synced Visualizer Active" if _via == "__FUNK_NO_LYRICS__" else ""
         self.lyrics_panel.set_lyrics(synced, plain, empty_reason=reason)
         if hasattr(self, "player"):
             self.lyrics_panel.sync_pos(self.player.position())
@@ -16277,6 +16379,7 @@ class OxygenMusic(QMainWindow):
             self.set_eq_status("Audio DSP could not be applied (is ffmpeg installed?)")
             return
         self.swap_source(path, path)
+        self.start_audio_analysis(path)
         parts = []
         if SETTINGS.get("ai_enhance"):
             parts.append("AI Audio Enhance")
@@ -18250,21 +18353,33 @@ class OxygenMusic(QMainWindow):
             if old is not None:
                 old.stop()
             eff = QGraphicsOpacityEffect(self.np_cover_label)
-            eff.setOpacity(0.28)
+            eff.setOpacity(0.18)
             self.np_cover_label.setGraphicsEffect(eff)
-            anim = QPropertyAnimation(eff, b"opacity", self)
-            anim.setDuration(260)
-            anim.setStartValue(0.28)
-            anim.setEndValue(1.0)
-            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            end_pt = self.np_cover_label.pos()
+            start_pt = QPoint(end_pt.x() + 24, end_pt.y())
+
+            from PyQt6.QtCore import QParallelAnimationGroup
+            grp = QParallelAnimationGroup(self)
+            a_op = QPropertyAnimation(eff, b"opacity", grp)
+            a_op.setDuration(320)
+            a_op.setStartValue(0.18)
+            a_op.setEndValue(1.0)
+            a_op.setEasingCurve(QEasingCurve.Type.OutCubic)
+            a_mv = QPropertyAnimation(self.np_cover_label, b"pos", grp)
+            a_mv.setDuration(360)
+            a_mv.setStartValue(start_pt)
+            a_mv.setEndValue(end_pt)
+            a_mv.setEasingCurve(QEasingCurve.Type.OutQuart)
+            grp.addAnimation(a_op)
+            grp.addAnimation(a_mv)
             def done():
                 try:
                     self.np_cover_label.setGraphicsEffect(None)
                 except RuntimeError:
                     pass
-            anim.finished.connect(done)
-            self._cov_fade_anim = anim
-            anim.start()
+            grp.finished.connect(done)
+            self._cov_fade_anim = grp
+            grp.start()
         except Exception:
             pass
 
@@ -19036,13 +19151,34 @@ class OxygenMusic(QMainWindow):
         self.current_spectrum = None
         if self.audio_worker and self.audio_worker.isRunning():
             self.audio_worker.stop()
-        if HAS_AUDIO_BUFFER and getattr(self, "audio_buffer_output", None) is not None and str(source).startswith(("http://", "https://")):
+        src_s = str(source or "")
+        if src_s.startswith("http://127.0.0.1:"):
+            stem = os.path.splitext(os.path.basename(src_s.split("?", 1)[0]))[0]
+            cached = get_stream_proxy().find_cached_file(stem)
+            if cached and os.path.exists(cached):
+                source = cached
+                src_s = cached
+        if HAS_AUDIO_BUFFER and getattr(self, "audio_buffer_output", None) is not None and src_s.startswith(("http://", "https://")):
+            if src_s.startswith("http://127.0.0.1:"):
+                QTimer.singleShot(2800, lambda s=src_s, t=token: self._retry_cached_analysis(s, t))
             return
         worker = AudioAnalysisWorker(source)
         worker.analysis_ready.connect(lambda spec, t=token: self.on_spectrum_ready(spec, t))
         self._keep_worker(worker)
         self.audio_worker = worker
         worker.start()
+
+    def _retry_cached_analysis(self, source: str, token: int):
+        if token != self.audio_token or self.current_spectrum is not None:
+            return
+        stem = os.path.splitext(os.path.basename(str(source).split("?", 1)[0]))[0]
+        cached = get_stream_proxy().find_cached_file(stem)
+        if cached and os.path.exists(cached):
+            worker = AudioAnalysisWorker(cached)
+            worker.analysis_ready.connect(lambda spec, t=token: self.on_spectrum_ready(spec, t))
+            self._keep_worker(worker)
+            self.audio_worker = worker
+            worker.start()
 
     def on_spectrum_ready(self, spec, token: int):
         if token != self.audio_token:
@@ -19730,6 +19866,12 @@ class OxygenMusic(QMainWindow):
             item.setHidden(text.lower() not in (item.data(Qt.ItemDataRole.ToolTipRole) or item.text()).lower())
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in ("--update", "update"):
+        upd_bin = shutil.which("oxyupdate") or "/usr/bin/oxyupdate"
+        if os.path.exists(upd_bin):
+            os.execv(upd_bin, [upd_bin] + sys.argv[2:])
+        print(f"OxygenMusic v{APP_VERSION} — run 'oxyupdate' in terminal once installed.")
+        sys.exit(0)
     if IS_WINDOWS:
         try:
             import ctypes
