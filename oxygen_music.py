@@ -144,7 +144,7 @@ UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "3.0.2"
+APP_VERSION = "3.0.3"
 GITHUB_REPO = "GODDark10251/OxygenMusic"
 
 
@@ -7745,8 +7745,8 @@ class CustomizeDialog(LiquidGlassDialog):
     ]
 
     def __init__(self, win, section: str = ""):
-        super().__init__(win, "OxygenMusic Settings", 820, 610)
-        self.setMinimumSize(720, 520)
+        super().__init__(win, "OxygenMusic Settings", 900, 630)
+        self.setMinimumSize(860, 560)
         self._cards = []
 
         root = QVBoxLayout(self)
@@ -8640,10 +8640,16 @@ class CustomizeDialog(LiquidGlassDialog):
         page, v = self._scroll_page()
 
         hero = self._register_card(SettingsGlassCard("OXYGENMUSIC SOFTWARE UPDATE"))
+        hero.add_row(
+            f"Installed Version: v{APP_VERSION}",
+            f"Source: github.com/{GITHUB_REPO}",
+            None,
+            add_divider=True,
+        )
         ver_row = QWidget()
         vh = QHBoxLayout(ver_row)
-        vh.setContentsMargins(0, 0, 0, 0)
-        vh.setSpacing(8)
+        vh.setContentsMargins(0, 2, 0, 2)
+        vh.setSpacing(10)
         self.upd_btn_check = GlassCapsuleButton("Check for Updates", variant="glass", height=34)
         self.upd_btn_check.clicked.connect(lambda: self.win.check_for_updates(manual=True))
         self.upd_btn_install = GlassCapsuleButton("Download & Install", variant="accent", height=34)
@@ -8654,12 +8660,8 @@ class CustomizeDialog(LiquidGlassDialog):
         vh.addWidget(self.upd_btn_check)
         vh.addWidget(self.upd_btn_install)
         vh.addWidget(self.upd_btn_restart)
-        hero.add_row(
-            f"Installed Version: v{APP_VERSION}",
-            f"Source: github.com/{GITHUB_REPO}",
-            ver_row,
-            add_divider=False,
-        )
+        vh.addStretch(1)
+        hero.layout().addWidget(ver_row)
         self.upd_status_lbl = QLabel("Click Check for Updates to fetch the latest release.")
         self.upd_status_lbl.setObjectName("sgRowSub")
         self.upd_status_lbl.setWordWrap(True)
@@ -8727,7 +8729,7 @@ class CustomizeDialog(LiquidGlassDialog):
             lv = info.get("latest_version") or (st.get("artifact") or {}).get("version") or APP_VERSION
             self.upd_btn_install.setText(f"Installed v{lv}")
             self.upd_btn_install.setEnabled(False)
-            self.upd_btn_restart.setText(f"Restart App (Launch v{lv})")
+            self.upd_btn_restart.setText(f"Restart App (v{lv})")
             if hasattr(self.upd_btn_restart, "set_variant"):
                 self.upd_btn_restart.set_variant("emerald")
         elif info.get("has_update"):
