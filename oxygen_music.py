@@ -144,7 +144,7 @@ UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.0.1"
 GITHUB_REPO = "GODDark10251/OxygenMusic"
 
 
@@ -1414,10 +1414,11 @@ def draw_apple_liquid_glass(painter: QPainter, rect: QRectF, radius: float = 28.
 
 class LiquidGlassButton(QPushButton):
     """Curved QPainter iOS 27 Liquid Glass push button with cursor optical lens, chromatic rim & ripple."""
-    def __init__(self, text: str = "", variant: str = "glass", compact: bool = False, parent=None):
+    def __init__(self, text: str = "", variant: str = "glass", compact: bool = False, subtle: bool = False, parent=None):
         super().__init__(text, parent)
         self._variant = variant
         self._compact = bool(compact)
+        self._subtle = bool(subtle)
         self._hv = 0.0
         self._goal = 0.0
         self._pr = 0.0
@@ -1514,7 +1515,16 @@ class LiquidGlassButton(QPushButton):
             bg.setColorAt(1.0, QColor(190, 24, 52, int((42 + 42 * hv) * en_a)))
             fg = QColor(255, 146, 162, int(250 * en_a)) if dark else QColor(175, 18, 42, int(245 * en_a))
         else:
-            if dark:
+            if self._subtle:
+                if dark:
+                    bg.setColorAt(0.0, QColor(255, 255, 255, int((18 + 26 * hv) * en_a)))
+                    bg.setColorAt(1.0, QColor(255, 255, 255, int((9 + 18 * hv) * en_a)))
+                    fg = QColor(246, 250, 255, int(236 * en_a))
+                else:
+                    bg.setColorAt(0.0, QColor(255, 255, 255, int((112 + 44 * hv) * en_a)))
+                    bg.setColorAt(1.0, QColor(232, 240, 252, int((84 + 42 * hv) * en_a)))
+                    fg = QColor(18, 24, 38, int(236 * en_a))
+            elif dark:
                 bg.setColorAt(0.0, QColor(18, 22, 34, int(((208 if var == "pill" else 38) + 28 * hv) * en_a)))
                 bg.setColorAt(1.0, QColor(12, 15, 24, int(((192 if var == "pill" else 22) + 24 * hv) * en_a)))
                 fg = QColor(246, 250, 255, int(248 * en_a))
@@ -1529,10 +1539,11 @@ class LiquidGlassButton(QPushButton):
 
         fx = glass_fx_for(self)
         draw_liquid_glass_lens_fx(p, r, rad, is_dark=dark, fx=fx, hover=hv, press=pr, tint=tint)
+        rim_alpha = (0.42 + 0.34 * hv) * en_a if self._subtle else (0.76 + 0.24 * hv) * en_a
         draw_glass_bevel_rim(
             p, r, rad, is_dark=dark,
-            width=1.45 if var in ("primary", "accent", "danger") else 1.35,
-            alpha_mul=(0.76 + 0.24 * hv) * en_a, tint=tint, fx=fx, chromatic=1.0,
+            width=1.45 if var in ("primary", "accent", "danger") else (1.05 if self._subtle else 1.35),
+            alpha_mul=rim_alpha, tint=tint, fx=fx, chromatic=0.65 if self._subtle else 1.0,
         )
 
         f = QFont(FONT_FAMILY)
@@ -1546,9 +1557,10 @@ class LiquidGlassButton(QPushButton):
 
 class LiquidGlassCapsuleFrame(QFrame):
     """Curved iOS 27 optical Liquid Glass container capsule with live cursor lens reflection."""
-    def __init__(self, radius: float = 17.0, parent=None):
+    def __init__(self, radius: float = 17.0, veil: float = 1.0, parent=None):
         super().__init__(parent)
         self.radius = float(radius)
+        self.veil = float(veil)
         self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
@@ -1561,7 +1573,7 @@ class LiquidGlassCapsuleFrame(QFrame):
         r = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
         rad = min(self.radius, r.height() * 0.5)
         dark = bool(SETTINGS.get("dark", True))
-        draw_apple_liquid_glass(p, r, radius=rad, is_dark=dark, fx=glass_fx_for(self), veil=1.0, hover=1.0 if self.underMouse() else 0.0)
+        draw_apple_liquid_glass(p, r, radius=rad, is_dark=dark, fx=glass_fx_for(self), veil=self.veil, hover=1.0 if self.underMouse() else 0.0)
 
 
 class LiquidGlassMenu(QMenu):
@@ -2426,6 +2438,62 @@ def _is_video_noise(title: str, channel: str = "", query: str = "") -> bool:
     return any((k in tl or k in cl) and (k not in ql) for k in vid_terms)
 
 
+def _saavn_item_to_track(item: dict, idx: int = 1, fallback_album: str = "", fallback_artist: str = "", query: str = "") -> dict | None:
+    """Normalize a JioSaavn track object into an OxygenMusic playable song dict."""
+    if not isinstance(item, dict):
+        return None
+    mi = item.get("more_info") or {}
+    enc = mi.get("encrypted_media_url") or item.get("encrypted_media_url") or ""
+    hi320 = str(mi.get("320kbps", item.get("320kbps", ""))).lower() == "true"
+    direct = saavn_decrypt_url(enc, hi320=hi320) if enc else ""
+    if not direct:
+        return None
+    raw_title = html.unescape(str(item.get("title") or item.get("song") or "")).strip()
+    if not raw_title:
+        return None
+    if query and _is_video_noise(raw_title, "", query):
+        return None
+    clean_t = _CLEAN_TAG_RE.sub("", raw_title).strip(" -|") or raw_title
+    sub_raw = html.unescape(str(item.get("subtitle") or "")).strip()
+    amap = (mi.get("artistMap") or {}).get("primary_artists") or []
+    artist = ", ".join(html.unescape(str(a.get("name") or "")).strip() for a in amap[:3] if a.get("name"))
+    if not artist and " - " in sub_raw:
+        artist = sub_raw.split(" - ", 1)[0].strip()
+    if not artist:
+        artist = html.unescape(str(mi.get("music") or item.get("primary_artists") or item.get("singers") or fallback_artist or "Studio Artist")).strip()
+    album = html.unescape(str(mi.get("album") or item.get("album") or fallback_album or "")).strip() or clean_t
+    dur = _parse_dur_seconds(mi.get("duration") or item.get("duration"))
+    cov = str(item.get("image") or "").strip()
+    if cov:
+        cov = cov.replace("150x150", "500x500").replace("50x50", "500x500")
+    rel = _token_relevance(query, f"{clean_t} {artist} {album}") if query else 20
+    if dur and 75 <= dur <= 540:
+        rel += 16
+    elif dur and dur < 45:
+        rel -= 50
+    if query and ("(live" in raw_title.lower() or "live at" in raw_title.lower()) and "live" not in query.lower():
+        rel -= 28
+    return {
+        "id": f"saavn:{item.get('id') or direct}",
+        "track": idx,
+        "title": clean_t,
+        "raw_title": raw_title,
+        "artist": artist or "Official Studio",
+        "channel": html.unescape(str(mi.get("label") or "Studio Release")).strip(),
+        "album": album,
+        "duration": dur,
+        "url": str(item.get("perma_url") or item.get("url") or direct),
+        "direct_url": direct,
+        "cover": cov,
+        "thumb": cov,
+        "source": "official",
+        "is_official": True,
+        "official_badge": "STUDIO 320K" if hi320 else "STUDIO AUDIO",
+        "official_score": 152 + rel,
+        "_orig_idx": idx,
+    }
+
+
 def _search_jiosaavn_official(query: str, limit: int = 25) -> list[dict]:
     """Query JioSaavn studio catalog for verified label-licensed 320 kbps original MP4/MP3 tracks."""
     out = []
@@ -2448,56 +2516,9 @@ def _search_jiosaavn_official(query: str, limit: int = 25) -> list[dict]:
             return []
         results = (r.json() or {}).get("results") or []
         for idx, item in enumerate(results, 1):
-            if not isinstance(item, dict):
-                continue
-            mi = item.get("more_info") or {}
-            enc = mi.get("encrypted_media_url") or ""
-            hi320 = str(mi.get("320kbps", "")).lower() == "true"
-            direct = saavn_decrypt_url(enc, hi320=hi320)
-            if not direct:
-                continue
-            raw_title = html.unescape(str(item.get("title") or "")).strip()
-            if not raw_title or _is_video_noise(raw_title, "", query):
-                continue
-            clean_t = _CLEAN_TAG_RE.sub("", raw_title).strip(" -|") or raw_title
-            sub_raw = html.unescape(str(item.get("subtitle") or "")).strip()
-            amap = (mi.get("artistMap") or {}).get("primary_artists") or []
-            artist = ", ".join(html.unescape(str(a.get("name") or "")).strip() for a in amap[:3] if a.get("name"))
-            if not artist and " - " in sub_raw:
-                artist = sub_raw.split(" - ", 1)[0].strip()
-            if not artist:
-                artist = html.unescape(str(mi.get("music") or "Studio Artist")).strip()
-            album = html.unescape(str(mi.get("album") or "")).strip() or clean_t
-            dur = _parse_dur_seconds(mi.get("duration") or item.get("duration"))
-            cov = str(item.get("image") or "").strip()
-            if cov:
-                cov = cov.replace("150x150", "500x500").replace("50x50", "500x500")
-            rel = _token_relevance(query, f"{clean_t} {artist} {album}")
-            if dur and 75 <= dur <= 540:
-                rel += 16
-            elif dur and dur < 45:
-                rel -= 50
-            if ("(live" in raw_title.lower() or "live at" in raw_title.lower()) and "live" not in query.lower():
-                rel -= 28
-            out.append({
-                "id": f"saavn:{item.get('id') or direct}",
-                "track": idx,
-                "title": clean_t,
-                "raw_title": raw_title,
-                "artist": artist or "Official Studio",
-                "channel": html.unescape(str(mi.get("label") or "Studio Release")).strip(),
-                "album": album,
-                "duration": dur,
-                "url": str(item.get("perma_url") or direct),
-                "direct_url": direct,
-                "cover": cov,
-                "thumb": cov,
-                "source": "official",
-                "is_official": True,
-                "official_badge": "STUDIO 320K" if hi320 else "STUDIO AUDIO",
-                "official_score": 152 + rel,
-                "_orig_idx": idx,
-            })
+            tr = _saavn_item_to_track(item, idx=idx, query=query)
+            if tr:
+                out.append(tr)
     except Exception:
         return []
     return out
@@ -2558,6 +2579,455 @@ def _search_ytmusic_official_songs(query: str, limit: int = 20) -> list[dict]:
     except Exception:
         return []
     return out
+
+
+def _ytm_best_thumb(thumbs: list | None, size: int = 544) -> str:
+    cov = str(thumbs[-1].get("url") or "") if thumbs else ""
+    if "googleusercontent.com" in cov:
+        cov = re.sub(r"=w\d+-h\d+", f"=w{size}-h{size}", cov)
+    return cov
+
+
+def _search_ytmusic_artists(query: str, limit: int = 10) -> list[dict]:
+    out = []
+    try:
+        ytm = _get_ytmusic()
+        items = ytm.search(query, filter="artists", limit=limit) or []
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("artist") or item.get("name") or "").strip()
+            bid = str(item.get("browseId") or "").strip()
+            if not name or not bid:
+                continue
+            cov = _ytm_best_thumb(item.get("thumbnails"), 480)
+            rel = _token_relevance(query, name)
+            if name.lower().startswith(query.strip().lower()):
+                rel += 25
+            out.append({
+                "id": f"ytm_artist:{bid}",
+                "browse_id": bid,
+                "name": name,
+                "artist": "Artist",
+                "albums": 0,
+                "cover": cov,
+                "source": "ytmusic",
+                "kind": "artist",
+                "_score": 110 + rel - idx * 2,
+            })
+    except Exception:
+        return []
+    return out
+
+
+def _search_jiosaavn_artists(query: str, limit: int = 10) -> list[dict]:
+    out = []
+    try:
+        r = _STREAM_HTTP.get(
+            "https://www.jiosaavn.com/api.php",
+            params={"__call": "search.getArtistResults", "_format": "json", "_marker": "0",
+                    "api_version": "4", "ctx": "web6dot0", "q": query, "n": str(limit), "p": "1"},
+            timeout=6,
+        )
+        if not r.ok:
+            return []
+        for idx, item in enumerate((r.json() or {}).get("results") or []):
+            if not isinstance(item, dict):
+                continue
+            name = html.unescape(str(item.get("name") or "")).strip()
+            sid = str(item.get("id") or "").strip()
+            perma = str(item.get("perma_url") or "").strip()
+            tok = perma.rstrip("/").split("/")[-1] if perma else ""
+            if not name or not (sid or tok):
+                continue
+            cov = str(item.get("image") or "").strip()
+            if cov:
+                cov = cov.replace("50x50", "500x500").replace("150x150", "500x500")
+            if "artist-default" in cov:
+                cov = ""
+            rel = _token_relevance(query, name)
+            if name.lower().startswith(query.strip().lower()):
+                rel += 25
+            out.append({
+                "id": f"saavn_artist:{sid or tok}",
+                "saavn_id": sid,
+                "saavn_token": tok,
+                "perma_url": perma,
+                "name": name,
+                "artist": html.unescape(str(item.get("role") or "Artist")).strip(),
+                "albums": 0,
+                "cover": cov,
+                "source": "saavn",
+                "kind": "artist",
+                "_score": 100 + rel - idx * 2,
+            })
+    except Exception:
+        return []
+    return out
+
+
+def _search_ytmusic_albums(query: str, limit: int = 14) -> list[dict]:
+    out = []
+    try:
+        ytm = _get_ytmusic()
+        items = ytm.search(query, filter="albums", limit=limit) or []
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()
+            bid = str(item.get("browseId") or "").strip()
+            if not title or not bid:
+                continue
+            artists = [str(a.get("name") or "").strip() for a in (item.get("artists") or []) if isinstance(a, dict) and a.get("name")]
+            art_s = ", ".join(artists[:3]) or "Album"
+            try:
+                yr = int(str(item.get("year") or "0")[:4] or 0)
+            except Exception:
+                yr = 0
+            cov = _ytm_best_thumb(item.get("thumbnails"), 544)
+            is_album = str(item.get("type") or "Album").lower() == "album"
+            rel = _token_relevance(query, f"{title} {art_s}") + (14 if is_album else 0)
+            out.append({
+                "id": f"ytm_album:{bid}",
+                "browse_id": bid,
+                "playlist_id": str(item.get("playlistId") or "").strip(),
+                "name": title,
+                "title": title,
+                "artist": art_s,
+                "year": yr,
+                "songs": 0,
+                "cover": cov,
+                "source": "ytmusic",
+                "kind": "album",
+                "_score": 115 + rel - idx * 2,
+            })
+    except Exception:
+        return []
+    return out
+
+
+def _search_jiosaavn_albums(query: str, limit: int = 12) -> list[dict]:
+    out = []
+    try:
+        r = _STREAM_HTTP.get(
+            "https://www.jiosaavn.com/api.php",
+            params={"__call": "search.getAlbumResults", "_format": "json", "_marker": "0",
+                    "api_version": "4", "ctx": "web6dot0", "q": query, "n": str(limit), "p": "1"},
+            timeout=6,
+        )
+        if not r.ok:
+            return []
+        for idx, item in enumerate((r.json() or {}).get("results") or []):
+            if not isinstance(item, dict):
+                continue
+            title = html.unescape(str(item.get("title") or "")).strip()
+            aid = str(item.get("id") or "").strip()
+            if not title or not aid:
+                continue
+            mi = item.get("more_info") or {}
+            amap = (mi.get("artistMap") or {}).get("primary_artists") or []
+            art_s = ", ".join(html.unescape(str(a.get("name") or "")).strip() for a in amap[:3] if a.get("name"))
+            if not art_s:
+                art_s = html.unescape(str(mi.get("music") or item.get("subtitle") or "Album")).strip()
+            try:
+                yr = int(str(item.get("year") or "0")[:4] or 0)
+            except Exception:
+                yr = 0
+            try:
+                scnt = int(mi.get("song_count") or 0)
+            except Exception:
+                scnt = 0
+            cov = str(item.get("image") or "").strip().replace("150x150", "500x500").replace("50x50", "500x500")
+            rel = _token_relevance(query, f"{title} {art_s}") + (12 if scnt >= 3 else 0)
+            out.append({
+                "id": f"saavn_album:{aid}",
+                "saavn_id": aid,
+                "perma_url": str(item.get("perma_url") or "").strip(),
+                "name": title,
+                "title": title,
+                "artist": art_s,
+                "year": yr,
+                "songs": scnt,
+                "cover": cov,
+                "source": "saavn",
+                "kind": "album",
+                "_score": 112 + rel - idx * 2,
+            })
+    except Exception:
+        return []
+    return out
+
+
+def _search_online_collections(query: str, limit: int = 12) -> tuple[list[dict], list[dict]]:
+    """Concurrently search official online Artists and Albums across YTMusic + JioSaavn."""
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_ya = pool.submit(_search_ytmusic_artists, query, limit)
+        f_sa = pool.submit(_search_jiosaavn_artists, query, limit)
+        f_yal = pool.submit(_search_ytmusic_albums, query, limit)
+        f_sal = pool.submit(_search_jiosaavn_albums, query, limit)
+        ya = f_ya.result(timeout=7)
+        sa = f_sa.result(timeout=7)
+        yal = f_yal.result(timeout=7)
+        sal = f_sal.result(timeout=7)
+
+    artists, seen_art = [], {}
+    for a in sorted((ya or []) + (sa or []), key=lambda x: -int(x.get("_score", 0))):
+        k = re.sub(r"[^a-z0-9]+", " ", (a.get("name") or "").lower()).strip()
+        if not k:
+            continue
+        if k in seen_art:
+            cur = seen_art[k]
+            if not cur.get("cover") and a.get("cover"):
+                cur["cover"] = a["cover"]
+            if not cur.get("browse_id") and a.get("browse_id"):
+                cur["browse_id"] = a["browse_id"]
+            if not cur.get("saavn_token") and a.get("saavn_token"):
+                cur["saavn_token"] = a["saavn_token"]
+            continue
+        seen_art[k] = a
+        artists.append(a)
+
+    albums, seen_alb = [], {}
+    for al in sorted((yal or []) + (sal or []), key=lambda x: -int(x.get("_score", 0))):
+        nt = re.sub(r"[^a-z0-9]+", " ", re.sub(r"\([^)]*\)|\[[^\]]*\]", "", (al.get("name") or "")).lower()).strip()
+        na = re.sub(r"[^a-z0-9]+", " ", (al.get("artist") or "").split(",")[0].lower()).strip()[:16]
+        k = (nt, na) if nt else (al.get("id"), "")
+        if k in seen_alb:
+            cur = seen_alb[k]
+            if not cur.get("cover") and al.get("cover"):
+                cur["cover"] = al["cover"]
+            if not cur.get("songs") and al.get("songs"):
+                cur["songs"] = al["songs"]
+            if not cur.get("saavn_id") and al.get("saavn_id"):
+                cur["saavn_id"] = al["saavn_id"]
+            continue
+        seen_alb[k] = al
+        albums.append(al)
+    return artists[:limit], albums[:limit]
+
+
+def _fetch_online_album_tracks(entry: dict) -> tuple[dict, list[dict]]:
+    """Fetch complete metadata & playable tracks for a YTMusic or JioSaavn album."""
+    info = dict(entry or {})
+    tracks = []
+    sid = str(info.get("saavn_id") or "")
+    bid = str(info.get("browse_id") or "")
+    if not sid and str(info.get("id") or "").startswith("saavn_album:"):
+        sid = str(info["id"]).split(":", 1)[1]
+    if not bid and str(info.get("id") or "").startswith("ytm_album:"):
+        bid = str(info["id"]).split(":", 1)[1]
+
+    if sid:
+        try:
+            r = _STREAM_HTTP.get(
+                "https://www.jiosaavn.com/api.php",
+                params={"__call": "content.getAlbumDetails", "_format": "json", "_marker": "0",
+                        "api_version": "4", "ctx": "web6dot0", "albumid": sid},
+                timeout=8,
+            )
+            if r.ok:
+                data = r.json() or {}
+                info["name"] = html.unescape(str(data.get("title") or info.get("name") or "Album")).strip()
+                cov = str(data.get("image") or info.get("cover") or "").replace("150x150", "500x500").replace("50x50", "500x500")
+                if cov:
+                    info["cover"] = cov
+                yr = str(data.get("year") or info.get("year") or "")[:4]
+                if yr.isdigit():
+                    info["year"] = int(yr)
+                mi = data.get("more_info") or {}
+                amap = (mi.get("artistMap") or {}).get("primary_artists") or []
+                art = ", ".join(html.unescape(str(a.get("name") or "")).strip() for a in amap[:3] if a.get("name"))
+                if art:
+                    info["artist"] = art
+                for idx, it in enumerate(data.get("list") or [], 1):
+                    tr = _saavn_item_to_track(it, idx=idx, fallback_album=info["name"], fallback_artist=info.get("artist", ""))
+                    if tr:
+                        tracks.append(tr)
+        except Exception:
+            pass
+
+    if not tracks and bid:
+        try:
+            ytm = _get_ytmusic()
+            data = ytm.get_album(bid) or {}
+            info["name"] = str(data.get("title") or info.get("name") or "Album").strip()
+            cov = _ytm_best_thumb(data.get("thumbnails"), 544) or info.get("cover") or ""
+            if cov:
+                info["cover"] = cov
+            artists = [str(a.get("name") or "").strip() for a in (data.get("artists") or []) if isinstance(a, dict) and a.get("name")]
+            if artists:
+                info["artist"] = ", ".join(artists[:3])
+            yr = str(data.get("year") or info.get("year") or "")[:4]
+            if yr.isdigit():
+                info["year"] = int(yr)
+            for idx, it in enumerate(data.get("tracks") or [], 1):
+                if not isinstance(it, dict):
+                    continue
+                vid = str(it.get("videoId") or "").strip()
+                title = str(it.get("title") or "").strip()
+                if not vid or not title:
+                    continue
+                t_arts = [str(a.get("name") or "").strip() for a in (it.get("artists") or []) if isinstance(a, dict) and a.get("name")]
+                t_art = ", ".join(t_arts[:3]) or info.get("artist") or "Artist"
+                t_cov = _ytm_best_thumb(it.get("thumbnails"), 544) or cov or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+                url = f"https://music.youtube.com/watch?v={vid}"
+                tracks.append({
+                    "id": url,
+                    "track": int(it.get("trackNumber") or idx),
+                    "title": title,
+                    "raw_title": title,
+                    "artist": t_art,
+                    "album": info["name"],
+                    "duration": _parse_dur_seconds(it.get("duration_seconds") or it.get("duration")),
+                    "url": url,
+                    "direct_url": "",
+                    "cover": t_cov,
+                    "thumb": t_cov,
+                    "source": "official",
+                    "is_official": True,
+                    "official_badge": "OFFICIAL",
+                })
+        except Exception:
+            pass
+    info["songs"] = len(tracks)
+    return info, tracks
+
+
+def _fetch_online_artist_detail(entry: dict) -> tuple[dict, list[dict], list[dict]]:
+    """Fetch Artist profile, Discography albums, and Top Songs for any online artist."""
+    info = dict(entry or {})
+    name = str(info.get("name") or "").strip()
+    bid = str(info.get("browse_id") or "")
+    tok = str(info.get("saavn_token") or "")
+    if not bid and str(info.get("id") or "").startswith("ytm_artist:"):
+        bid = str(info["id"]).split(":", 1)[1]
+    if not tok and str(info.get("id") or "").startswith("saavn_artist:") and info.get("perma_url"):
+        tok = str(info["perma_url"]).rstrip("/").split("/")[-1]
+
+    if not bid and name:
+        found = _search_ytmusic_artists(name, limit=1)
+        if found:
+            bid = found[0].get("browse_id") or ""
+            if not info.get("cover") and found[0].get("cover"):
+                info["cover"] = found[0]["cover"]
+
+    albums, songs = [], []
+    if bid:
+        try:
+            ytm = _get_ytmusic()
+            data = ytm.get_artist(bid) or {}
+            info["name"] = str(data.get("name") or name or "Artist").strip()
+            cov = _ytm_best_thumb(data.get("thumbnails"), 544) or info.get("cover") or ""
+            if cov:
+                info["cover"] = cov
+            for idx, it in enumerate((data.get("songs") or {}).get("results") or [], 1):
+                if not isinstance(it, dict):
+                    continue
+                vid = str(it.get("videoId") or "").strip()
+                t = str(it.get("title") or "").strip()
+                if not vid or not t:
+                    continue
+                t_arts = [str(a.get("name") or "").strip() for a in (it.get("artists") or []) if isinstance(a, dict) and a.get("name")]
+                alb = (it.get("album") or {}).get("name") if isinstance(it.get("album"), dict) else "Top Track"
+                t_cov = _ytm_best_thumb(it.get("thumbnails"), 544) or cov or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+                url = f"https://music.youtube.com/watch?v={vid}"
+                songs.append({
+                    "id": url,
+                    "track": idx,
+                    "title": t,
+                    "raw_title": t,
+                    "artist": ", ".join(t_arts[:3]) or info["name"],
+                    "album": str(alb or "Top Track"),
+                    "duration": _parse_dur_seconds(it.get("duration_seconds") or it.get("duration")),
+                    "url": url,
+                    "direct_url": "",
+                    "cover": t_cov,
+                    "thumb": t_cov,
+                    "source": "official",
+                    "is_official": True,
+                    "official_badge": "OFFICIAL",
+                })
+            for sec_key in ("albums", "singles"):
+                for al in (data.get(sec_key) or {}).get("results") or []:
+                    abid = str(al.get("browseId") or "").strip()
+                    atitle = str(al.get("title") or "").strip()
+                    if not abid or not atitle:
+                        continue
+                    try:
+                        yr = int(str(al.get("year") or "0")[:4] or 0)
+                    except Exception:
+                        yr = 0
+                    acov = _ytm_best_thumb(al.get("thumbnails"), 544) or cov
+                    albums.append({
+                        "id": f"ytm_album:{abid}",
+                        "browse_id": abid,
+                        "name": atitle,
+                        "title": atitle,
+                        "artist": info["name"],
+                        "year": yr,
+                        "songs": 0,
+                        "cover": acov,
+                        "source": "ytmusic",
+                        "kind": "album",
+                    })
+        except Exception:
+            pass
+
+    if (not albums or not songs) and (tok or name):
+        try:
+            if not tok and name:
+                sa = _search_jiosaavn_artists(name, limit=1)
+                tok = (sa[0].get("saavn_token") or "") if sa else ""
+                if sa and not info.get("cover") and sa[0].get("cover"):
+                    info["cover"] = sa[0]["cover"]
+            if tok:
+                r = _STREAM_HTTP.get(
+                    "https://www.jiosaavn.com/api.php",
+                    params={"__call": "webapi.get", "token": tok, "type": "artist",
+                            "_format": "json", "_marker": "0", "api_version": "4", "ctx": "web6dot0"},
+                    timeout=7,
+                )
+                if r.ok:
+                    data = r.json() or {}
+                    cov = str(data.get("image") or "").replace("150x150", "500x500").replace("50x50", "500x500")
+                    if cov and not info.get("cover"):
+                        info["cover"] = cov
+                    if not songs:
+                        for idx, it in enumerate(data.get("topSongs") or [], 1):
+                            tr = _saavn_item_to_track(it, idx=idx, fallback_artist=info.get("name", name))
+                            if tr:
+                                songs.append(tr)
+                    seen_al = {re.sub(r"[^a-z0-9]+", "", (a.get("name") or "").lower()) for a in albums}
+                    for al in data.get("topAlbums") or []:
+                        aid = str(al.get("id") or "").strip()
+                        atitle = html.unescape(str(al.get("title") or "")).strip()
+                        nk = re.sub(r"[^a-z0-9]+", "", atitle.lower())
+                        if not aid or not atitle or nk in seen_al:
+                            continue
+                        seen_al.add(nk)
+                        try:
+                            yr = int(str(al.get("year") or "0")[:4] or 0)
+                        except Exception:
+                            yr = 0
+                        acov = str(al.get("image") or cov or "").replace("150x150", "500x500").replace("50x50", "500x500")
+                        albums.append({
+                            "id": f"saavn_album:{aid}",
+                            "saavn_id": aid,
+                            "name": atitle,
+                            "title": atitle,
+                            "artist": info.get("name", name),
+                            "year": yr,
+                            "songs": 0,
+                            "cover": acov,
+                            "source": "saavn",
+                            "kind": "album",
+                        })
+        except Exception:
+            pass
+
+    if not songs and name:
+        songs = _search_jiosaavn_official(name, limit=18) or _search_ytmusic_official_songs(name, limit=18)
+    return info, albums, songs
 
 
 class _StreamBufferEntry:
@@ -3017,25 +3487,41 @@ def score_official_search_entry(raw_title: str, channel: str, query: str, source
 
 
 class DiscoverSearchWorker(QThread):
-    """Searches official studio audio catalogs (JioSaavn 320k, YTMusic Art Tracks, SoundCloud, Internet Archive)."""
+    """Searches official studio audio catalogs (JioSaavn 320k, YTMusic Art Tracks, SoundCloud, Internet Archive) + Artists & Albums."""
     results_signal = pyqtSignal(bool, list, str)
+    collections_signal = pyqtSignal(list, list)  # artists, albums
 
-    def __init__(self, query: str, source: str = "official", limit: int = 35):
+    def __init__(self, query: str, source: str = "official", limit: int = 35, include_collections: bool = False):
         super().__init__()
         self.query = (query or "").strip()
         self.source = source or "official"
         if self.source == "youtube":
             self.source = "official"
         self.limit = max(10, min(50, int(limit or 35)))
+        self.include_collections = bool(include_collections)
 
     def run(self):
         try:
+            col_future = None
+            col_pool = None
+            if self.include_collections and self.source in ("all", "official", "youtube"):
+                col_pool = ThreadPoolExecutor(max_workers=1)
+                col_future = col_pool.submit(_search_online_collections, self.query, 12)
             if self.source == "archive":
                 self._search_archive()
             elif self.source == "soundcloud":
                 self._search_ytdlp()
             else:
                 self._search_official_studio()
+            if col_future is not None:
+                try:
+                    arts, albs = col_future.result(timeout=8)
+                except Exception:
+                    arts, albs = [], []
+                finally:
+                    if col_pool is not None:
+                        col_pool.shutdown(wait=False)
+                self.collections_signal.emit(arts or [], albs or [])
         except Exception as e:
             self.results_signal.emit(False, [], str(e))
 
@@ -4779,9 +5265,10 @@ class Fluid120HzProgressBar(QWidget):
 
 class WavyProgressBar(Fluid120HzProgressBar):
     """Calm, sculptural iOS 27 wavy progress capsule with luminous wave & vertical glass needle."""
-    def __init__(self, parent=None, capsule: bool = False):
+    def __init__(self, parent=None, capsule: bool = False, mini_wave: bool = False):
         super().__init__(parent)
         self.capsule = bool(capsule)
+        self.mini_wave = bool(mini_wave)
         self.setFixedHeight(36 if self.capsule else 26)
         self.is_playing = False
         self._wave_phase = 0.0
@@ -4855,43 +5342,43 @@ class WavyProgressBar(Fluid120HzProgressBar):
             pad = 10.0
             span = max(1.0, float(w) - 2.0 * pad)
             cur_x = pad + frac * span
-            cap_h = 28.0 + 2.0 * ht
+            cap_h = 30.0 + 2.0 * ht
             cap_r = QRectF(1.0, cy - cap_h * 0.5, float(w) - 2.0, cap_h)
             rad = cap_h * 0.5
 
-            # Smoked translucent frosted wave-well capsule
+            # Ultra-clean frosted wave-well capsule (matching Dream UI)
             cap_bg = QLinearGradient(cap_r.topLeft(), cap_r.bottomLeft())
             if dark:
-                cap_bg.setColorAt(0.0, QColor(255, 255, 255, int(20 + 10 * ht)))
-                cap_bg.setColorAt(1.0, QColor(255, 255, 255, int(9 + 6 * ht)))
+                cap_bg.setColorAt(0.0, QColor(255, 255, 255, int(22 + 12 * ht)))
+                cap_bg.setColorAt(1.0, QColor(255, 255, 255, int(10 + 7 * ht)))
             else:
                 cap_bg.setColorAt(0.0, QColor(255, 255, 255, int(138 + 26 * ht)))
                 cap_bg.setColorAt(1.0, QColor(222, 230, 248, int(112 + 22 * ht)))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QBrush(cap_bg))
             painter.drawRoundedRect(cap_r, rad, rad)
-            draw_glass_bevel_rim(painter, cap_r, rad, is_dark=dark, width=1.05, alpha_mul=0.58 + 0.18 * ht, tint=atmo_hi, chromatic=0.5)
+            draw_glass_bevel_rim(painter, cap_r, rad, is_dark=dark, width=1.1, alpha_mul=0.56 + 0.18 * ht, tint=atmo_hi, chromatic=0.45)
 
-            # Build full-capsule sculpted audio waveform split at playhead x
+            # Build stable, single-frequency symmetrical sine wave split cleanly at playhead x
             clip = QPainterPath()
             clip.addRoundedRect(cap_r.adjusted(2.0, 1.0, -2.0, -1.0), max(2.0, rad - 1.0), max(2.0, rad - 1.0))
             painter.save()
             painter.setClipPath(clip)
 
-            amp = (5.2 + 1.4 * ht) if self.is_playing else (2.6 + 0.8 * ht)
-            steps = max(36, int(round(span / 2.0)))
+            amp = (5.0 + 1.1 * ht) if self.is_playing else (3.1 + 0.6 * ht)
+            cycles = max(3.2, span / 84.0)
+            steps = max(48, int(round(span / 1.5)))
 
             def _wave_y(px_val: float) -> float:
-                u = (px_val - pad) / span
-                env = math.sin(u * math.pi) ** 0.45
-                s1 = math.sin(px_val * 0.068 - self._wave_phase * 1.15)
-                s2 = 0.36 * math.sin(px_val * 0.142 + self._wave_phase * 0.72)
-                return cy + amp * env * (s1 + s2)
+                u = max(0.0, min(1.0, (px_val - pad) / span))
+                edge = min(u, 1.0 - u) / 0.12
+                env = 0.5 * (1.0 - math.cos(min(1.0, edge) * math.pi))
+                return cy + amp * env * math.sin(u * cycles * math.tau - self._wave_phase * 0.65)
 
             if cur_x < w - pad - 1.0:
                 right_p = QPainterPath()
                 r_span = (w - pad) - cur_x
-                r_steps = max(8, int(round(steps * (r_span / span))))
+                r_steps = max(10, int(round(steps * (r_span / span))))
                 for i in range(r_steps + 1):
                     px = cur_x + (i / float(r_steps)) * r_span
                     py = _wave_y(px)
@@ -4899,15 +5386,15 @@ class WavyProgressBar(Fluid120HzProgressBar):
                         right_p.moveTo(px, py)
                     else:
                         right_p.lineTo(px, py)
-                un_col = QColor(255, 255, 255, 72) if dark else QColor(20, 28, 48, 62)
+                un_col = QColor(255, 255, 255, 86) if dark else QColor(20, 28, 48, 72)
                 painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.setPen(QPen(un_col, 1.55, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                painter.setPen(QPen(un_col, 1.65, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
                 painter.drawPath(right_p)
 
             if cur_x > pad + 1.0:
                 left_p = QPainterPath()
                 l_span = cur_x - pad
-                l_steps = max(8, int(round(steps * (l_span / span))))
+                l_steps = max(10, int(round(steps * (l_span / span))))
                 for i in range(l_steps + 1):
                     px = pad + (i / float(l_steps)) * l_span
                     py = _wave_y(px)
@@ -4920,41 +5407,101 @@ class WavyProgressBar(Fluid120HzProgressBar):
                 area_p.lineTo(pad, cy)
                 area_p.closeSubpath()
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(acc_l.red(), acc_l.green(), acc_l.blue(), 26 if dark else 22))
+                painter.setBrush(QColor(acc_l.red(), acc_l.green(), acc_l.blue(), 22 if dark else 20))
                 painter.drawPath(area_p)
 
                 wg = QLinearGradient(QPointF(pad, cy), QPointF(cur_x, cy))
-                wg.setColorAt(0.0, QColor(acc_c.red(), acc_c.green(), acc_c.blue(), 215))
-                wg.setColorAt(1.0, QColor(acc_l.red(), acc_l.green(), acc_l.blue(), 250))
+                wg.setColorAt(0.0, QColor(acc_c.red(), acc_c.green(), acc_c.blue(), 218))
+                wg.setColorAt(1.0, QColor(acc_l.red(), acc_l.green(), acc_l.blue(), 252))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 if dark:
-                    painter.setPen(QPen(QColor(acc_l.red(), acc_l.green(), acc_l.blue(), int(54 + 28 * ht)), 5.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                    painter.setPen(QPen(QColor(acc_l.red(), acc_l.green(), acc_l.blue(), int(46 + 24 * ht)), 4.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
                     painter.drawPath(left_p)
-                painter.setPen(QPen(QBrush(wg), 2.3 + 0.4 * ht, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                painter.setPen(QPen(QBrush(wg), 2.15 + 0.35 * ht, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
                 painter.drawPath(left_p)
             painter.restore()
 
-            # Luminous crisp vertical white playhead needle
-            bar_w = 3.1 + 0.8 * ht
-            bar_h = cap_h + 4.0 + 2.0 * ht
+            # Crisp slim white vertical needle + luminous glowing dot on the wave intersection
+            cur_y = _wave_y(cur_x)
+            bar_w = 2.6 + 0.6 * ht
+            bar_h = cap_h + 5.0 + 2.0 * ht
             painter.setPen(Qt.PenStyle.NoPen)
-            halo = QRadialGradient(QPointF(cur_x, cy), bar_h * 0.58)
+            halo = QRadialGradient(QPointF(cur_x, cur_y), 11.0 + 2.0 * ht)
             hc = QColor(acc_l if dark else acc_c)
-            hc.setAlpha(int(128 + 44 * ht))
+            hc.setAlpha(int(142 + 48 * ht))
             halo.setColorAt(0.0, hc)
             halo.setColorAt(1.0, QColor(hc.red(), hc.green(), hc.blue(), 0))
             painter.setBrush(QBrush(halo))
-            painter.drawEllipse(QPointF(cur_x, cy), 10.0, bar_h * 0.56)
+            painter.drawEllipse(QPointF(cur_x, cur_y), 11.0 + 2.0 * ht, 11.0 + 2.0 * ht)
 
             cap_needle = QRectF(cur_x - bar_w * 0.5, cy - bar_h * 0.5, bar_w, bar_h)
-            painter.setBrush(QColor(255, 255, 255, 250) if dark else acc_c)
-            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 245) if dark else acc_c)
             painter.drawRoundedRect(cap_needle, bar_w * 0.5, bar_w * 0.5)
+
+            dot_r = 3.2 + 0.7 * ht
+            painter.setBrush(QColor(255, 244, 214, 250) if dark else QColor(255, 255, 255, 245))
+            painter.drawEllipse(QPointF(cur_x, cur_y), dot_r, dot_r)
             return
 
-        pad = 3.0
+        pad = 6.0
         span = max(1.0, float(w) - 2.0 * pad)
         cur_x = pad + frac * span
+
+        if self.mini_wave:
+            # Dream App bottom mini-playbar horizontal sinusoidal wave + luminous dot
+            amp = (3.3 + 0.7 * ht) if self.is_playing else (2.1 + 0.5 * ht)
+            cycles = max(2.8, span / 95.0)
+            steps = max(36, int(round(span / 1.5)))
+
+            def _mini_y(px_val: float) -> float:
+                u = max(0.0, min(1.0, (px_val - pad) / span))
+                edge = min(u, 1.0 - u) / 0.14
+                env = 0.5 * (1.0 - math.cos(min(1.0, edge) * math.pi))
+                return cy + amp * env * math.sin(u * cycles * math.tau - self._wave_phase * 0.65)
+
+            if cur_x < w - pad - 1.0:
+                rp = QPainterPath()
+                r_span = (w - pad) - cur_x
+                r_steps = max(8, int(round(steps * (r_span / span))))
+                for i in range(r_steps + 1):
+                    px = cur_x + (i / float(r_steps)) * r_span
+                    py = _mini_y(px)
+                    rp.moveTo(px, py) if i == 0 else rp.lineTo(px, py)
+                un_col = QColor(255, 255, 255, 68) if dark else QColor(20, 28, 48, 56)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(un_col, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                painter.drawPath(rp)
+
+            if cur_x > pad + 1.0:
+                lp = QPainterPath()
+                l_span = cur_x - pad
+                l_steps = max(8, int(round(steps * (l_span / span))))
+                for i in range(l_steps + 1):
+                    px = pad + (i / float(l_steps)) * l_span
+                    py = _mini_y(px)
+                    lp.moveTo(px, py) if i == 0 else lp.lineTo(px, py)
+                wg = QLinearGradient(QPointF(pad, cy), QPointF(cur_x, cy))
+                wg.setColorAt(0.0, QColor(acc_c.red(), acc_c.green(), acc_c.blue(), 190))
+                wg.setColorAt(1.0, QColor(acc_l.red(), acc_l.green(), acc_l.blue(), 250))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                if dark:
+                    painter.setPen(QPen(QColor(acc_l.red(), acc_l.green(), acc_l.blue(), int(48 + 26 * ht)), 4.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                    painter.drawPath(lp)
+                painter.setPen(QPen(QBrush(wg), 2.15 + 0.35 * ht, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                painter.drawPath(lp)
+
+            dot_y = _mini_y(cur_x)
+            painter.setPen(Qt.PenStyle.NoPen)
+            halo = QRadialGradient(QPointF(cur_x, dot_y), 9.5 + 2.5 * ht)
+            hc = QColor(acc_l if dark else acc_c)
+            hc.setAlpha(int(138 + 48 * ht))
+            halo.setColorAt(0.0, hc)
+            halo.setColorAt(1.0, QColor(hc.red(), hc.green(), hc.blue(), 0))
+            painter.setBrush(QBrush(halo))
+            painter.drawEllipse(QPointF(cur_x, dot_y), 9.5 + 2.5 * ht, 9.5 + 2.5 * ht)
+            painter.setBrush(QColor(acc_l.lighter(126)) if dark else acc_c)
+            painter.drawEllipse(QPointF(cur_x, dot_y), 3.9 + 0.9 * ht, 3.9 + 0.9 * ht)
+            return
 
         # Unplayed track right of playhead
         if atmo_hi is not None and dark:
@@ -5140,10 +5687,11 @@ class FluidVolumeSlider(QWidget):
 
 
 class AnimatedPlayPauseButton(QAbstractButton):
-    def __init__(self, parent=None, glass_pill=False):
+    def __init__(self, parent=None, glass_pill=False, mini_pill=False):
         super().__init__(parent)
         self.glass_pill = bool(glass_pill)
-        self.setFixedSize(*( (58, 54) if self.glass_pill else (52, 52) ))
+        self.mini_pill = bool(mini_pill)
+        self.setFixedSize(*( (46, 46) if self.mini_pill else ((58, 54) if self.glass_pill else (52, 52)) ))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMouseTracking(True)
         self.is_playing, self.morph_ratio, self.hover_scale = False, 0.0, 1.0
@@ -5214,8 +5762,8 @@ class AnimatedPlayPauseButton(QAbstractButton):
         dark_ui = bool(SETTINGS.get("dark", True))
         if self.glass_pill:
             # Luminous song-synced rounded-square "squircle" button matching Dream UI
-            d = 42.0 * self.hover_scale
-            sq_r = 13.5 * self.hover_scale
+            d = (38.0 if self.mini_pill else 42.0) * self.hover_scale
+            sq_r = (12.0 if self.mini_pill else 13.5) * self.hover_scale
             pr = QRectF(center.x() - d * 0.5, center.y() - d * 0.5, d, d)
             ac = accent()
             acl = accent_light()
@@ -8075,13 +8623,8 @@ class CustomizeDialog(LiquidGlassDialog):
     def _on_dl_fmt_changed(self):
         fmt = self.combo_dl_fmt.currentData()
         self.set_setting("dl_format", fmt)
-        if hasattr(self.win, "page_home") and hasattr(self.win.page_home, "fmt_combo"):
-            fc = self.win.page_home.fmt_combo
-            idx = fc.findData(fmt)
-            if idx >= 0:
-                fc.blockSignals(True)
-                fc.setCurrentIndex(idx)
-                fc.blockSignals(False)
+        if hasattr(self.win, "page_home") and hasattr(self.win.page_home, "sync_dl_format"):
+            self.win.page_home.sync_dl_format(fmt)
 
     def set_layout(self, key, checked):
         SETTINGS[key] = bool(checked)
@@ -8622,8 +9165,39 @@ class CardDelegate(QStyledItemDelegate):
         painter.setClipPath(clip)
         if isinstance(pm, QPixmap) and not pm.isNull():
             painter.drawPixmap(cover.toRect(), pm)
+        elif entry.get("kind") == "liked" or entry.get("id") == "liked":
+            lg = QLinearGradient(cover.topLeft(), cover.bottomRight())
+            lg.setColorAt(0.0, QColor("#4518dc"))
+            lg.setColorAt(0.55, QColor("#7b5cff"))
+            lg.setColorAt(1.0, QColor("#9ed8ff"))
+            painter.fillRect(cover, QBrush(lg))
+            cx, cy = cover.center().x(), cover.center().y() + 2.0
+            s = max(0.85, cover.width() / 68.0)
+            hp = QPainterPath()
+            hp.moveTo(cx, cy + 7.5 * s)
+            hp.cubicTo(cx - 12.0 * s, cy - 0.5 * s, cx - 10.5 * s, cy - 10.5 * s, cx - 3.8 * s, cy - 10.5 * s)
+            hp.cubicTo(cx - 1.2 * s, cy - 10.5 * s, cx, cy - 8.2 * s, cx, cy - 6.6 * s)
+            hp.cubicTo(cx, cy - 8.2 * s, cx + 1.2 * s, cy - 10.5 * s, cx + 3.8 * s, cy - 10.5 * s)
+            hp.cubicTo(cx + 10.5 * s, cy - 10.5 * s, cx + 12.0 * s, cy - 0.5 * s, cx, cy + 7.5 * s)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 245))
+            painter.drawPath(hp)
         else:
-            paint_cover_placeholder(painter, cover)
+            if kind == "artist":
+                nm = str(entry.get("name") or "?").strip()
+                ini = "".join(w[0].upper() for w in nm.split()[:2] if w)[:2] or "♪"
+                mg = QLinearGradient(cover.topLeft(), cover.bottomRight())
+                mg.setColorAt(0.0, accent(185))
+                mg.setColorAt(1.0, QColor(24, 28, 42, 235) if dark else QColor(145, 162, 198, 220))
+                painter.fillRect(cover, QBrush(mg))
+                mf = QFont(FONT_FAMILY)
+                mf.setPointSizeF(max(18.0, cover.width() * 0.24))
+                mf.setWeight(QFont.Weight.Black)
+                painter.setFont(mf)
+                painter.setPen(QColor(255, 255, 255, 238))
+                painter.drawText(cover, Qt.AlignmentFlag.AlignCenter, ini)
+            else:
+                paint_cover_placeholder(painter, cover)
         if t > 0.01:
             painter.fillRect(cover, QColor(0, 0, 0, int(95 * t)))
         painter.setClipping(False)
@@ -8702,8 +9276,9 @@ class MediaGrid(SmoothWheelMixin, HoverFadeMixin, QListWidget):
         if strip:
             self.setWrapping(False)
             self.setFlow(QListView.Flow.LeftToRight)
-            self.setFixedHeight(self.cell.height() + 22)
+            self.setFixedHeight(self.cell.height() + 6)
             self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         else:
             self.verticalScrollBar().valueChanged.connect(self._maybe_end)
 
@@ -8720,10 +9295,33 @@ class MediaGrid(SmoothWheelMixin, HoverFadeMixin, QListWidget):
             item = QListWidgetItem()
             item.setSizeHint(self.cell)
             item.setData(Qt.ItemDataRole.UserRole, e)
-            item.setData(Qt.ItemDataRole.UserRole + 1, kind)
+            item.setData(Qt.ItemDataRole.UserRole + 1, e.get("kind") or kind)
             self.addItem(item)
-            if e.get("cover"):
-                self.request_cover(e["cover"], 300, lambda pm, it=item: self._set_pm(it, pm))
+            cov = e.get("cover") or e.get("local_cover")
+            if cov:
+                if isinstance(cov, str) and os.path.exists(cov):
+                    pm = QPixmap(cov)
+                    if not pm.isNull():
+                        self._set_pm(item, pm)
+                        continue
+                self.request_cover(cov, 300, lambda pm, it=item: self._set_pm(it, pm))
+
+    def set_entries(self, entries, kind="album"):
+        self.clear()
+        self.add_entries(entries or [], kind)
+        self.setVisible(bool(entries))
+
+    def sync_grid_height(self, min_h: int = 230):
+        if self.strip:
+            return
+        cnt = self.count()
+        if cnt <= 0:
+            self.setFixedHeight(min_h)
+            return
+        w = max(220, self.viewport().width() or self.width() or 700)
+        cols = max(1, w // max(1, self.cell.width()))
+        rows = (cnt + cols - 1) // cols
+        self.setFixedHeight(max(min_h, rows * self.cell.height() + 18))
 
     def _set_pm(self, item, pm):
         if pm is None:
@@ -9743,6 +10341,152 @@ class ArtistSpotCard(QAbstractButton):
         p.restore()
 
 
+class DreamResumeBanner(QFrame):
+    """Dream UI Hero Resume / Featured banner on Home with faded artwork backdrop."""
+    resume_clicked = pyqtSignal(dict)
+    open_clicked = pyqtSignal()
+
+    def __init__(self, win, parent=None):
+        super().__init__(parent)
+        self.win = win
+        self.entry = {}
+        self.pm = None
+        self.tint = None
+        self._req_token = 0
+        self.setFixedHeight(176)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(26, 20, 26, 20)
+        lay.setSpacing(16)
+        left = QVBoxLayout()
+        left.setSpacing(4)
+        self.tag_lbl = QLabel("CONTINUE LISTENING")
+        self.title_lbl = QLabel("Midnight Mirage")
+        self.title_lbl.setWordWrap(False)
+        self.sub_lbl = QLabel("Ready to play · Spatial Master")
+        self.btn_resume = GlassCapsuleButton("▶  Resume", variant="pearl", height=38)
+        self.btn_resume.clicked.connect(lambda: self.resume_clicked.emit(dict(self.entry)))
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 8, 0, 0)
+        btn_row.setSpacing(10)
+        btn_row.addWidget(self.btn_resume)
+        btn_row.addStretch(1)
+
+        left.addStretch(1)
+        left.addWidget(self.tag_lbl)
+        left.addWidget(self.title_lbl)
+        left.addWidget(self.sub_lbl)
+        left.addLayout(btn_row)
+        left.addStretch(1)
+        lay.addLayout(left, 1)
+        lay.addStretch(1)
+        self.restyle()
+
+    def set_track(self, entry: dict | None, is_playing: bool = False, tag: str = ""):
+        self.entry = dict(entry or {})
+        name = self.entry.get("title") or self.entry.get("name") or "OxygenMusic Mix"
+        artist = self.entry.get("artist") or "Tap Resume to start listening"
+        src = self.entry.get("official_badge") or self.entry.get("source") or ""
+        sub = f"{artist}  ·  {src}" if (artist and src and src.lower() not in artist.lower()) else artist
+        self.tag_lbl.setText(tag or ("NOW PLAYING" if is_playing else ("CONTINUE LISTENING" if self.entry else "FEATURED MIX")))
+        self.title_lbl.setText(name)
+        self.sub_lbl.setText(sub)
+        self.btn_resume.setText("Open Player" if is_playing else ("▶  Resume" if self.entry else "▶  Play Mix"))
+
+        self._req_token += 1
+        tok = self._req_token
+        cov = self.entry.get("local_cover") or self.entry.get("cover") or self.entry.get("thumb") or ""
+        cur_t = getattr(self.win, "current_title", "No track loaded")
+        pm_now = getattr(self.win, "now_cover_pm", None) if (cur_t and cur_t != "No track loaded" and (self.entry.get("title") or self.entry.get("name")) == cur_t) else None
+        if pm_now is not None and not pm_now.isNull():
+            self._on_pm(tok, pm_now)
+        elif cov and isinstance(cov, str) and os.path.exists(cov):
+            pm = QPixmap(cov)
+            if not pm.isNull():
+                self._on_pm(tok, pm)
+        elif cov and hasattr(self.win, "request_cover"):
+            self.win.request_cover(cov, 480, lambda p, t=tok: self._on_pm(t, p))
+        else:
+            self.pm = None
+            self.tint = None
+            self.update()
+
+    def _on_pm(self, tok: int, pm):
+        if tok != self._req_token or pm is None or pm.isNull():
+            return
+        self.pm = trim_cover_bars(pm)
+        try:
+            self.tint = dominant_color(self.pm)
+        except Exception:
+            self.tint = None
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.open_clicked.emit()
+        super().mousePressEvent(event)
+
+    def restyle(self):
+        dark = bool(SETTINGS.get("dark", True))
+        ac = accent_light() if dark else accent()
+        self.tag_lbl.setStyleSheet(f"color: {ac.name()}; font-size: 7.8pt; font-weight: 900; letter-spacing: 1.2px; background: transparent;")
+        self.title_lbl.setStyleSheet(f"color: {'#ffffff' if dark else '#111622'}; font-size: 21pt; font-weight: 900; letter-spacing: -0.6px; background: transparent;")
+        self.sub_lbl.setStyleSheet(f"color: {('rgba(235, 224, 210, 0.88)' if dark else 'rgba(42, 48, 66, 0.86)')}; font-size: 9.8pt; font-weight: 800; background: transparent;")
+        self.btn_resume.update()
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        dark = bool(SETTINGS.get("dark", True))
+        r = QRectF(1.0, 1.0, max(40.0, float(self.width()) - 2.0), max(40.0, float(self.height()) - 2.0))
+        rad = 24.0
+        path = QPainterPath()
+        path.addRoundedRect(r, rad, rad)
+        p.save()
+        p.setClipPath(path)
+
+        tc = self.tint if (self.tint is not None and SETTINGS.get("dynamic_color", True)) else accent()
+        base = QLinearGradient(r.topLeft(), r.bottomRight())
+        if dark:
+            base.setColorAt(0.0, QColor(min(255, int(tc.red() * 0.18 + 20)), min(255, int(tc.green() * 0.18 + 22)), min(255, int(tc.blue() * 0.18 + 30)), 228))
+            base.setColorAt(1.0, QColor(14, 16, 24, 216))
+        else:
+            base.setColorAt(0.0, QColor(246, 249, 255, 220))
+            base.setColorAt(1.0, QColor(228, 236, 250, 200))
+        p.fillRect(r, QBrush(base))
+
+        if self.pm is not None and not self.pm.isNull():
+            art_w = int(r.width())
+            art_h = int(r.height())
+            scaled = self.pm.scaled(art_w, art_h, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+            sx = max(0, (scaled.width() - art_w) // 2)
+            sy = max(0, (scaled.height() - art_h) // 2)
+            p.save()
+            p.setOpacity(0.55 if dark else 0.34)
+            p.drawPixmap(r.toRect(), scaled, QRect(sx, sy, art_w, art_h))
+            p.restore()
+
+            # Horizontal readability scrim from left text column smoothly into artwork right
+            fade = QLinearGradient(r.topLeft(), r.topRight())
+            if dark:
+                fade.setColorAt(0.0, QColor(14, 16, 24, 238))
+                fade.setColorAt(0.42, QColor(14, 16, 24, 175))
+                fade.setColorAt(0.75, QColor(14, 16, 24, 58))
+                fade.setColorAt(1.0, QColor(14, 16, 24, 18))
+            else:
+                fade.setColorAt(0.0, QColor(244, 247, 255, 236))
+                fade.setColorAt(0.44, QColor(244, 247, 255, 170))
+                fade.setColorAt(1.0, QColor(244, 247, 255, 36))
+            p.fillRect(r, QBrush(fade))
+
+        p.restore()
+        draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.25, alpha_mul=0.68, tint=tc)
+
+
 class HomePage(SmoothWheelMixin, QScrollArea):
     SECTIONS = []
     MIXES = [
@@ -9810,6 +10554,13 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         self._token = 0
         self._pending_autoplay = False
         self.songs = []
+        self._active_src = "all"
+        self._dl_fmt = SETTINGS.get("dl_format", "mp3_320")
+        self._all_online = []
+        self._all_offline = []
+        self._artists_list = []
+        self._albums_list = []
+        self._search_mode = False
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -9819,34 +10570,76 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         v.setContentsMargins(24, 14, 24, 26)
         v.setSpacing(14)
 
-        # ---- Top iOS 27 Glass Bar: Greeting + Curved Glass Action Pills ----
+        # ---- Clean Dream UI Header: Greeting + Compact Status Pill (plus Update pill if available) ----
         top_row = QHBoxLayout()
         top_row.setSpacing(10)
         self.greeting = page_title_label("Good evening")
         self.greeting.setStyleSheet("font-size: 22pt; font-weight: 900; letter-spacing: -0.6px; background: transparent;")
         top_row.addWidget(self.greeting)
         top_row.addStretch(1)
-        self.btn_hero_play = GlassCapsuleButton("Play Offline Mix", variant="pearl", height=36)
-        self.btn_hero_play.clicked.connect(win.play_offline_mix)
-        self.btn_hero_update = GlassCapsuleButton("Update Available", variant="accent", height=36)
+        self.btn_hero_update = GlassCapsuleButton("Update Available", variant="accent", height=34)
         self.btn_hero_update.clicked.connect(lambda: win.open_update_dialog())
         self.btn_hero_update.hide()
-        self.btn_hero_ai = GlassCapsuleButton("AI Assistant", variant="glass", height=36)
-        self.btn_hero_ai.clicked.connect(win.open_assistant_dialog)
-        self.btn_hero_alexa = GlassCapsuleButton("Alexa", variant="glass", height=36)
-        self.btn_hero_alexa.clicked.connect(win.open_alexa_dialog)
-        self.btn_hero_server = GlassCapsuleButton("OxygenCloud", variant="glass", height=36)
-        self.btn_hero_server.clicked.connect(win.open_server_dialog)
-        self.btn_hero_account = GlassCapsuleButton("Sign In", variant="glass", height=36)
-        self.btn_hero_account.clicked.connect(win.open_account_or_settings)
-        top_row.addWidget(self.btn_hero_play)
+        self.btn_hero_status = GlassCapsuleButton("• Spatial Library · Ready", variant="glass", height=34)
+        self.btn_hero_status.setToolTip("Quick actions, OxygenCloud Server, AI Assistant, Account & Settings")
+        self.btn_hero_status.clicked.connect(self._open_status_menu)
         top_row.addWidget(self.btn_hero_update)
-        top_row.addWidget(self.btn_hero_ai)
-        top_row.addWidget(self.btn_hero_alexa)
-        top_row.addWidget(self.btn_hero_server)
-        top_row.addWidget(self.btn_hero_account)
+        top_row.addWidget(self.btn_hero_status)
         v.addLayout(top_row)
 
+        # ---- Single Clean Liquid Glass Search Bar (all source/format options tucked neatly inside) ----
+        self.toolbar_card = LiquidGlassCapsuleFrame(radius=24.0, veil=0.45)
+        self.toolbar_card.setObjectName("discoverToolbar")
+        self.toolbar_card.setFixedHeight(48)
+        tb = QHBoxLayout(self.toolbar_card)
+        tb.setContentsMargins(16, 4, 8, 4)
+        tb.setSpacing(8)
+        self.search_icon = SearchGlassIcon(16)
+        self.search_icon.is_dark = bool(SETTINGS.get("dark", True))
+        self.search_edit = QLineEdit()
+        self.search_edit.setFixedHeight(36)
+        self.search_edit.setPlaceholderText("Search songs, artists, albums, or offline library...")
+        self.search_edit.returnPressed.connect(self.run_search)
+        self.search_edit.textChanged.connect(self._on_search_text_changed)
+        self.btn_search_clear = LiquidGlassButton("✕", variant="pill", compact=True, subtle=True, parent=self.toolbar_card)
+        self.btn_search_clear.setFixedSize(28, 28)
+        self.btn_search_clear.setToolTip("Clear search & return to Home")
+        self.btn_search_clear.clicked.connect(self.exit_search_mode)
+        self.btn_search_clear.hide()
+        self.btn_search_opts = LiquidGlassButton("", variant="pill", compact=True, subtle=True, parent=self.toolbar_card)
+        self.btn_search_opts.setFixedHeight(32)
+        self.btn_search_opts.setToolTip("Search source filter & download format options")
+        self.btn_search_opts.clicked.connect(self._open_search_options_menu)
+        tb.addWidget(self.search_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        tb.addWidget(self.search_edit, 1)
+        tb.addWidget(self.btn_search_clear, 0, Qt.AlignmentFlag.AlignVCenter)
+        tb.addWidget(self.btn_search_opts, 0, Qt.AlignmentFlag.AlignVCenter)
+        v.addWidget(self.toolbar_card)
+        self._refresh_search_opts_label()
+
+        # ---- Home Browse Container (Clean Dream App Overview) ----
+        self.browse_wrap = QWidget()
+        bw = QVBoxLayout(self.browse_wrap)
+        bw.setContentsMargins(0, 0, 0, 0)
+        bw.setSpacing(14)
+
+        self.hero_banner = DreamResumeBanner(win)
+        self.hero_banner.resume_clicked.connect(self._resume_hero)
+        self.hero_banner.open_clicked.connect(self._open_hero)
+        bw.addWidget(self.hero_banner)
+
+        # Recently Played Square Cards Row (matches Dream App Home)
+        self.quick_wrap = QWidget()
+        qw = QVBoxLayout(self.quick_wrap)
+        qw.setContentsMargins(0, 0, 0, 0)
+        qw.setSpacing(6)
+        self.lbl_quick = section_label("Recently Played")
+        qw.addWidget(self.lbl_quick)
+        self.tiles = MediaGrid(win.request_cover, strip=True, card=138)
+        qw.addWidget(self.tiles)
+        bw.addWidget(self.quick_wrap)
+
+        # Clean Catalog Filter Strip right above Curated Mixes
         filter_row = QHBoxLayout()
         filter_row.setSpacing(10)
         self.filter_chips = ChipBar([
@@ -9856,71 +10649,24 @@ class HomePage(SmoothWheelMixin, QScrollArea):
             ("Languages", "languages"),
             ("Artists", "artists"),
             ("Singers", "singers"),
-            ("Songs", "songs"),
-        ], height=34)
-        self.filter_chips.setFixedWidth(576)
+            ("Offline", "songs"),
+        ], height=32)
+        self.filter_chips.setFixedWidth(548)
         self.filter_chips.changed.connect(self._apply_filter)
         filter_row.addWidget(self.filter_chips)
         filter_row.addStretch(1)
-        v.addLayout(filter_row)
-
-        # ---- Perfect Liquid Glass Search & Format Capsule ----
-        self.toolbar_card = LiquidGlassToolbar(radius=29.0)
-        self.toolbar_card.setObjectName("discoverToolbar")
-        tb = QHBoxLayout(self.toolbar_card)
-        tb.setContentsMargins(14, 10, 14, 10)
-        tb.setSpacing(10)
-        self.src_chips = ChipBar([
-            ("All", "all"),
-            ("Official", "official"),
-            ("SoundCloud", "soundcloud"),
-            ("FLAC", "archive"),
-        ], height=38)
-        self.src_chips.setFixedWidth(346)
-        self.src_chips.changed.connect(lambda _k: self.search_edit.text().strip() and self.run_search())
-        self.search_edit = QLineEdit()
-        self.search_edit.setFixedHeight(38)
-        self.search_edit.setPlaceholderText("Search offline library, cloud server, or online music...")
-        self.search_edit.returnPressed.connect(self.run_search)
-        self.fmt_combo = GlassComboBox()
-        self.fmt_combo.setFixedHeight(38)
-        self.fmt_combo.setMinimumWidth(148)
-        self.fmt_combo.setMaximumWidth(190)
-        for lbl, key, _ext, _q in DL_FORMATS:
-            self.fmt_combo.addItem(lbl, key)
-        idx = max(0, self.fmt_combo.findData(SETTINGS.get("dl_format", "mp3_320")))
-        self.fmt_combo.setCurrentIndex(idx)
-        self.fmt_combo.setToolTip("Choose download quality (MP3 320 kbps, FLAC Lossless, or M4A Best AAC)")
-        self.fmt_combo.currentIndexChanged.connect(self._on_fmt_changed)
-        self.btn_search = GlassCapsuleButton("Search", variant="accent", height=38)
-        self.btn_search.clicked.connect(self.run_search)
-        tb.addWidget(self.src_chips)
-        tb.addWidget(self.search_edit, 1)
-        tb.addWidget(self.fmt_combo)
-        tb.addWidget(self.btn_search)
-        v.addWidget(self.toolbar_card)
-
-        # ---- 2x4 Quick Picks & Library (Recent Plays + Recently Added + Liked Songs) ----
-        self.quick_wrap = QWidget()
-        qw = QVBoxLayout(self.quick_wrap)
-        qw.setContentsMargins(0, 0, 0, 0)
-        qw.setSpacing(6)
-        self.lbl_quick = section_label("Quick Picks & Library")
-        qw.addWidget(self.lbl_quick)
-        self.tiles = QuickTiles(win.request_cover)
-        qw.addWidget(self.tiles)
-        v.addWidget(self.quick_wrap)
+        bw.addLayout(filter_row)
 
         # ---- Curated Mixes, Artists & Singers, Genres, Languages ----
-        self.mix_wrap, self.lbl_mixes = self._build_mix_row("Made For You — Playlists & Mixes", self.MIXES)
-        v.addWidget(self.mix_wrap)
+        self.mix_wrap, self.lbl_mixes = self._build_mix_row("Curated Mixes", self.MIXES)
+        bw.addWidget(self.mix_wrap)
 
         # ---- Tamil Artists & Music Directors Row ----
         self.artist_wrap = QWidget()
         aw = QVBoxLayout(self.artist_wrap)
         aw.setContentsMargins(0, 2, 0, 4)
         aw.setSpacing(6)
-        self.lbl_artists = section_label("Tamil Artists & Composers")
+        self.lbl_artists = section_label("Artists & Composers")
         aw.addWidget(self.lbl_artists)
         art_scroll = QScrollArea()
         art_scroll.setWidgetResizable(True)
@@ -9937,14 +10683,14 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         self._populate_artists([])
         art_scroll.setWidget(art_inner)
         aw.addWidget(art_scroll)
-        v.addWidget(self.artist_wrap)
+        bw.addWidget(self.artist_wrap)
 
         # ---- Tamil Playback Singers Row ----
         self.singer_wrap = QWidget()
         sgw = QVBoxLayout(self.singer_wrap)
         sgw.setContentsMargins(0, 2, 0, 4)
         sgw.setSpacing(6)
-        self.lbl_singers = section_label("Tamil Playback Singers")
+        self.lbl_singers = section_label("Playback Singers")
         sgw.addWidget(self.lbl_singers)
         sng_scroll = QScrollArea()
         sng_scroll.setWidgetResizable(True)
@@ -9967,25 +10713,24 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         sng_row.addStretch(1)
         sng_scroll.setWidget(sng_inner)
         sgw.addWidget(sng_scroll)
-        v.addWidget(self.singer_wrap)
+        bw.addWidget(self.singer_wrap)
 
-        # ---- Explore Different Genres & Languages Down Below ----
         self.genre_wrap, self.lbl_genres = self._build_mix_row("Explore Genres", self.GENRE_MIXES)
-        v.addWidget(self.genre_wrap)
+        bw.addWidget(self.genre_wrap)
 
         self.lang_wrap, self.lbl_languages = self._build_mix_row("Songs by Language", self.LANGUAGE_MIXES)
-        v.addWidget(self.lang_wrap)
+        bw.addWidget(self.lang_wrap)
 
         self.sections = {}
 
-        # ---- Songs Section (Integrated TrackTable) ----
+        # ---- Offline Songs Table Section (when Offline chip selected) ----
         self.songs_wrap = QWidget()
         sw = QVBoxLayout(self.songs_wrap)
         sw.setContentsMargins(0, 4, 0, 0)
         sw.setSpacing(8)
         sh = QHBoxLayout()
         sh.setSpacing(10)
-        self.lbl_songs = section_label("Songs")
+        self.lbl_songs = section_label("Offline Songs")
         sh.addWidget(self.lbl_songs)
         sh.addStretch(1)
         self.btn_play_sel = GlassCapsuleButton("Play", variant="pearl", height=34)
@@ -9996,17 +10741,75 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         sh.addWidget(self.btn_dl_sel)
         sw.addLayout(sh)
 
-        self.status = QLabel("Pick a genre, language, playlist, or search above to stream ad-free or save MP3 / FLAC.")
+        self.status = QLabel("")
         self.status.setStyleSheet("color: rgba(165, 172, 188, 0.92); font-size: 8.8pt; background: transparent;")
         sw.addWidget(self.status)
 
-        self.table = TrackTable()
-        self.table.setMinimumHeight(320)
-        self.table.play_row.connect(self.play_row)
-        self.table.context_requested.connect(self.on_song_menu)
-        sw.addWidget(self.table, 1)
-        v.addWidget(self.songs_wrap)
+        self.home_table = TrackTable()
+        self.home_table.setMinimumHeight(320)
+        self.home_table.play_row.connect(self.play_row)
+        self.home_table.context_requested.connect(self.on_song_menu)
+        sw.addWidget(self.home_table, 1)
+        bw.addWidget(self.songs_wrap)
         self.songs_wrap.hide()
+        v.addWidget(self.browse_wrap)
+
+        # ---- Unified Inline Search Results Container (Top Result, Artists, Albums, Songs, Offline) ----
+        self.search_results_wrap = QWidget()
+        srw = QVBoxLayout(self.search_results_wrap)
+        srw.setContentsMargins(0, 2, 0, 0)
+        srw.setSpacing(12)
+
+        sr_hdr = QHBoxLayout()
+        sr_hdr.setSpacing(10)
+        self.btn_search_back = LiquidGlassButton("← Back", variant="pill", compact=True, subtle=True)
+        self.btn_search_back.clicked.connect(self.exit_search_mode)
+        self.search_title = section_label("Search Results")
+        self.count_pill = QLabel("")
+        self.count_pill.hide()
+        sr_hdr.addWidget(self.btn_search_back)
+        sr_hdr.addWidget(self.search_title)
+        sr_hdr.addWidget(self.count_pill)
+        sr_hdr.addStretch(1)
+        srw.addLayout(sr_hdr)
+
+        self.search_filter_chips = ChipBar([
+            ("All", "all"),
+            ("Official Only", "official"),
+            ("Songs", "songs"),
+            ("Artists", "artists"),
+            ("Albums", "albums"),
+            ("Offline", "offline"),
+        ], height=34)
+        self.search_filter_chips.setFixedWidth(560)
+        self.search_filter_chips.changed.connect(lambda _k: self.refresh_organized_view())
+        srw.addWidget(self.search_filter_chips)
+
+        self.search_status = QLabel("")
+        self.search_status.setStyleSheet("color: rgba(185, 194, 210, 0.96); font-size: 9.5pt; font-weight: 800;")
+        srw.addWidget(self.search_status)
+
+        self.lbl_top = section_label("Top Result")
+        self.top_card = TopResultCard(win)
+        self.lbl_search_artists = section_label("Artists")
+        self.grid_artists = MediaGrid(win.request_cover, strip=True, card=146)
+        self.lbl_search_albums = section_label("Albums")
+        self.grid_albums = MediaGrid(win.request_cover, strip=True, card=152)
+        self.lbl_search_songs = section_label("Songs — Official & Streaming")
+        self.table = SearchSongList(autosize=True)
+        self.lbl_offline = section_label("Offline Library")
+        self.offline_table = SearchSongList(autosize=True)
+
+        for w_res in (
+            self.lbl_top, self.top_card,
+            self.lbl_search_artists, self.grid_artists,
+            self.lbl_search_albums, self.grid_albums,
+            self.lbl_search_songs, self.table,
+            self.lbl_offline, self.offline_table,
+        ):
+            srw.addWidget(w_res)
+        self.search_results_wrap.hide()
+        v.addWidget(self.search_results_wrap)
 
         v.addStretch(1)
         self.setWidget(inner)
@@ -10075,8 +10878,13 @@ class HomePage(SmoothWheelMixin, QScrollArea):
             self.artist_row.addWidget(ac)
         self.artist_row.addStretch(1)
 
+    @property
+    def search_input(self):
+        return self.search_edit
+
     def _apply_filter(self, key: str):
         show_all = (key == "all")
+        self.hero_banner.setVisible(show_all)
         self.quick_wrap.setVisible(show_all or key == "playlists")
         self.mix_wrap.setVisible(show_all or key == "playlists")
         self.genre_wrap.setVisible(show_all or key == "genres")
@@ -10088,7 +10896,7 @@ class HomePage(SmoothWheelMixin, QScrollArea):
             if off_songs:
                 self.songs = off_songs
                 self.lbl_songs.setText(f"Offline & Saved Songs ({len(off_songs)} Tracks)")
-                self.table.set_songs(self.songs)
+                self.home_table.set_songs(self.songs)
                 self.status.setText("Click any track to play, or search above for online tracks.")
         self.songs_wrap.setVisible(key == "songs")
 
@@ -10110,23 +10918,188 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         is_singer = any(s_nm.lower() == clean_lbl.lower() for s_nm, _, _ in self.FEATURED_SINGERS)
         cb = self.win.cloud_base_url() if hasattr(self.win, "cloud_base_url") else ""
         cov = f"{cb}/api/art?kind={'singer' if is_singer else 'artist'}&name={quote(clean_lbl)}" if cb else ""
-        self.win.navigate("collection", {
-            "kind": "singer" if is_singer else "artist_songs",
+        entry = {
+            "id": f"home_artist:{clean_lbl}",
+            "kind": "artist",
             "name": clean_lbl,
             "subtitle": "Playback Singer" if is_singer else "Music Director & Artist",
-            "query": name,
-            "source": source or "official",
+            "source": "ytmusic",
             "cover": cov,
-            "auto_play": bool(auto_play),
-        })
+        }
+        if auto_play:
+            self.win.on_card_play(entry, "artist")
+        else:
+            self.win.open_online_artist(entry)
 
-    def _on_fmt_changed(self, _idx):
-        key = self.fmt_combo.currentData() or "mp3_320"
-        SETTINGS["dl_format"] = key
+    def _resume_hero(self, entry: dict):
+        is_playing = (
+            hasattr(self.win, "player")
+            and self.win.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        )
+        if is_playing:
+            self.win.navigate("now")
+            return
+        if entry:
+            if entry.get("track_data"):
+                self.win.play_songs([dict(entry["track_data"])], 0)
+                return
+            if entry.get("local_path"):
+                sd = self.win._local_song_dict(entry["local_path"], raw_title=entry.get("local_title") or entry.get("name") or "")
+                self.win.play_songs([sd], 0)
+                return
+            if entry.get("url") or entry.get("direct_url"):
+                self.win.play_songs([dict(entry)], 0)
+                return
+        self.win.play_offline_mix()
+
+    def _open_hero(self):
+        if getattr(self.win, "current_title", "No track loaded") not in ("", "No track loaded"):
+            self.win.navigate("now")
+        else:
+            self._resume_hero(self.hero_banner.entry)
+
+    def refresh_hero(self):
+        cur_t = getattr(self.win, "current_title", "No track loaded")
+        playing = (
+            hasattr(self.win, "player")
+            and self.win.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        )
+        if cur_t and cur_t != "No track loaded":
+            cur_idx = self.win.queue_index() if hasattr(self.win, "queue_index") else -1
+            q_entry = dict(self.win.queue[cur_idx]) if (0 <= cur_idx < len(getattr(self.win, "queue", []))) else {}
+            if not q_entry:
+                q_entry = {
+                    "title": cur_t,
+                    "artist": getattr(self.win, "current_sub", "") or "OxygenMusic",
+                    "local_path": getattr(self.win, "current_filepath", ""),
+                }
+            tag = "NOW PLAYING" if playing else "PAUSED · TAP TO RESUME"
+            self.hero_banner.set_track(q_entry, is_playing=playing, tag=tag)
+            return
+        rp = [x for x in (SETTINGS.get("recent_picks") or []) if isinstance(x, dict)]
+        if rp:
+            self.hero_banner.set_track(rp[0], is_playing=False, tag="CONTINUE LISTENING")
+        else:
+            picks, _songs, _arts = self.win._offline_home_entries(1) if hasattr(self.win, "_offline_home_entries") else ([], [], [])
+            if picks:
+                self.hero_banner.set_track(picks[0], is_playing=False, tag="FEATURED FROM LIBRARY")
+            else:
+                self.hero_banner.set_track(None, is_playing=False, tag="FEATURED MIX")
+
+    def _open_status_menu(self):
+        menu = LiquidGlassMenu(self)
+        menu.addAction("▶  Play Offline / Discovery Mix", self.win.play_offline_mix)
+        menu.addSeparator()
+        srv_lbl = "OxygenCloud / Media Server (Connected)" if self.win.client else "Connect OxygenCloud / Media Server…"
+        menu.addAction(srv_lbl, self.win.open_server_dialog)
+        user = getattr(self.win, "auth_user", None)
+        acc_lbl = f"Account: @{(user or {}).get('username')}" if (user and user.get("username")) else "Sign In / OxygenCloud Account…"
+        menu.addAction(acc_lbl, self.win.open_account_or_settings)
+        menu.addSeparator()
+        menu.addAction("🎙  Audio AI Assistant…", self.win.open_assistant_dialog)
+        menu.addAction("🔊  Alexa Smart Speaker…", self.win.open_alexa_dialog)
+        menu.addAction("⚙  Customize & Appearance…", lambda: self.win.open_customize())
+        menu.exec(self.btn_hero_status.mapToGlobal(QPoint(0, self.btn_hero_status.height() + 6)))
+
+    def _refresh_search_opts_label(self):
+        src_map = {"all": "All", "official": "Official", "soundcloud": "SoundCloud", "archive": "FLAC"}
+        fmt_short = "MP3"
+        for lbl, key, _ext, _q in DL_FORMATS:
+            if key == self._dl_fmt:
+                fmt_short = "FLAC" if "FLAC" in lbl else ("M4A" if "M4A" in lbl else lbl.replace(" kbps", "k"))
+                break
+        txt = f"{src_map.get(self._active_src, 'All')} · {fmt_short} ▾"
+        self.btn_search_opts.setText(txt)
+        self.btn_search_opts.updateGeometry()
+
+    def _open_search_options_menu(self):
+        menu = LiquidGlassMenu(self)
+        src_sub = menu.addMenu("Search Catalog Source")
+        for lbl, key in (
+            ("All Sources (Offline + Cloud + Online)", "all"),
+            ("Official Studio (320k + YTMusic)", "official"),
+            ("SoundCloud", "soundcloud"),
+            ("Internet Archive (FLAC / Lossless)", "archive"),
+        ):
+            act = src_sub.addAction(lbl)
+            act.setCheckable(True)
+            act.setChecked(self._active_src == key)
+            act.triggered.connect(lambda _=False, k=key: self._set_search_source(k))
+
+        fmt_sub = menu.addMenu("Download Quality Format")
+        for lbl, key, _ext, _q in DL_FORMATS:
+            act = fmt_sub.addAction(lbl)
+            act.setCheckable(True)
+            act.setChecked(self._dl_fmt == key)
+            act.triggered.connect(lambda _=False, k=key: self._set_dl_format(k))
+
+        menu.addSeparator()
+        for lbl, key in (
+            ("View: All Results", "all"),
+            ("View: Songs Only", "songs"),
+            ("View: Artists Only", "artists"),
+            ("View: Albums Only", "albums"),
+            ("View: Offline Library", "offline"),
+        ):
+            act = menu.addAction(lbl)
+            act.setCheckable(True)
+            act.setChecked((self.search_filter_chips.current or "all") == key)
+            act.triggered.connect(lambda _=False, k=key: self._jump_search_filter(k))
+        menu.exec(self.btn_search_opts.mapToGlobal(QPoint(max(0, self.btn_search_opts.width() - 180), self.btn_search_opts.height() + 6)))
+
+    def _set_search_source(self, src: str):
+        self._active_src = src or "all"
+        self._refresh_search_opts_label()
+        if self.search_edit.text().strip():
+            self.run_search()
+
+    def _set_dl_format(self, fmt: str):
+        self.sync_dl_format(fmt)
+        SETTINGS["dl_format"] = self._dl_fmt
         save_settings()
 
+    def _jump_search_filter(self, key: str):
+        self.search_filter_chips.select(key, emit=False)
+        if not self._search_mode and self.search_edit.text().strip():
+            self.run_search()
+        else:
+            self.refresh_organized_view()
+
+    def sync_dl_format(self, fmt: str):
+        self._dl_fmt = fmt or SETTINGS.get("dl_format", "mp3_320")
+        self._refresh_search_opts_label()
+
     def current_format(self) -> str:
-        return self.fmt_combo.currentData() or SETTINGS.get("dl_format", "mp3_320")
+        return self._dl_fmt or SETTINGS.get("dl_format", "mp3_320")
+
+    def current_format_label(self) -> str:
+        cur = self.current_format()
+        for lbl, key, _ext, _q in DL_FORMATS:
+            if key == cur:
+                return lbl
+        return "MP3 320 kbps"
+
+    def _on_search_text_changed(self, text: str):
+        has_txt = bool((text or "").strip())
+        self.btn_search_clear.setVisible(has_txt or self._search_mode)
+        if not has_txt and self._search_mode:
+            self.exit_search_mode()
+
+    def enter_search_mode(self):
+        self._search_mode = True
+        self.browse_wrap.hide()
+        self.search_results_wrap.show()
+        self.btn_search_clear.show()
+
+    def exit_search_mode(self):
+        self._search_mode = False
+        self.search_edit.blockSignals(True)
+        self.search_edit.clear()
+        self.search_edit.blockSignals(False)
+        self.btn_search_clear.hide()
+        self.search_results_wrap.hide()
+        self.browse_wrap.show()
+        self.verticalScrollBar().setValue(0)
 
     def quick_search(self, topic: str):
         self.search_edit.setText(topic)
@@ -10135,9 +11108,150 @@ class HomePage(SmoothWheelMixin, QScrollArea):
     def run_search(self):
         q = self.search_edit.text().strip()
         if not q:
+            self.exit_search_mode()
             return
-        src = self.src_chips.current or "all"
-        self.win.navigate("search", {"q": q, "source": src})
+        self.win.open_search({"q": q, "source": self._active_src})
+
+    def reset(self, q: str):
+        q = (q or "").strip()
+        self.search_title.setText(f"Results for “{q}”" if q else "Search")
+        if q and self.search_edit.text() != q:
+            self.search_edit.blockSignals(True)
+            self.search_edit.setText(q)
+            self.search_edit.blockSignals(False)
+        self._all_online = []
+        self._all_offline = []
+        self._artists_list = []
+        self._albums_list = []
+        self.grid_artists.clear()
+        self.grid_albums.clear()
+        self.top_card.set_song(None)
+        self.offline_table.set_songs([])
+        self.table.set_songs([])
+        self.count_pill.hide()
+        for w in (
+            self.lbl_top, self.top_card,
+            self.lbl_search_artists, self.grid_artists,
+            self.lbl_search_albums, self.grid_albums,
+            self.lbl_search_songs, self.table,
+            self.lbl_offline, self.offline_table,
+        ):
+            w.hide()
+
+    def set_offline_songs(self, songs):
+        self._all_offline = list(songs or [])
+        self.refresh_organized_view()
+
+    def set_online_songs(self, songs, label: str = "Songs — Official & Streaming"):
+        self._all_online = list(songs or [])
+        self.lbl_search_songs.setText(label)
+        self.refresh_organized_view()
+
+    def set_collections(self, artists: list = None, albums: list = None):
+        if artists is not None:
+            merged_art = list(artists)
+            seen = {re.sub(r"[^a-z0-9]+", "", (a.get("name") or "").lower()) for a in merged_art}
+            for old in self._artists_list:
+                nk = re.sub(r"[^a-z0-9]+", "", (old.get("name") or "").lower())
+                if nk and nk not in seen:
+                    seen.add(nk)
+                    merged_art.append(old)
+            self._artists_list = merged_art
+            self.grid_artists.set_entries(self._artists_list, "artist")
+        if albums is not None:
+            merged_alb = list(albums)
+            seen_a = {re.sub(r"[^a-z0-9]+", "", (a.get("name") or "").lower()) for a in merged_alb}
+            for old in self._albums_list:
+                nk = re.sub(r"[^a-z0-9]+", "", (old.get("name") or "").lower())
+                if nk and nk not in seen_a:
+                    seen_a.add(nk)
+                    merged_alb.append(old)
+            self._albums_list = merged_alb
+            self.grid_albums.set_entries(self._albums_list, "album")
+        self.refresh_organized_view()
+
+    def refresh_organized_view(self):
+        f = self.search_filter_chips.current or "all"
+        onl = list(self._all_online)
+        off = list(self._all_offline)
+
+        show_artists = False
+        show_albums = False
+        if f == "official":
+            show_onl = [s for s in onl if s.get("is_official")]
+            show_off = []
+        elif f == "songs":
+            show_onl = onl
+            show_off = []
+        elif f == "artists":
+            show_onl = []
+            show_off = []
+            show_artists = True
+        elif f == "albums":
+            show_onl = []
+            show_off = []
+            show_albums = True
+        elif f == "collections":
+            show_onl = []
+            show_off = []
+            show_artists = True
+            show_albums = True
+        elif f == "offline":
+            show_onl = []
+            show_off = off
+        else:
+            show_onl = onl
+            show_off = off
+            show_artists = True
+            show_albums = True
+
+        top_song = None
+        if f in ("all", "official", "songs"):
+            if show_onl:
+                top_song = show_onl[0]
+            elif show_off:
+                top_song = show_off[0]
+        elif f == "offline" and show_off:
+            top_song = show_off[0]
+
+        if top_song is not None:
+            self.top_card.set_song(top_song)
+            self.lbl_top.show()
+            self.top_card.show()
+        else:
+            self.top_card.set_song(None)
+            self.lbl_top.hide()
+            self.top_card.hide()
+
+        self.table.set_songs(show_onl, self.win.request_cover)
+        self.lbl_search_songs.setVisible(bool(show_onl))
+        self.table.setVisible(bool(show_onl))
+
+        self.offline_table.set_songs(show_off, self.win.request_cover)
+        self.lbl_offline.setVisible(bool(show_off))
+        self.offline_table.setVisible(bool(show_off))
+
+        has_art = show_artists and self.grid_artists.count() > 0
+        has_alb = show_albums and self.grid_albums.count() > 0
+        self.lbl_search_artists.setVisible(has_art)
+        self.grid_artists.setVisible(has_art)
+        self.lbl_search_albums.setVisible(has_alb)
+        self.grid_albums.setVisible(has_alb)
+
+        tot = len(onl) + len(off)
+        col_cnt = self.grid_artists.count() + self.grid_albums.count()
+        if tot > 0 or col_cnt > 0:
+            parts = []
+            if tot > 0:
+                parts.append(f"{tot} track{'s' if tot != 1 else ''}")
+            if self.grid_artists.count() > 0:
+                parts.append(f"{self.grid_artists.count()} artist{'s' if self.grid_artists.count() != 1 else ''}")
+            if self.grid_albums.count() > 0:
+                parts.append(f"{self.grid_albums.count()} album{'s' if self.grid_albums.count() != 1 else ''}")
+            self.count_pill.setText(" · ".join(parts))
+            self.count_pill.show()
+        else:
+            self.count_pill.hide()
 
     def _on_results(self, tok: int, ok: bool, res: list, err: str):
         if tok != self._token:
@@ -10146,18 +11260,18 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         self._pending_autoplay = False
         if not ok:
             self.songs = []
-            self.table.set_songs([])
+            self.home_table.set_songs([])
             self.status.setText(err or "Search failed.")
             return
         self.songs = list(res or [])
-        self.table.set_songs(self.songs)
-        self.table.setMinimumHeight(max(320, min(560, len(self.songs) * 50 + 44)))
+        self.home_table.set_songs(self.songs)
+        self.home_table.setMinimumHeight(max(320, min(560, len(self.songs) * 50 + 44)))
         self.status.setText(f"{len(self.songs)} tracks ready | Double-click to play or right-click to download." if self.songs else "No tracks found.")
         if autoplay and self.songs:
             self.play_row(0)
 
     def _selected_row(self) -> int:
-        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+        rows = sorted({i.row() for i in self.home_table.selectedIndexes()})
         if rows:
             return rows[0]
         return 0 if self.songs else -1
@@ -10177,7 +11291,7 @@ class HomePage(SmoothWheelMixin, QScrollArea):
             return
         tr = self.songs[row]
         self.win.play_songs(self.songs, row)
-        self.table.mark_playing(tr.get("id"))
+        self.home_table.mark_playing(tr.get("id"))
 
     def download_track(self, tr: dict):
         if not tr or not (tr.get("url") or tr.get("direct_url")):
@@ -10204,45 +11318,55 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         menu.addAction("＋  Add to queue", lambda: self.win.add_to_queue(list(songs)))
         if s.get("url") or s.get("direct_url"):
             menu.addSeparator()
-            fmt_lbl = self.fmt_combo.currentText()
-            menu.addAction(f"⬇  Download ({fmt_lbl})", lambda: self.download_track(s))
+            menu.addAction(f"⬇  Download ({self.current_format_label()})", lambda: self.download_track(s))
         menu.exec(global_pos)
 
     def restyle(self):
         self.filter_chips.restyle()
-        self.src_chips.restyle()
+        self.search_filter_chips.restyle()
+        self.home_table.restyle()
         self.table.restyle()
+        self.offline_table.restyle()
+        self.top_card.update()
+        self.hero_banner.restyle()
         dark = bool(SETTINGS.get("dark", True))
-        if hasattr(self.toolbar_card, "restyle"):
-            self.toolbar_card.restyle()
-        if hasattr(self.fmt_combo, "restyle"):
-            self.fmt_combo.restyle()
-        sb_bg = "rgba(255, 255, 255, 0.08)" if dark else "rgba(255, 255, 255, 0.72)"
-        sb_bd = "rgba(255, 255, 255, 0.20)" if dark else "rgba(20, 28, 48, 0.18)"
+        if hasattr(self, "search_icon"):
+            self.search_icon.is_dark = dark
+            self.search_icon.update()
+        if hasattr(self.toolbar_card, "update"):
+            self.toolbar_card.update()
         sb_fg = "#f8fafc" if dark else "#111622"
         self.search_edit.setStyleSheet(
-            f"QLineEdit {{ background: {sb_bg}; border: 1.3px solid {sb_bd}; border-radius: 18px; "
-            f"padding: 6px 16px; color: {sb_fg}; font-size: 9.8pt; font-weight: 800; }} "
-            f"QLineEdit:focus {{ border: 1.6px solid {accent_rgba(0.85)}; background: {'rgba(255,255,255,0.14)' if dark else 'rgba(255,255,255,0.92)'}; }}"
+            f"QLineEdit {{ background: transparent; border: none; border-radius: 0px; "
+            f"padding: 4px 4px; color: {sb_fg}; font-size: 10pt; font-weight: 800; }} "
+            f"QLineEdit:focus {{ background: transparent; border: none; }}"
         )
-        for btn in (self.btn_hero_play, getattr(self, "btn_hero_update", None), getattr(self, "btn_hero_ai", None), getattr(self, "btn_hero_alexa", None), self.btn_hero_server, self.btn_search, self.btn_play_sel, self.btn_dl_sel):
+        bg = "rgba(255, 255, 255, 0.12)" if dark else "rgba(246, 249, 255, 0.74)"
+        bd = "rgba(255, 255, 255, 0.28)" if dark else "rgba(20, 28, 48, 0.20)"
+        fg = "rgba(235, 240, 252, 0.92)" if dark else "#111622"
+        self.count_pill.setStyleSheet(
+            f"font-size: 8.5pt; font-weight: 800; color: {fg}; background: {bg}; border: 1.4px solid {bd}; border-radius: 14px; padding: 4px 13px;"
+        )
+        for btn in (self.btn_hero_status, getattr(self, "btn_hero_update", None),
+                    self.btn_search_clear, self.btn_search_opts, self.btn_search_back,
+                    self.btn_play_sel, self.btn_dl_sel):
             if btn is not None:
                 btn.update()
         self.update_account_pill(getattr(self.win, "auth_user", None))
 
     def update_account_pill(self, user: dict | None):
+        has_srv = bool(getattr(self.win, "client", None))
         if user and user.get("username"):
-            name = user.get("display_name") or user["username"]
-            short = (name[:16] + "…") if len(name) > 17 else name
-            self.btn_hero_account.setText(short)
-            self.btn_hero_account.setToolTip(f"Signed in as @{user['username']} — Open Account & Settings")
-            if hasattr(self.btn_hero_account, "set_variant"):
-                self.btn_hero_account.set_variant("emerald")
+            name = (user.get("display_name") or user["username"]).strip()
+            short = (name[:14] + "…") if len(name) > 15 else name
+            self.btn_hero_status.setText(f"• {short} · Ready")
+            self.btn_hero_status.set_variant("emerald")
+        elif has_srv:
+            self.btn_hero_status.setText("• Cloud Server · Connected")
+            self.btn_hero_status.set_variant("emerald")
         else:
-            self.btn_hero_account.setText("Sign In")
-            self.btn_hero_account.setToolTip("Sign in or create an OxygenCloud account")
-            if hasattr(self.btn_hero_account, "set_variant"):
-                self.btn_hero_account.set_variant("glass")
+            self.btn_hero_status.setText("• Spatial Library · Ready")
+            self.btn_hero_status.set_variant("glass")
 
 
 
@@ -11407,84 +12531,17 @@ class DetailOrbButton(QAbstractButton):
             p.drawLine(QPointF(cx + 5.8, cy + 0.8), QPointF(cx + 6.5, cy + 4.0))
 
 
-class DetailPage(QWidget):
-    """Album / playlist (track table) or artist (album grid) with curved Liquid Glass hero header."""
-    play_clicked = pyqtSignal()
-    shuffle_clicked = pyqtSignal()
-    queue_clicked = pyqtSignal()
-
-    def __init__(self, win):
-        super().__init__()
-        self.win = win
-        self.songs = []
-        self.circle = False
+class DetailBannerHost(QWidget):
+    """Paints curved Liquid Glass tinted hero banner behind DetailPage header."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
         self.tint = None
-        v = QVBoxLayout(self)
-        v.setContentsMargins(28, 16, 28, 8)
-        v.setSpacing(14)
-        head = QHBoxLayout()
-        head.setContentsMargins(14, 10, 14, 10)
-        head.setSpacing(22)
-        self.cover = QLabel()
-        self.cover.setFixedSize(168, 168)
-        head.addWidget(self.cover, 0, Qt.AlignmentFlag.AlignTop)
-        info = QVBoxLayout()
-        info.setSpacing(4)
-        self.kind_lbl = QLabel("")
-        self.title_lbl = QLabel("")
-        self.title_lbl.setWordWrap(True)
-        self.title_lbl.setStyleSheet("font-size: 30pt; font-weight: 900; letter-spacing: -0.7px; background: transparent;")
-        self.sub_lbl = QLabel("")
-        self.sub_lbl.setStyleSheet("font-size: 10pt; font-weight: 800; background: transparent;")
-        btns = QHBoxLayout()
-        btns.setSpacing(10)
-        self.btn_play = DetailOrbButton("play", 52, "Play")
-        self.btn_shuffle = DetailOrbButton("shuffle", 42, "Shuffle play")
-        self.btn_queue = DetailOrbButton("plus", 42, "Add to queue")
-        for b in (self.btn_play, self.btn_shuffle, self.btn_queue):
-            btns.addWidget(b, 0, Qt.AlignmentFlag.AlignVCenter)
-        btns.addStretch(1)
-        self.btn_play.clicked.connect(self.play_clicked.emit)
-        self.btn_shuffle.clicked.connect(self.shuffle_clicked.emit)
-        self.btn_queue.clicked.connect(self.queue_clicked.emit)
-        info.addStretch(1)
-        info.addWidget(self.kind_lbl)
-        info.addWidget(self.title_lbl)
-        info.addWidget(self.sub_lbl)
-        info.addSpacing(8)
-        info.addLayout(btns)
-        info.addStretch(1)
-        head.addLayout(info, 1)
-        v.addLayout(head)
-        self.status = QLabel("")
-        v.addWidget(self.status)
-        self.table = TrackTable()
-        self.grid = MediaGrid(win.request_cover)
-        v.addWidget(self.table, 1)
-        v.addWidget(self.grid, 1)
-        self.restyle()
-
-    def restyle(self):
-        dark = bool(SETTINGS.get("dark", True))
-        self.kind_lbl.setStyleSheet(
-            f"color: {(accent_light() if dark else accent()).name()}; font-size: 8.6pt; font-weight: 900; letter-spacing: 1.2px; background: transparent;"
-        )
-        sub_c = "rgba(218, 226, 244, 0.86)" if dark else "rgba(38, 46, 66, 0.88)"
-        self.sub_lbl.setStyleSheet(f"color: {sub_c}; font-size: 10pt; font-weight: 800; background: transparent;")
-        self.status.setStyleSheet(f"color: {sub_c}; font-size: 9.5pt; font-weight: 800; background: transparent;")
-        for b in (self.btn_play, self.btn_shuffle, self.btn_queue):
-            b.update()
-        self.update()
-
-    def set_tint(self, color):
-        self.tint = color
-        self.update()
 
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         dark = bool(SETTINGS.get("dark", True))
-        banner = QRectF(18.0, 4.0, max(60.0, float(self.width()) - 36.0), 204.0)
+        banner = QRectF(2.0, 2.0, max(60.0, float(self.width()) - 4.0), max(160.0, float(self.height()) - 4.0))
         rad = 26.0
         path = QPainterPath()
         path.addRoundedRect(banner, rad, rad)
@@ -11513,16 +12570,118 @@ class DetailPage(QWidget):
             tint=QColor(self.tint) if (self.tint is not None and SETTINGS.get("dynamic_color", True)) else None,
         )
 
+
+class DetailPage(SmoothWheelMixin, QScrollArea):
+    """Album / playlist (track table) or artist (top songs + album grid) with curved Liquid Glass hero header."""
+    play_clicked = pyqtSignal()
+    shuffle_clicked = pyqtSignal()
+    queue_clicked = pyqtSignal()
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.songs = []
+        self.circle = False
+        self.tint = None
+        self.entry = {}
+        self.kind = "album"
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setStyleSheet(SCROLL_QSS)
+
+        inner = QWidget()
+        v = QVBoxLayout(inner)
+        v.setContentsMargins(24, 10, 24, 24)
+        v.setSpacing(14)
+
+        self.banner_host = DetailBannerHost()
+        self.banner_host.setMinimumHeight(204)
+        self.banner_host.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        head = QHBoxLayout(self.banner_host)
+        head.setContentsMargins(18, 16, 18, 16)
+        head.setSpacing(22)
+        self.cover = QLabel()
+        self.cover.setFixedSize(168, 168)
+        head.addWidget(self.cover, 0, Qt.AlignmentFlag.AlignVCenter)
+        info = QVBoxLayout()
+        info.setSpacing(4)
+        self.kind_lbl = QLabel("")
+        self.title_lbl = QLabel("")
+        self.title_lbl.setWordWrap(True)
+        self.title_lbl.setStyleSheet("font-size: 26pt; font-weight: 900; letter-spacing: -0.6px; background: transparent;")
+        self.sub_lbl = QLabel("")
+        self.sub_lbl.setStyleSheet("font-size: 10pt; font-weight: 800; background: transparent;")
+        btns = QHBoxLayout()
+        btns.setSpacing(10)
+        self.btn_play = DetailOrbButton("play", 52, "Play")
+        self.btn_shuffle = DetailOrbButton("shuffle", 42, "Shuffle play")
+        self.btn_queue = DetailOrbButton("plus", 42, "Add to queue")
+        for b in (self.btn_play, self.btn_shuffle, self.btn_queue):
+            btns.addWidget(b, 0, Qt.AlignmentFlag.AlignVCenter)
+        btns.addStretch(1)
+        self.btn_play.clicked.connect(self.play_clicked.emit)
+        self.btn_shuffle.clicked.connect(self.shuffle_clicked.emit)
+        self.btn_queue.clicked.connect(self.queue_clicked.emit)
+        info.addStretch(1)
+        info.addWidget(self.kind_lbl)
+        info.addWidget(self.title_lbl)
+        info.addWidget(self.sub_lbl)
+        info.addSpacing(8)
+        info.addLayout(btns)
+        info.addStretch(1)
+        head.addLayout(info, 1)
+        v.addWidget(self.banner_host)
+
+        self.status = QLabel("")
+        v.addWidget(self.status)
+
+        self.lbl_songs = section_label("Top Songs")
+        self.lbl_songs.hide()
+        v.addWidget(self.lbl_songs)
+        self.table = TrackTable(autosize=True)
+        v.addWidget(self.table)
+
+        self.lbl_albums = section_label("Albums & Singles")
+        self.lbl_albums.hide()
+        v.addWidget(self.lbl_albums)
+        self.grid = MediaGrid(win.request_cover, strip=True, card=162)
+        v.addWidget(self.grid)
+
+        v.addStretch(1)
+        self.setWidget(inner)
+        self.restyle()
+
+    def restyle(self):
+        dark = bool(SETTINGS.get("dark", True))
+        self.kind_lbl.setStyleSheet(
+            f"color: {(accent_light() if dark else accent()).name()}; font-size: 8.6pt; font-weight: 900; letter-spacing: 1.2px; background: transparent;"
+        )
+        sub_c = "rgba(218, 226, 244, 0.86)" if dark else "rgba(38, 46, 66, 0.88)"
+        self.sub_lbl.setStyleSheet(f"color: {sub_c}; font-size: 10pt; font-weight: 800; background: transparent;")
+        self.status.setStyleSheet(f"color: {sub_c}; font-size: 9.5pt; font-weight: 800; background: transparent;")
+        self.table.restyle()
+        for b in (self.btn_play, self.btn_shuffle, self.btn_queue):
+            b.update()
+        self.banner_host.update()
+        self.update()
+
+    def set_tint(self, color):
+        self.tint = color
+        self.banner_host.tint = color
+        self.banner_host.update()
+
     def set_cover(self, pm):
         self.cover.setPixmap(rounded_pixmap(pm, 168, 22.0, circle=self.circle))
 
     def begin(self, kind: str, entry: dict):
-        """Show the header from what we already know while the tracks load."""
+        """Show the header from what we already know while the tracks/albums load."""
         self.songs = []
-        is_server_artist = (kind == "artist")
+        is_artist = (kind == "artist")
         self.circle = kind in ("artist", "artist_songs", "singer")
         self.tint = None
-        self.update()
+        self.banner_host.tint = None
+        self.banner_host.update()
         kind_lbl_map = {"liked": "PLAYLIST", "artist_songs": "ARTIST", "singer": "SINGER", "search": "SEARCH", "songs": "LIBRARY"}
         self.kind_lbl.setText(kind_lbl_map.get(kind, kind.upper()))
         self.title_lbl.setText(entry.get("name") or "")
@@ -11530,27 +12689,53 @@ class DetailPage(QWidget):
         self.set_cover(None)
         self.table.set_songs([])
         self.grid.clear()
-        self.table.setVisible(not is_server_artist)
-        self.grid.setVisible(is_server_artist)
+        self.lbl_songs.hide()
+        self.lbl_albums.hide()
+        self.table.setVisible(not is_artist)
+        self.grid.setVisible(is_artist)
         self.btn_queue.setVisible(True)
         self.status.setText("Loading…")
+        self.verticalScrollBar().setValue(0)
+
+    def _set_detail_title(self, text: str):
+        t = str(text or "")
+        pt = 20.0 if len(t) > 34 else (23.0 if len(t) > 22 else 26.0)
+        self.title_lbl.setStyleSheet(f"font-size: {pt}pt; font-weight: 900; letter-spacing: -0.5px; background: transparent;")
+        self.title_lbl.setText(t)
 
     def show_songs(self, kind: str, entry: dict, songs):
         self.songs = list(songs)
         mins = sum(s.get("duration", 0) for s in self.songs) // 60
         bits = [entry.get("artist") or "", str(entry["year"]) if entry.get("year") else "",
                 f"{len(self.songs)} songs", f"{mins} min" if mins else ""]
-        self.title_lbl.setText(entry.get("name") or self.title_lbl.text())
+        self._set_detail_title(entry.get("name") or self.title_lbl.text())
         self.sub_lbl.setText("  •  ".join(b for b in bits if b))
+        self.lbl_songs.hide()
+        self.lbl_albums.hide()
+        self.grid.hide()
         self.table.set_songs(self.songs)
+        self.table.show()
         self.status.setText("" if self.songs else "This list is empty.")
 
-    def show_artist(self, entry: dict, albums):
-        self.title_lbl.setText(entry.get("name") or self.title_lbl.text())
-        self.sub_lbl.setText(f"{len(albums)} album{'s' if len(albums) != 1 else ''}")
+    def show_artist(self, entry: dict, albums, songs: list = None):
+        self._set_detail_title(entry.get("name") or self.title_lbl.text())
+        albs = list(albums or [])
+        sngs = list(songs or [])
+        self.songs = sngs
+        bits = []
+        if sngs:
+            bits.append(f"{len(sngs)} top song{'s' if len(sngs) != 1 else ''}")
+        if albs:
+            bits.append(f"{len(albs)} album{'s' if len(albs) != 1 else ''}")
+        self.sub_lbl.setText("  •  ".join(bits) if bits else "Artist")
+        self.table.set_songs(sngs)
+        self.lbl_songs.setVisible(bool(sngs))
+        self.table.setVisible(bool(sngs))
         self.grid.clear()
-        self.grid.add_entries(albums, "album")
-        self.status.setText("" if albums else "No albums found.")
+        self.grid.add_entries(albs, "album")
+        self.lbl_albums.setVisible(bool(albs))
+        self.grid.setVisible(bool(albs))
+        self.status.setText("" if (albs or sngs) else "No albums or songs found for this artist.")
 
 
 class ConnectPrompt(QWidget):
@@ -12561,7 +13746,21 @@ class LibraryDelegate(QStyledItemDelegate):
         elif isinstance(pm, QPixmap) and not pm.isNull():
             painter.drawPixmap(cover.toRect(), pm)
         else:
-            paint_cover_placeholder(painter, cover)
+            if kind == "artist":
+                nm = str(entry.get("name") or "?").strip()
+                ini = "".join(w[0].upper() for w in nm.split()[:2] if w)[:2] or "♪"
+                mg = QLinearGradient(cover.topLeft(), cover.bottomRight())
+                mg.setColorAt(0.0, accent(185))
+                mg.setColorAt(1.0, QColor(24, 28, 42, 235) if dark else QColor(145, 162, 198, 220))
+                painter.fillRect(cover, QBrush(mg))
+                mf = QFont(FONT_FAMILY)
+                mf.setPointSizeF(min(15.0, max(10.0, cover.width() * 0.32)))
+                mf.setWeight(QFont.Weight.Black)
+                painter.setFont(mf)
+                painter.setPen(QColor(255, 255, 255, 238))
+                painter.drawText(cover, Qt.AlignmentFlag.AlignCenter, ini)
+            else:
+                paint_cover_placeholder(painter, cover)
         if t > 0.01:
             painter.fillRect(cover, QColor(0, 0, 0, int(120 * t)))
         painter.setClipping(False)
@@ -13711,6 +14910,8 @@ class LyricsPanel(QWidget):
         self._block_rects = []    # [(QRectF, int_ms_or_-1, text), ...]
         self._total_h = 0.0
         self._last_w = 0
+        self._queue_open = False
+        self._last_scale = 1.0
         self._stage_ref = None
         self._line_focus = {}
         self._enter_t = 1.0
@@ -13802,10 +15003,26 @@ class LyricsPanel(QWidget):
         self._last_sync_mono = time.monotonic()
         self._evaluate_active(self._last_pos_ms - int(self.offset_ms))
 
+    def set_queue_open(self, opened: bool):
+        self._queue_open = bool(opened)
+        self._relayout_blocks()
+        self._center_active(immediate=True)
+        self.update()
+
+    def _font_scale(self) -> float:
+        w = max(160, self.width())
+        # Scale lyrics generously larger when queue drawer is closed / spacious panel
+        w_scale = 1.0 + max(0.0, min(0.36, (w - 400.0) / 560.0))
+        if self._queue_open:
+            w_scale = min(w_scale, 1.06)
+        return max(1.0, min(1.36, w_scale))
+
     def _relayout_blocks(self):
         w = max(160, self.width() - 32)
         inner_w = max(120, int(w - 44))
         self._last_w = self.width()
+        scale = self._font_scale()
+        self._last_scale = scale
         lines = self.synced if self.synced else [(-1, t) for t in self.plain_lines]
         self._block_rects = []
         if not lines:
@@ -13813,18 +15030,19 @@ class LyricsPanel(QWidget):
             return
         # Measure at maximum active font size + letter spacing so 2+ line lyrics and Indic vowel marks never clip
         f = QFont(FONT_FAMILY)
-        f.setPointSizeF(19.6)
+        f.setPointSizeF(19.6 * scale)
         f.setWeight(QFont.Weight.Black)
         f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, -0.3)
         fm = QFontMetrics(f)
         y = 0.0
+        line_gap = 16.0 * (0.65 + 0.35 * scale)
         flags = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap | Qt.TextFlag.TextIncludeTrailingSpaces
         for ts, txt in lines:
             br = fm.boundingRect(QRect(0, 0, inner_w, 4000), flags, txt)
-            bh = max(38.0, float(br.height()) + 14.0)
+            bh = max(38.0 * scale, float(br.height()) + 14.0 * scale)
             self._block_rects.append((QRectF(26.0, y, float(w) - 18.0, bh), ts, txt))
-            y += bh + 16.0
-        self._total_h = max(0.0, y - 16.0)
+            y += bh + line_gap
+        self._total_h = max(0.0, y - line_gap)
 
     def _center_active(self, immediate: bool = False):
         if not self._block_rects:
@@ -14150,6 +15368,7 @@ class LyricsPanel(QWidget):
         et = min(1.0, max(0.0, float(getattr(self, "_enter_t", 1.0))))
         e_ease = 1.0 - (1.0 - et) ** 3
         slide_dy = (1.0 - e_ease) * 24.0
+        scale = self._font_scale()
         base_f = QFont(FONT_FAMILY)
         center_focus = h * 0.44
         for i, (rect, ts, txt) in enumerate(self._block_rects):
@@ -14171,21 +15390,21 @@ class LyricsPanel(QWidget):
             focus_t = float(self._line_focus.get(i, 1.0 if is_active else 0.0))
             if focus_t > 0.02 or is_active:
                 base_alpha = int(165 + (255 - 165) * max(focus_t, 1.0 if is_active else 0.0))
-                pt_sz = 16.4 + 3.2 * max(focus_t, 0.85 if is_active else 0.0)
+                pt_sz = (16.4 + 3.2 * max(focus_t, 0.85 if is_active else 0.0)) * scale
                 wt = QFont.Weight.Black if focus_t > 0.35 or is_active else QFont.Weight.Bold
             elif not self.synced:
                 dist = abs(cy - center_focus) / max(1.0, h * 0.5)
                 base_alpha = int(max(125, 232 - 86 * min(1.0, dist)))
-                pt_sz = 16.0
+                pt_sz = 16.0 * scale
                 wt = QFont.Weight.Bold
             elif is_hover:
                 base_alpha = 232
-                pt_sz = 16.8
+                pt_sz = 16.8 * scale
                 wt = QFont.Weight.Bold
             else:
                 dist_idx = abs(i - self.active_idx) if self.active_idx >= 0 else 4
                 base_alpha = max(72, (132 if i > self.active_idx else 108) - min(34, dist_idx * 8))
-                pt_sz = 15.8
+                pt_sz = 15.8 * scale
                 wt = QFont.Weight.DemiBold
 
             alpha = int(max(14, min(255, base_alpha * edge_fade * e_ease)))
@@ -14602,7 +15821,7 @@ class AlexaSetupDialog(LiquidGlassDialog):
             self.out_box.setPlainText(f"Simulation error: {e}")
 
 
-NAV_ITEMS = [("Home", "home"), ("Search", "search"), ("Now Playing", "now")]
+NAV_ITEMS = [("Home", "home"), ("Now Playing", "now")]
 
 # -------------------------------------------------------------------------
 # OXYGENMUSIC MAIN WINDOW
@@ -14703,7 +15922,7 @@ class OxygenMusic(QMainWindow):
         self.fullscreen_shortcut = QShortcut(QKeySequence("F11"), self)
         self.fullscreen_shortcut.activated.connect(self.toggle_fullscreen)
         self.quick_search_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
-        self.quick_search_shortcut.activated.connect(self.toggle_now_search)
+        self.quick_search_shortcut.activated.connect(self._shortcut_search)
         self.assistant_shortcut = QShortcut(QKeySequence("Ctrl+Space"), self)
         self.assistant_shortcut.activated.connect(self.open_assistant_dialog)
         self.escape_fullscreen_shortcut = QShortcut(QKeySequence("Escape"), self)
@@ -14906,27 +16125,27 @@ class OxygenMusic(QMainWindow):
         self.attached_search.search_input.returnPressed.connect(self.start_online_search)
         self.attached_search.results_list.itemDoubleClicked.connect(self.stream_selected_online_track)
 
-        # Centered Now Playing frosted canvas: 2-column Cover/Playbar & Synced Lyrics + Bottom-Right Control Dock
+        # Centered Now Playing frosted canvas: transparent Top-Left Utility Bar + 2-column Cover/Playbar & Large Lyrics
         self.np_card = NowPlayingGlassCard(is_dark=self.is_dark_mode, parent=overlay_container)
         npc_shell = QVBoxLayout(self.np_card)
-        npc_shell.setContentsMargins(24, 16, 24, 24)
-        npc_shell.setSpacing(6)
+        npc_shell.setContentsMargins(20, 14, 22, 16)
+        npc_shell.setSpacing(4)
 
-        self.np_sync_pill = LiquidGlassButton("Sync", variant="pill", compact=True, parent=self.np_card)
+        self.np_sync_pill = LiquidGlassButton("Sync", variant="pill", compact=True, subtle=True, parent=self.np_card)
         self.np_sync_pill.clicked.connect(self.open_lyrics_sync_menu)
-        self.np_source_pill = LiquidGlassButton("Source ▾", variant="pill", compact=True, parent=self.np_card)
+        self.np_source_pill = LiquidGlassButton("Source ▾", variant="pill", compact=True, subtle=True, parent=self.np_card)
         self.np_source_pill.clicked.connect(self.open_lyrics_menu)
-        self.np_vibe_pill = LiquidGlassButton("✨ Vibe ▾", variant="pill", compact=True, parent=self.np_card)
+        self.np_vibe_pill = LiquidGlassButton("✨ Vibe ▾", variant="pill", compact=True, subtle=True, parent=self.np_card)
         self.np_vibe_pill.clicked.connect(self.open_vibe_menu)
         self.np_vibe_pill.hide()
-        self.np_ai_pill = LiquidGlassButton("⚡ AI Enhance ▾", variant="pill", compact=True, parent=self.np_card)
+        self.np_ai_pill = LiquidGlassButton("⚡ AI Enhance ▾", variant="pill", compact=True, subtle=True, parent=self.np_card)
         self.np_ai_pill.clicked.connect(self.open_ai_enhance_menu)
         self.np_ai_pill.hide()
-        self.np_assistant_pill = LiquidGlassButton("🎙 Ask AI", variant="pill", compact=True, parent=self.np_card)
+        self.np_assistant_pill = LiquidGlassButton("🎙 Ask AI", variant="pill", compact=True, subtle=True, parent=self.np_card)
         self.np_assistant_pill.clicked.connect(self.open_assistant_dialog)
         self.np_assistant_pill.hide()
 
-        self.np_util_pill = LiquidGlassCapsuleFrame(radius=16.0)
+        self.np_util_pill = LiquidGlassCapsuleFrame(radius=16.0, veil=0.20)
         self.np_util_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         np_util_row = QHBoxLayout(self.np_util_pill)
         np_util_row.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
@@ -14952,19 +16171,32 @@ class OxygenMusic(QMainWindow):
         np_util_row.addWidget(self.np_btn_queue)
         np_util_row.addWidget(self.np_btn_more)
 
+        # Ultra-transparent Top-Left Floating Utility Bar (clear of lyrics & aurora visualizer)
+        np_top_row = QHBoxLayout()
+        np_top_row.setContentsMargins(0, 0, 0, 2)
+        np_top_row.setSpacing(6)
+        np_top_row.addWidget(self.np_util_pill)
+        np_top_row.addWidget(self.np_sync_pill)
+        np_top_row.addWidget(self.np_source_pill)
+        np_top_row.addWidget(self.np_vibe_pill)
+        np_top_row.addWidget(self.np_ai_pill)
+        np_top_row.addWidget(self.np_assistant_pill)
+        np_top_row.addStretch(1)
+        npc_shell.addLayout(np_top_row)
+
         npc_main = QHBoxLayout()
-        npc_main.setContentsMargins(0, 0, 0, 0)
-        npc_main.setSpacing(20)
+        npc_main.setContentsMargins(4, 0, 0, 0)
+        npc_main.setSpacing(22)
         npc_shell.addLayout(npc_main, 1)
 
         self.np_left_col = QWidget()
-        self.np_left_col.setMaximumWidth(375)
+        self.np_left_col.setMaximumWidth(500)
         npc_l = QVBoxLayout(self.np_left_col)
-        npc_l.setContentsMargins(0, 2, 0, 2)
-        npc_l.setSpacing(12)
+        npc_l.setContentsMargins(0, 0, 0, 2)
+        npc_l.setSpacing(10)
         npc_l.addStretch(1)
 
-        self._np_cover_size = 230
+        self._np_cover_size = 280
         self.np_cover_label = QLabel()
         self.np_cover_label.setFixedSize(self._np_cover_size, self._np_cover_size)
         self.np_cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -15057,15 +16289,15 @@ class OxygenMusic(QMainWindow):
         nppb_l.addLayout(np_ctrl_row)
 
         npc_l.addWidget(self.np_playbar)
-        npc_l.addSpacing(18)
+        npc_l.addSpacing(12)
         npc_l.addStretch(1)
         npc_main.addWidget(self.np_left_col)
 
         # Right column: full-height synchronized kinetic lyrics
         self.np_right_col = QWidget()
         npr_l = QVBoxLayout(self.np_right_col)
-        npr_l.setContentsMargins(0, 2, 0, 0)
-        npr_l.setSpacing(6)
+        npr_l.setContentsMargins(0, 0, 0, 6)
+        npr_l.setSpacing(4)
 
         self.np_playbar._stage_ref = self.stage
         self.np_btn_play._stage_ref = self.stage
@@ -15081,16 +16313,6 @@ class OxygenMusic(QMainWindow):
         self.lyrics_panel.search_lyrics_requested.connect(self.open_lyrics_search_dialog)
         self.lyrics_panel.copy_line_requested.connect(self._copy_lyric_line)
         npr_l.addWidget(self.lyrics_panel, 1)
-
-        # Floating Bottom-Right Frosted Glass Control Dock (Sync | Source | Heart | Volume | Search | Queue | Tools)
-        np_dock = QHBoxLayout()
-        np_dock.setContentsMargins(0, 4, 4, 2)
-        np_dock.setSpacing(6)
-        np_dock.addStretch(1)
-        np_dock.addWidget(self.np_sync_pill)
-        np_dock.addWidget(self.np_source_pill)
-        np_dock.addWidget(self.np_util_pill)
-        npr_l.addLayout(np_dock)
 
         npc_main.addWidget(self.np_right_col, 1)
 
@@ -15130,10 +16352,10 @@ class OxygenMusic(QMainWindow):
         self.page_artists = BrowsePage(self, "Artists", filterable=True)
         self.page_playlists = BrowsePage(self, "Playlists")
         self.page_detail = DetailPage(self)
-        self.page_search = SearchPage(self)
+        self.page_search = self.page_home
         self.page_discover = self.page_home
         for page in (self.page_prompt, self.page_home, self.page_albums, self.page_artists,
-                     self.page_playlists, self.page_detail, self.page_search):
+                     self.page_playlists, self.page_detail):
             self.pages.addWidget(page)
 
         self.topbar = QWidget()
@@ -15190,9 +16412,9 @@ class OxygenMusic(QMainWindow):
         self.queue_panel.set_open(False, animate=False)
         content_layout.addWidget(self.queue_panel)
 
-        # wire the browse pages
+        # wire the browse & inline home search views
         grids = [self.page_albums.grid, self.page_artists.grid, self.page_playlists.grid, self.page_detail.grid,
-                 self.page_search.grid_artists, self.page_search.grid_albums] + [v[1] for v in self.page_home.sections.values()]
+                 self.page_home.grid_artists, self.page_home.grid_albums, self.page_home.tiles] + [v[1] for v in self.page_home.sections.values()]
         for g in grids:
             g.open_requested.connect(self.on_card_open)
             g.play_requested.connect(self.on_card_play)
@@ -15202,14 +16424,14 @@ class OxygenMusic(QMainWindow):
         self.page_artists.filter_edit.textChanged.connect(self.filter_artists)
         self.page_detail.table.play_row.connect(self._play_detail_row)
         self.page_detail.table.context_requested.connect(self.song_menu)
-        self.page_search.top_card.play_requested.connect(self._play_search_song_dict)
-        self.page_search.top_card.download_requested.connect(self._download_search_song_dict)
-        self.page_search.top_card.menu_requested.connect(lambda tr, pos: self._search_song_menu([tr], pos))
-        self.page_search.table.play_row.connect(self._play_search_song_row)
-        self.page_search.table.download_row.connect(self._download_search_song_row)
-        self.page_search.table.context_requested.connect(self._search_song_menu)
-        self.page_search.offline_table.play_row.connect(self._play_offline_table_row)
-        self.page_search.offline_table.context_requested.connect(self._offline_table_menu)
+        self.page_home.top_card.play_requested.connect(self._play_search_song_dict)
+        self.page_home.top_card.download_requested.connect(self._download_search_song_dict)
+        self.page_home.top_card.menu_requested.connect(lambda tr, pos: self._search_song_menu([tr], pos))
+        self.page_home.table.play_row.connect(self._play_search_song_row)
+        self.page_home.table.download_row.connect(self._download_search_song_row)
+        self.page_home.table.context_requested.connect(self._search_song_menu)
+        self.page_home.offline_table.play_row.connect(self._play_offline_table_row)
+        self.page_home.offline_table.context_requested.connect(self._offline_table_menu)
         self.page_detail.play_clicked.connect(lambda: self.detail_play())
         self.page_detail.shuffle_clicked.connect(lambda: self.detail_play(shuffle=True))
         self.page_detail.queue_clicked.connect(lambda: self.detail_play(enqueue=True))
@@ -15217,69 +16439,54 @@ class OxygenMusic(QMainWindow):
         self.library_list.open_requested.connect(self.on_card_open)
         self.library_list.play_requested.connect(self.on_card_play)
         self.library_list.context_requested.connect(self.on_card_context)
-        self.page_home.tiles.open_requested.connect(self.on_card_open)
-        self.page_home.tiles.play_requested.connect(self.on_card_play)
         root_layout.addLayout(content_layout, 1)
 
-        # Bottom floating iOS 27 Liquid Glass Playbar dock
+        # Bottom floating Dream App Liquid Glass Mini-Playbar dock
         pb_wrap = QWidget()
         self._pb_wrap = pb_wrap
         pb_wrap_layout = QVBoxLayout(pb_wrap)
         pb_wrap_layout.setContentsMargins(8, 0, 8, 8)
         pb_wrap_layout.setSpacing(0)
 
-        self.playbar = FrostedGlassFrame(radius=30.0, is_dark=self.is_dark_mode)
-        pb_layout = QVBoxLayout(self.playbar)
-        pb_layout.setContentsMargins(22, 10, 22, 12)
-        pb_layout.setSpacing(6)
-
-        self.prog_widget = QWidget()
-        prog_layout = QHBoxLayout(self.prog_widget)
-        prog_layout.setContentsMargins(0, 0, 0, 0)
-        prog_layout.setSpacing(10)
-        self.lbl_time_curr, self.lbl_time_total = QLabel("0:00"), QLabel("0:00")
-        self.lbl_time_curr.setStyleSheet("color: rgba(185, 194, 208, 0.92); font-size: 8.6pt; font-weight: 800;")
-        self.lbl_time_total.setStyleSheet("color: rgba(185, 194, 208, 0.92); font-size: 8.6pt; font-weight: 800;")
-        self.slider_progress = Fluid120HzProgressBar()
-        prog_layout.addWidget(self.lbl_time_curr)
-        prog_layout.addWidget(self.slider_progress, 1)
-        prog_layout.addWidget(self.lbl_time_total)
-        pb_layout.addWidget(self.prog_widget)
-
-        SIDE_W = 280  # left and right zones share the same width -> middle is centered cleanly
-        ctrl_layout = QHBoxLayout()
-        ctrl_layout.setContentsMargins(0, 0, 0, 0)
-        ctrl_layout.setSpacing(0)
+        self.playbar = FrostedGlassFrame(radius=28.0, is_dark=self.is_dark_mode)
+        pb_layout = QHBoxLayout(self.playbar)
+        pb_layout.setContentsMargins(16, 10, 16, 10)
+        pb_layout.setSpacing(14)
 
         self.left_zone = QWidget()
-        self.left_zone.setFixedWidth(SIDE_W)
+        self.left_zone.setMinimumWidth(190)
+        self.left_zone.setMaximumWidth(255)
         lz = QHBoxLayout(self.left_zone)
         lz.setContentsMargins(0, 0, 0, 0)
-        lz.setSpacing(12)
+        lz.setSpacing(10)
         self.cover_label = ClickableLabel()
-        self.cover_label.setFixedSize(50, 50)
+        self.cover_label.setFixedSize(46, 46)
         self.cover_label.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cover_label.setToolTip("Open Now Playing")
         self.cover_label.clicked.connect(lambda: self.navigate("now"))
         self.track_info_label = QLabel("No track loaded")
-        self.track_info_label.setFixedWidth(SIDE_W - 50 - 12 - 34)
+        self.track_info_label.setMinimumWidth(90)
         self.btn_heart = HeartButton()
         self.btn_heart.clicked.connect(self.toggle_like)
         lz.addWidget(self.cover_label)
         lz.addWidget(self.track_info_label, 1)
         lz.addWidget(self.btn_heart)
-        ctrl_layout.addWidget(self.left_zone, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        pb_layout.addWidget(self.left_zone, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.set_now_cover(None)
 
-        ctrl_layout.addStretch(1)
         center_controls_widget = QWidget()
         cc_layout = QHBoxLayout(center_controls_widget)
         cc_layout.setContentsMargins(0, 0, 0, 0)
-        cc_layout.setSpacing(14)
+        cc_layout.setSpacing(8)
         cc_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
-        self.btn_prev, self.btn_play, self.btn_next = SkipButton(False), AnimatedPlayPauseButton(), SkipButton(True)
-        self.btn_shuffle, self.btn_repeat = ToggleIconButton("shuffle"), ToggleIconButton("repeat")
+        self.btn_prev = SkipButton(False)
+        self.btn_play = AnimatedPlayPauseButton(glass_pill=True, mini_pill=True)
+        self.btn_next = SkipButton(True)
+        self.btn_shuffle = ToggleIconButton("shuffle")
+        self.btn_repeat = ToggleIconButton("repeat")
+        self.btn_shuffle.hide()
+        self.btn_repeat.hide()
         self.btn_fullscreen = ToggleIconButton("fullscreen")
         self.btn_shuffle.set_mode("on" if SETTINGS["shuffle"] else "off")
         self.btn_repeat.set_mode(SETTINGS["repeat"])
@@ -15290,37 +16497,49 @@ class OxygenMusic(QMainWindow):
         self.btn_prev.clicked.connect(self.play_previous)
         self.btn_play.clicked.connect(self.toggle_playback)
         self.btn_next.clicked.connect(self.play_next)
-        cc_layout.addWidget(self.btn_shuffle, 0, Qt.AlignmentFlag.AlignCenter)
         cc_layout.addWidget(self.btn_prev, 0, Qt.AlignmentFlag.AlignCenter)
         cc_layout.addWidget(self.btn_play, 0, Qt.AlignmentFlag.AlignCenter)
         cc_layout.addWidget(self.btn_next, 0, Qt.AlignmentFlag.AlignCenter)
-        cc_layout.addWidget(self.btn_repeat, 0, Qt.AlignmentFlag.AlignCenter)
-        cc_layout.addWidget(self.btn_fullscreen, 0, Qt.AlignmentFlag.AlignCenter)
-        ctrl_layout.addWidget(center_controls_widget, 0, Qt.AlignmentFlag.AlignCenter)
-        ctrl_layout.addStretch(1)
+        pb_layout.addWidget(center_controls_widget, 0, Qt.AlignmentFlag.AlignCenter)
 
-        vol_widget = QWidget()
-        self.vol_widget = vol_widget
-        vol_widget.setFixedWidth(SIDE_W)
-        vw_layout = QHBoxLayout(vol_widget)
-        vw_layout.setContentsMargins(0, 0, 0, 0)
-        vw_layout.setSpacing(8)
+        self.prog_widget = QWidget()
+        prog_layout = QHBoxLayout(self.prog_widget)
+        prog_layout.setContentsMargins(4, 0, 4, 0)
+        prog_layout.setSpacing(8)
+        self.lbl_time_curr, self.lbl_time_total = QLabel("0:00"), QLabel("0:00")
+        self.lbl_time_curr.setStyleSheet("color: rgba(185, 194, 208, 0.92); font-size: 8.3pt; font-weight: 800;")
+        self.lbl_time_total.setStyleSheet("color: rgba(185, 194, 208, 0.92); font-size: 8.3pt; font-weight: 800;")
+        self.slider_progress = WavyProgressBar(capsule=False, mini_wave=True)
+        self.slider_progress._stage_ref = self.stage
+        prog_layout.addWidget(self.lbl_time_curr)
+        prog_layout.addWidget(self.slider_progress, 1)
+        prog_layout.addWidget(self.lbl_time_total)
+        pb_layout.addWidget(self.prog_widget, 1)
+
+        right_zone = QWidget()
+        rz_layout = QHBoxLayout(right_zone)
+        rz_layout.setContentsMargins(0, 0, 0, 0)
+        rz_layout.setSpacing(8)
+
+        self.vol_widget = LiquidGlassCapsuleFrame(radius=16.0, veil=0.32)
+        self.vol_widget.setFixedHeight(32)
+        vw_layout = QHBoxLayout(self.vol_widget)
+        vw_layout.setContentsMargins(8, 2, 10, 2)
+        vw_layout.setSpacing(4)
         self.vol_icon = AnimatedVolumeIcon()
         self.vol_slider = FluidVolumeSlider(85)
+        self.vol_slider.setFixedSize(78, 22)
         self.vol_slider.valueChanged.connect(self._sync_volume_ui)
-        self.btn_queue_toggle = QueueButton()
-        self.btn_queue_toggle.clicked.connect(self.toggle_queue)
-        vw_layout.addStretch(1)
-        vw_layout.addWidget(self.btn_queue_toggle)
         vw_layout.addWidget(self.vol_icon)
         vw_layout.addWidget(self.vol_slider)
 
-        for keep in (self.left_zone, vol_widget):
-            sp = keep.sizePolicy()
-            sp.setRetainSizeWhenHidden(True)
-            keep.setSizePolicy(sp)
-        ctrl_layout.addWidget(vol_widget, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        pb_layout.addLayout(ctrl_layout)
+        self.btn_queue_toggle = QueueButton()
+        self.btn_queue_toggle.clicked.connect(self.toggle_queue)
+        rz_layout.addWidget(self.vol_widget)
+        rz_layout.addWidget(self.btn_queue_toggle)
+        rz_layout.addWidget(self.btn_fullscreen)
+        pb_layout.addWidget(right_zone, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
         pb_wrap_layout.addWidget(self.playbar)
         root_layout.addWidget(pb_wrap)
 
@@ -15350,13 +16569,13 @@ class OxygenMusic(QMainWindow):
         if self.np_right_col.isVisible() != wide:
             self.np_right_col.setVisible(wide)
         if wide:
-            left_w = max(250, min(450, int(cw * 0.40)))
-            cov_max_w = max(140, left_w - 8)
-            cov_max_h = max(130, min(avail_h - 285, 265))
+            left_w = max(270, min(490, int(cw * 0.43)))
+            cov_max_w = max(160, left_w - 14)
+            cov_max_h = max(150, min(avail_h - 268, 365))
         else:
             left_w = max(140, cw - 36)
-            cov_max_w = max(100, left_w - 8)
-            cov_max_h = max(105, min(avail_h - 245, 235))
+            cov_max_w = max(110, left_w - 12)
+            cov_max_h = max(115, min(avail_h - 245, 250))
         if self.np_left_col.width() != left_w:
             self.np_left_col.setFixedWidth(left_w)
 
@@ -15380,6 +16599,14 @@ class OxygenMusic(QMainWindow):
         if search_vis:
             self.attached_search.raise_()
         self._overlay_container.raise_()
+
+    def _shortcut_search(self):
+        cur = self.current_nav[0] if self.current_nav else "now"
+        if cur == "now":
+            self.toggle_now_search()
+        else:
+            self.navigate("home", push=False)
+            QTimer.singleShot(20, self.page_home.search_edit.setFocus)
 
     def toggle_now_search(self):
         self._now_search_open = not bool(getattr(self, "_now_search_open", False))
@@ -15731,6 +16958,8 @@ class OxygenMusic(QMainWindow):
         for btn in (getattr(self, "btn_queue_toggle", None), getattr(self, "np_btn_queue", None)):
             if btn is not None:
                 btn.set_lit(bool(opened))
+        if hasattr(self, "lyrics_panel"):
+            self.lyrics_panel.set_queue_open(bool(opened))
         self._sync_layout_checkbox("show_queue", opened)
 
     def tick_glass(self):
@@ -15876,7 +17105,7 @@ class OxygenMusic(QMainWindow):
         self.backdrop.is_dark = self.is_dark_mode
         self.update_library_list_style()
         self.style_nav()
-        for w in (self.page_home, self.page_search, self.page_detail, self.page_prompt, self.page_albums,
+        for w in (self.page_home, self.page_detail, self.page_prompt, self.page_albums,
                   self.page_artists, self.page_playlists, self.page_detail.table):
             w.restyle()
         self.refresh_cover_label()
@@ -17196,7 +18425,7 @@ class OxygenMusic(QMainWindow):
 
     def select_nav_row(self, key):
         self.nav.blockSignals(True)
-        nav_key = "now" if key == "now" else ("search" if key == "search" else "home")
+        nav_key = "now" if key == "now" else "home"
         row = next((i for i in range(self.nav.count()) if self.nav.item(i).data(Qt.ItemDataRole.UserRole) == nav_key), -1)
         self.nav.setCurrentRow(row)
         self.nav.blockSignals(False)
@@ -17212,9 +18441,8 @@ class OxygenMusic(QMainWindow):
         if key != "now" and getattr(self, "_is_video_fullscreen", False):
             self._pre_fs_nav = None
             self._set_video_fullscreen(False)
-        # Normalize Search payload when triggered from sidebar "Search" row so last query is preserved
         if key == "search" and payload is None and getattr(self, "_last_search_q", ""):
-            payload = {"q": self._last_search_q, "source": getattr(self.page_search, "_active_src", "all")}
+            payload = {"q": self._last_search_q, "source": getattr(self.page_home, "_active_src", "all")}
         if push and self.current_nav and self.current_nav != (key, payload):
             self.history.append(self.current_nav)
             self.history = self.history[-40:]
@@ -17231,18 +18459,21 @@ class OxygenMusic(QMainWindow):
         if key == "home":
             self.topbar.hide()
             self._sync_playbar_visibility()
+            if getattr(self.page_home, "_search_mode", False) and not payload:
+                self.page_home.exit_search_mode()
             self.pages.setCurrentWidget(self.page_home)
             self.ensure_loaded("home", self.load_home)
+            self.page_home.refresh_hero()
             return
         if key == "search":
-            self.topbar.show()
+            self.topbar.hide()
             self._sync_playbar_visibility()
-            pg = self.page_search
+            pg = self.page_home
             req_q = (payload or {}).get("q", "").strip()
             req_src = (payload or {}).get("source", "all") or "all"
             has_cached = bool(pg.table.count() or pg.offline_table.count() or pg.grid_albums.count() or pg.grid_artists.count())
-            # Preserve existing search results when returning from Now Playing or clicking Search in sidebar
             if has_cached and req_q and req_q == getattr(self, "_last_search_q", "") and req_src == getattr(pg, "_active_src", "all"):
+                pg.enter_search_mode()
                 self.pages.setCurrentWidget(pg)
                 return
             self.open_search(payload)
@@ -17251,6 +18482,16 @@ class OxygenMusic(QMainWindow):
             self.topbar.show()
             self._sync_playbar_visibility()
             self.open_collection(payload or {})
+            return
+        if key == "album" and payload and self._is_online_or_local_entry(payload):
+            self.topbar.show()
+            self._sync_playbar_visibility()
+            self.open_online_album(payload)
+            return
+        if key == "artist" and payload and self._is_online_or_local_entry(payload):
+            self.topbar.show()
+            self._sync_playbar_visibility()
+            self.open_online_artist(payload)
             return
         self.topbar.show()
         self._sync_playbar_visibility()
@@ -17293,6 +18534,10 @@ class OxygenMusic(QMainWindow):
         })
 
     def go_back(self):
+        if self.pages.currentWidget() is self.page_home and getattr(self.page_home, "_search_mode", False):
+            self.page_home.exit_search_mode()
+            self.current_nav = ("home", None)
+            return
         if self.history:
             key, payload = self.history.pop()
             self.navigate(key, payload, push=False)
@@ -17343,9 +18588,10 @@ class OxygenMusic(QMainWindow):
         SETTINGS["recent_picks"] = ([clean] + existing)[:10]
         save_settings()
         if hasattr(self, "page_home") and hasattr(self.page_home, "tiles"):
-            # Update Quick Picks live without rebuilding whole page
+            # Update Recently Played row & Hero Resume Banner live without rebuilding whole page
             picks = self._compose_quick_picks(getattr(self, "_cached_server_albums", []))
             self.page_home.tiles.set_entries(picks)
+            self.page_home.refresh_hero()
 
     def _offline_home_entries(self, limit: int = 8) -> tuple:
         entries, songs, artists = [], [], []
@@ -17461,19 +18707,20 @@ class OxygenMusic(QMainWindow):
         self._home_token += 1
         token = self._home_token
         page.greeting.setText(self.personalized_greeting())
-        page.btn_hero_server.setVisible(not bool(client))
+        page.update_account_pill(getattr(self, "auth_user", None))
         offline_picks, offline_songs, offline_artists = self._offline_home_entries(8)
         page._populate_artists(offline_artists)
         if not page.songs:
             page.songs = offline_songs
-            page.table.set_songs(offline_songs)
+            page.home_table.set_songs(offline_songs)
             if offline_songs:
-                page.lbl_songs.setText("Songs Library")
-                page.status.setText(f"{len(offline_songs)} offline songs ready - pick a genre, language, or playlist above.")
+                page.lbl_songs.setText("Offline Songs")
+                page.status.setText(f"{len(offline_songs)} offline songs ready - tap any song to play.")
         self._cached_server_albums = []
         quick = self._compose_quick_picks([], offline_picks)
         page.tiles.set_entries(quick)
         page.lbl_quick.setVisible(bool(quick))
+        page.refresh_hero()
         if not client:
             return
         state = {"left": 2, "albums": []}
@@ -17495,6 +18742,7 @@ class OxygenMusic(QMainWindow):
             quick = self._compose_quick_picks(state["albums"])
             self.page_home.tiles.set_entries(quick)
             self.page_home.lbl_quick.setVisible(bool(quick))
+            self.page_home.refresh_hero()
 
     def _home_failed(self, token, msg):
         if token == self._home_token:
@@ -17803,12 +19051,12 @@ class OxygenMusic(QMainWindow):
 
         if pg.songs:
             act(pg.songs)
-        elif pg.entry.get("query"):
+        elif pg.entry.get("query") and pg.kind in ("playlist", "collection", "singer"):
             if enqueue:
                 self.toast("Still loading tracks…", 1600)
             else:
                 self.open_collection({**pg.entry, "auto_play": True})
-        elif self.client:
+        else:
             self.fetch_songs_for(pg.entry, pg.kind, act)
 
     # ---- search ----
@@ -17821,24 +19069,28 @@ class OxygenMusic(QMainWindow):
     def open_search(self, payload):
         q = (payload or {}).get("q", "").strip()
         src = (payload or {}).get("source", "all") or "all"
-        pg, client = self.page_search, self.client
+        pg, client = self.page_home, self.client
         self.pages.setCurrentWidget(pg)
+        self.topbar.hide()
+        self._sync_playbar_visibility()
         if not q:
-            pg.reset("")
-            pg.status.setText("Search offline songs, cloud server, or Official 320k Studio Audio, SoundCloud & FLAC.")
-            pg.search_input.setFocus()
+            pg.exit_search_mode()
+            pg.search_edit.setFocus()
             return
+        pg.enter_search_mode()
         self._search_token += 1
         token = self._search_token
         self._last_search_q = q
         pg._active_src = src
+        pg._refresh_search_opts_label()
         self._search_srv_songs = []
         pg.reset(q)
-        pg.filter_chips.select("all", emit=False)
-        pg.status.setText("Searching offline library & official music catalogs…")
+        pg.search_filter_chips.select("all", emit=False)
+        pg.search_status.setText("Searching songs, artists, albums & offline library…")
 
-        # 1. Search local offline library immediately with local cover thumbnails
+        # 1. Search local offline library immediately (songs + matching offline artists)
         off_rows = []
+        off_artist_map = {}
         if src == "all":
             try:
                 conn = sqlite3.connect(DB_PATH, timeout=5)
@@ -17846,39 +19098,50 @@ class OxygenMusic(QMainWindow):
                 conn.close()
                 ql = q.lower()
                 for _r_i, (raw_t, fp) in enumerate(rows):
-                    if fp and os.path.exists(fp) and ql in (raw_t or "").lower():
-                        art, ct = split_track_title(raw_t or "")
-                        off_rows.append({
-                            "id": f"local:{fp}",
-                            "title": ct or raw_t,
-                            "artist": _humanize_name(art) or "Offline",
-                            "album": "Offline Library",
-                            "duration": 0,
-                            "local_path": fp,
-                            "cover": f"local://{fp}",
-                            "thumb": f"local://{fp}",
-                            "official_badge": "OFFLINE",
-                            "is_official": False,
-                        })
+                    if not (fp and os.path.exists(fp)):
+                        continue
+                    art, ct = split_track_title(raw_t or "")
+                    hum_art = _humanize_name(art) or "Offline"
+                    if ql in (raw_t or "").lower() or ql in hum_art.lower() or ql in (ct or "").lower():
+                        sd = self._local_song_dict(fp, raw_title=raw_t or "")
+                        sd["official_badge"] = "OFFLINE"
+                        sd["is_official"] = False
+                        off_rows.append(sd)
+                    if hum_art and hum_art != "Offline" and ql in hum_art.lower():
+                        ak = hum_art.lower()
+                        if ak not in off_artist_map:
+                            off_artist_map[ak] = {
+                                "id": f"local_artist:{hum_art}",
+                                "name": hum_art,
+                                "artist": "Offline Artist",
+                                "kind": "artist",
+                                "source": "offline",
+                                "cover": sd.get("local_cover") or "",
+                                "songs": [],
+                            }
+                        off_artist_map[ak]["songs"].append(sd)
             except Exception:
                 pass
         pg.set_offline_songs(off_rows)
+        if off_artist_map:
+            pg.set_collections(artists=list(off_artist_map.values()), albums=None)
 
         # 2. Search Navidrome/OxygenCloud server when connected (source == "all")
         if client and src == "all":
             self.run_api(lambda: client.search(q), lambda res: self._search_loaded(token, res),
                          lambda msg: None)
 
-        # 3. Search Official Online Catalog in parallel so Studio MP4/MP3 & Art Tracks always appear first
+        # 3. Search Official Online Songs + Artists + Albums concurrently
         online_src = "official" if src == "all" else src
-        w = DiscoverSearchWorker(q, source=online_src, limit=35)
+        w = DiscoverSearchWorker(q, source=online_src, limit=35, include_collections=True)
         w.results_signal.connect(lambda ok, res, err, t=token, s_lbl=online_src: self._search_online_done(t, ok, res, err, s_lbl))
+        w.collections_signal.connect(lambda arts, albs, t=token: self._search_online_collections_done(t, arts, albs))
         self._keep_worker(w)
         self._page_search_worker = w
         w.start()
 
     def _merge_search_online(self, online_src: str, extra_tracks: list):
-        pg = self.page_search
+        pg = self.page_home
         merged = list(getattr(self, "_search_srv_songs", []) or [])
         seen = {(str(s.get("title", "")).lower().strip(), str(s.get("artist", "")).lower().strip()) for s in merged}
         for tr in (extra_tracks or []):
@@ -17894,19 +19157,28 @@ class OxygenMusic(QMainWindow):
         }.get(online_src, "Songs | Official Audio")
         pg.set_online_songs(merged, label=lbl)
 
+    def _search_online_collections_done(self, token: int, artists: list, albums: list):
+        if token != self._search_token:
+            return
+        pg = self.page_home
+        pg.set_collections(artists=artists or [], albums=albums or [])
+        has_any = bool(pg._all_offline or pg._all_online or pg.grid_artists.count() or pg.grid_albums.count())
+        if has_any:
+            pg.search_status.setText("")
+
     def _search_online_done(self, token: int, ok: bool, res: list, err: str, online_src: str = "official"):
         if token != self._search_token:
             return
-        pg = self.page_search
+        pg = self.page_home
         if ok and res:
             self._merge_search_online(online_src, res)
-            pg.status.setText("")
+            pg.search_status.setText("")
         else:
             has_any = bool(pg._all_offline or getattr(self, "_search_srv_songs", []) or pg.grid_artists.count() or pg.grid_albums.count())
-            pg.status.setText("" if has_any else (err or "No matching tracks found."))
+            pg.search_status.setText("" if has_any else (err or "No matching tracks, artists, or albums found."))
 
     def _play_offline_table_row(self, row: int):
-        songs = self.page_search.offline_table.songs
+        songs = self.page_home.offline_table.songs
         if not (0 <= row < len(songs)):
             return
         self.play_songs(songs, row)
@@ -17916,7 +19188,7 @@ class OxygenMusic(QMainWindow):
             return
         menu = LiquidGlassMenu(self)
         menu.addAction("▶  Play Now", lambda: self._play_offline_table_row(
-            next((i for i, s in enumerate(self.page_search.offline_table.songs) if s is songs[0]), 0)))
+            next((i for i, s in enumerate(self.page_home.offline_table.songs) if s is songs[0]), 0)))
         menu.addAction("⏭  Play next", lambda: self.add_to_queue(songs, next_up=True))
         menu.addAction("＋  Add to queue", lambda: self.add_to_queue(songs))
         menu.exec(pos)
@@ -17925,7 +19197,7 @@ class OxygenMusic(QMainWindow):
         if not tr:
             return
         if tr.get("local_path"):
-            off = self.page_search.offline_table.songs
+            off = self.page_home.offline_table.songs
             idx = next((i for i, x in enumerate(off) if x.get("local_path") == tr.get("local_path")), -1)
             if idx >= 0:
                 self.play_songs(off, idx)
@@ -17933,7 +19205,7 @@ class OxygenMusic(QMainWindow):
                 self.play_songs([tr], 0)
             self.navigate("now")
             return
-        onl = self.page_search.table.songs
+        onl = self.page_home.table.songs
         for idx, x in enumerate(onl):
             if x is tr or x.get("id") == tr.get("id"):
                 self._play_search_song_row(idx)
@@ -17953,12 +19225,12 @@ class OxygenMusic(QMainWindow):
         )
 
     def _download_search_song_row(self, row: int):
-        songs = self.page_search.table.songs
+        songs = self.page_home.table.songs
         if 0 <= row < len(songs):
             self._download_search_song_dict(songs[row])
 
     def _play_search_song_row(self, row: int):
-        songs = self.page_search.table.songs
+        songs = self.page_home.table.songs
         if not (0 <= row < len(songs)):
             return
         self.play_songs(songs, row)
@@ -17977,7 +19249,7 @@ class OxygenMusic(QMainWindow):
             menu.addAction("＋  Add to queue", lambda: self.add_to_queue(songs))
             if tr.get("url") or tr.get("direct_url"):
                 menu.addSeparator()
-                fmt_lbl = self.page_home.fmt_combo.currentText()
+                fmt_lbl = self.page_home.current_format_label()
                 menu.addAction(f"⬇  Download ({fmt_lbl})", lambda: self._download_search_song_dict(tr))
             menu.exec(pos)
         else:
@@ -17986,11 +19258,8 @@ class OxygenMusic(QMainWindow):
     def _search_loaded(self, token, res):
         if token != self._search_token:
             return
-        pg = self.page_search
-        if res.get("artists"):
-            pg.grid_artists.add_entries(res["artists"], "artist")
-        if res.get("albums"):
-            pg.grid_albums.add_entries(res["albums"], "album")
+        pg = self.page_home
+        pg.set_collections(artists=res.get("artists") or [], albums=res.get("albums") or [])
         srv_songs = []
         for s in (res.get("songs") or []):
             sd = dict(s)
@@ -18002,13 +19271,110 @@ class OxygenMusic(QMainWindow):
         if srv_songs or res.get("artists") or res.get("albums"):
             existing = [s for s in pg._all_online if s.get("source")]
             self._merge_search_online("official", existing)
-            pg.status.setText("")
+            pg.search_status.setText("")
         elif pg._all_offline or pg._all_online:
             pg.refresh_organized_view()
 
-    # ---- cards / menus ----
+    # ---- online / offline Artist & Album detail + card handlers ----
+    @staticmethod
+    def _is_online_or_local_entry(entry: dict) -> bool:
+        if not isinstance(entry, dict):
+            return False
+        eid = str(entry.get("id") or "")
+        src = str(entry.get("source") or "")
+        return bool(
+            entry.get("browse_id")
+            or entry.get("saavn_id")
+            or entry.get("saavn_token")
+            or entry.get("songs")
+            or entry.get("track_data")
+            or entry.get("local_path")
+            or src in ("ytmusic", "saavn", "offline", "official")
+            or eid.startswith(("ytm_", "saavn_", "home_artist:", "local_artist:", "local:"))
+        )
+
+    def open_online_album(self, entry: dict, auto_play: bool = False):
+        pg = self.page_detail
+        self.pages.setCurrentWidget(pg)
+        self.topbar.show()
+        self._sync_playbar_visibility()
+        self._detail_token += 1
+        token = self._detail_token
+        pg.entry, pg.kind = dict(entry), "album"
+        pg.begin("album", entry)
+        pg.status.setText(f"Loading album tracks for “{entry.get('name') or 'Album'}”…")
+        cov = entry.get("cover") or ""
+        if cov:
+            self.request_cover(cov, 400, lambda pm, t=token: self._detail_cover(t, pm))
+        self.run_api(
+            lambda e=dict(entry): _fetch_online_album_tracks(e),
+            lambda res, t=token, e=dict(entry), ap=auto_play: self._online_album_loaded(t, e, res, ap),
+            lambda msg, t=token: (t == self._detail_token) and pg.status.setText(msg or "Could not load album tracks."),
+        )
+
+    def _online_album_loaded(self, token: int, entry: dict, res, auto_play: bool = False):
+        if token != self._detail_token:
+            return
+        info, tracks = res
+        merged = dict(entry)
+        merged.update({k: v for k, v in (info or {}).items() if v})
+        pg = self.page_detail
+        pg.entry = merged
+        if merged.get("cover") and merged.get("cover") != entry.get("cover"):
+            self.request_cover(merged["cover"], 400, lambda pm, t=token: self._detail_cover(t, pm))
+        elif not merged.get("cover") and tracks and tracks[0].get("cover"):
+            self.request_cover(tracks[0]["cover"], 400, lambda pm, t=token: self._detail_cover(t, pm))
+        pg.show_songs("album", merged, tracks)
+        pg.table.mark_playing(self.current_song_id())
+        if auto_play and tracks:
+            self._play_detail_row(0)
+
+    def open_online_artist(self, entry: dict, auto_play: bool = False):
+        pg = self.page_detail
+        self.pages.setCurrentWidget(pg)
+        self.topbar.show()
+        self._sync_playbar_visibility()
+        self._detail_token += 1
+        token = self._detail_token
+        pg.entry, pg.kind = dict(entry), "artist"
+        pg.begin("artist", entry)
+        pg.status.setText(f"Loading artist discography & top songs for “{entry.get('name') or 'Artist'}”…")
+        cov = entry.get("cover") or ""
+        if cov:
+            if isinstance(cov, str) and os.path.exists(cov):
+                pm = QPixmap(cov)
+                if not pm.isNull():
+                    self._detail_cover(token, pm)
+            else:
+                self.request_cover(cov, 400, lambda pm, t=token: self._detail_cover(t, pm))
+        self.run_api(
+            lambda e=dict(entry): _fetch_online_artist_detail(e),
+            lambda res, t=token, e=dict(entry), ap=auto_play: self._online_artist_loaded(t, e, res, ap),
+            lambda msg, t=token: (t == self._detail_token) and pg.status.setText(msg or "Could not load artist details."),
+        )
+
+    def _online_artist_loaded(self, token: int, entry: dict, res, auto_play: bool = False):
+        if token != self._detail_token:
+            return
+        info, albums, songs = res
+        local_songs = [dict(s) for s in (entry.get("songs") or [])]
+        if local_songs:
+            seen = {str(s.get("id") or s.get("title") or "").lower() for s in local_songs}
+            songs = local_songs + [s for s in (songs or []) if str(s.get("id") or s.get("title") or "").lower() not in seen]
+        merged = dict(entry)
+        merged.update({k: v for k, v in (info or {}).items() if v})
+        pg = self.page_detail
+        pg.entry = merged
+        if merged.get("cover") and merged.get("cover") != entry.get("cover"):
+            self.request_cover(merged["cover"], 400, lambda pm, t=token: self._detail_cover(t, pm))
+        pg.show_artist(merged, albums, songs=songs)
+        pg.table.mark_playing(self.current_song_id())
+        if auto_play and songs:
+            self._play_detail_row(0)
+
     def on_card_open(self, entry, kind):
-        if entry.get("kind") == "liked" or entry.get("id") == "liked":
+        ek = entry.get("kind") or kind
+        if ek == "liked" or entry.get("id") == "liked":
             if self.client:
                 self.navigate("liked", entry)
             else:
@@ -18027,21 +19393,29 @@ class OxygenMusic(QMainWindow):
             self.play_songs([dict(entry["track_data"])], 0)
             self.navigate("now")
             return
+        if entry.get("local_path") and not ek == "artist":
+            sd = self._local_song_dict(entry["local_path"], raw_title=entry.get("local_title") or entry.get("name") or "")
+            self.play_songs([sd], 0)
+            self.navigate("now")
+            return
+        if ek == "artist" or entry.get("browse_id") or entry.get("saavn_id") or entry.get("saavn_token"):
+            if ek == "artist" and (self._is_online_or_local_entry(entry) or not self.client):
+                self.navigate("artist", entry)
+                return
+            if ek == "album" and (self._is_online_or_local_entry(entry) or not self.client):
+                self.navigate("album", entry)
+                return
         if entry.get("query"):
             self.open_discover_topic(
                 entry["query"], entry.get("source", "official"),
                 auto_play=False, name=entry.get("name", ""), cover=entry.get("cover", "")
             )
             return
-        if entry.get("local_path"):
-            sd = self._local_song_dict(entry["local_path"], raw_title=entry.get("local_title") or entry.get("name") or "")
-            self.play_songs([sd], 0)
-            self.navigate("now")
-            return
-        self.navigate(kind, entry)
+        self.navigate(ek, entry)
 
     def on_card_play(self, entry, kind):
-        if entry.get("kind") == "liked" or entry.get("id") == "liked":
+        ek = entry.get("kind") or kind
+        if ek == "liked" or entry.get("id") == "liked":
             if self.client:
                 self.fetch_songs_for(entry, "liked", lambda songs: self.play_songs(songs, 0))
             else:
@@ -18054,22 +19428,23 @@ class OxygenMusic(QMainWindow):
         if entry.get("track_data"):
             self.play_songs([dict(entry["track_data"])], 0)
             return
-        if entry.get("query"):
-            self.open_discover_topic(entry["query"], entry.get("source", "official"), auto_play=True)
-            return
-        if entry.get("local_path"):
+        if entry.get("local_path") and ek != "artist":
             sd = self._local_song_dict(entry["local_path"], raw_title=entry.get("local_title") or entry.get("name") or "")
             self.play_songs([sd], 0)
             return
-        self.fetch_songs_for(entry, kind, lambda songs: self.play_songs(songs, 0))
+        if entry.get("query") and ek not in ("artist", "album"):
+            self.open_discover_topic(entry["query"], entry.get("source", "official"), auto_play=True)
+            return
+        self.fetch_songs_for(entry, ek, lambda songs: self.play_songs(songs, 0))
 
     def on_card_context(self, entry, kind, pos):
+        ek = entry.get("kind") or kind
         menu = LiquidGlassMenu(self)
-        menu.addAction("▶  Play", lambda: self.on_card_play(entry, kind))
-        menu.addAction("⏭  Play next", lambda: self.fetch_songs_for(entry, kind, lambda s: self.add_to_queue(s, next_up=True)))
-        menu.addAction("＋  Add to queue", lambda: self.fetch_songs_for(entry, kind, self.add_to_queue))
+        menu.addAction("▶  Play", lambda: self.on_card_play(entry, ek))
+        menu.addAction("⏭  Play next", lambda: self.fetch_songs_for(entry, ek, lambda s: self.add_to_queue(s, next_up=True)))
+        menu.addAction("＋  Add to queue", lambda: self.fetch_songs_for(entry, ek, self.add_to_queue))
         menu.addSeparator()
-        menu.addAction("Open", lambda: self.navigate(kind, entry))
+        menu.addAction("Open", lambda: self.on_card_open(entry, ek))
         menu.exec(pos)
 
     def song_menu(self, songs, pos):
@@ -18136,14 +19511,35 @@ class OxygenMusic(QMainWindow):
         menu.exec(pos)
 
     def fetch_songs_for(self, entry, kind, callback):
+        ek = (entry or {}).get("kind") or kind
+        if entry.get("songs") and ek != "liked":
+            callback(list(entry["songs"]))
+            return
+        if self._is_online_or_local_entry(entry) or not self.client:
+            if ek == "liked" or entry.get("id") == "liked":
+                songs = self.collect_all_liked_songs()
+                callback(songs) if songs else self.toast("Nothing to play here")
+                return
+            if ek == "album":
+                self.run_api(
+                    lambda e=dict(entry): _fetch_online_album_tracks(e)[1],
+                    lambda songs: callback(songs) if songs else self.toast("No tracks found for album"),
+                )
+                return
+            if ek in ("artist", "artist_songs", "singer"):
+                self.run_api(
+                    lambda e=dict(entry): _fetch_online_artist_detail(e)[2],
+                    lambda songs: callback(songs) if songs else self.toast("No tracks found for artist"),
+                )
+                return
         c = self.client
         if not c:
             return
-        if kind == "album":
+        if ek == "album":
             fn = lambda: c.album(entry["id"])[1]
-        elif kind == "playlist":
+        elif ek == "playlist":
             fn = lambda: c.playlist(entry["id"])[1]
-        elif kind == "liked":
+        elif ek == "liked":
             fn = lambda: self.collect_all_liked_songs(c.favorites())
         else:
             def fn():
@@ -18416,11 +19812,11 @@ class OxygenMusic(QMainWindow):
 
     def mark_current_song(self):
         sid = self.current_song_id()
-        for t in (self.page_detail.table, self.page_search.table, self.page_home.table):
+        for t in (self.page_detail.table, self.page_home.table, self.page_home.home_table, self.page_home.offline_table):
             t.mark_playing(sid)
 
     def refresh_cover_label(self):
-        self.cover_label.setPixmap(rounded_pixmap(self.now_cover_pm, 52, 16.0))
+        self.cover_label.setPixmap(rounded_pixmap(self.now_cover_pm, 46, 14.0))
         if hasattr(self, "np_cover_label"):
             mw = max(80, int(getattr(self, "_np_cov_max_w", getattr(self, "_np_cover_size", 320))))
             mh = max(80, int(getattr(self, "_np_cov_max_h", getattr(self, "_np_cover_size", 320))))
@@ -18526,6 +19922,8 @@ class OxygenMusic(QMainWindow):
             self.sync_app_accent(tint)
         elif not SETTINGS.get("dynamic_color", True) or self.current_title in ("", "No track loaded"):
             self.sync_app_accent(None)
+        if hasattr(self, "page_home") and hasattr(self.page_home, "refresh_hero"):
+            self.page_home.refresh_hero()
         self._save_mpris_cover(clean_pm)
 
     def _on_video_tint(self, col):
@@ -18861,10 +20259,10 @@ class OxygenMusic(QMainWindow):
         self.current_title, self.current_sub = text, sub
         lbl = self.track_info_label
         fm = QFontMetrics(lbl.font())
-        w = max(40, lbl.width())
-        body = f"<div style='font-weight:800; font-size:10.2pt;'>{html.escape(fm.elidedText(text, Qt.TextElideMode.ElideRight, w))}</div>"
+        w = max(90, lbl.width() if lbl.width() > 30 else 135)
+        body = f"<div style='font-weight:800; font-size:10.0pt;'>{html.escape(fm.elidedText(text, Qt.TextElideMode.ElideRight, w))}</div>"
         if sub:
-            body += f"<div style='font-size:8.6pt; font-weight:700; color:#a2aab8;'>{html.escape(fm.elidedText(sub, Qt.TextElideMode.ElideRight, w))}</div>"
+            body += f"<div style='font-size:8.4pt; font-weight:700; color:#a2aab8;'>{html.escape(fm.elidedText(sub, Qt.TextElideMode.ElideRight, w))}</div>"
         lbl.setTextFormat(Qt.TextFormat.RichText)
         lbl.setText(body)
         if hasattr(self, "np_title_lbl"):
@@ -18891,6 +20289,8 @@ class OxygenMusic(QMainWindow):
                 pfm = QFontMetrics(self.np_source_pill.font())
                 self.np_source_pill.setText(pfm.elidedText(pill_txt, Qt.TextElideMode.ElideRight, 118))
                 self.np_source_pill.setMaximumWidth(134)
+        if hasattr(self, "page_home") and hasattr(self.page_home, "refresh_hero"):
+            self.page_home.refresh_hero()
         if getattr(self, "mpris_bridge", None) is not None:
             self.mpris_bridge.push_state(
                 title=text or "No track loaded",
@@ -18991,6 +20391,7 @@ class OxygenMusic(QMainWindow):
             elif not swapping:
                 self._stall_timer.stop()
         self.btn_play.set_playing(playing)
+        self.slider_progress.set_playing(playing)
         if hasattr(self, "np_btn_play"):
             self.np_btn_play.set_playing(playing)
         if hasattr(self, "np_slider_progress"):
@@ -18998,6 +20399,8 @@ class OxygenMusic(QMainWindow):
         if hasattr(self, "lyrics_panel"):
             self.lyrics_panel.set_playing(playing)
         self.stage.set_playing(playing)
+        if hasattr(self, "page_home") and hasattr(self.page_home, "refresh_hero"):
+            self.page_home.refresh_hero()
         if getattr(self, "mpris_bridge", None) is not None:
             mpris_st = "Playing" if st == QMediaPlayer.PlaybackState.PlayingState else (
                 "Paused" if st == QMediaPlayer.PlaybackState.PausedState else "Stopped"
