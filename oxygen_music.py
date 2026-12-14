@@ -144,7 +144,7 @@ UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "3.0.1"
+APP_VERSION = "3.0.2"
 GITHUB_REPO = "GODDark10251/OxygenMusic"
 
 
@@ -5160,8 +5160,8 @@ class Fluid120HzProgressBar(QWidget):
         self.timer.timeout.connect(self.frame_tick)
 
     def _wake(self):
-        self._last_tick = time.monotonic()
         if not self.timer.isActive():
+            self._last_tick = time.monotonic()
             self.timer.start(8)
 
     def set_duration(self, dur_ms: int):
@@ -5302,13 +5302,23 @@ class WavyProgressBar(Fluid120HzProgressBar):
             self.hover_t = goal_h
             dirty = True
 
-        # Smooth, steady phase & calm uniform wave amplitude (no jittery trembling)
+        # Smooth, steady phase wrap (1:1 modulo math.tau) & smoothly damped wave amplitude
         if self.is_playing and not GLASS_LOW_DETAIL[0]:
-            amp_goal = 2.55 + 0.55 * self.hover_t
-            self._wave_phase = (self._wave_phase + dt * 2.25) % (2.0 * math.pi)
+            if self.capsule:
+                amp_goal = 5.0 + 1.0 * self.hover_t
+            elif self.mini_wave:
+                amp_goal = 3.4 + 0.7 * self.hover_t
+            else:
+                amp_goal = 2.55 + 0.55 * self.hover_t
+            self._wave_phase = (self._wave_phase + dt * 1.65) % math.tau
             dirty = True
         else:
-            amp_goal = 0.0
+            if self.capsule:
+                amp_goal = 2.6 + 0.5 * self.hover_t
+            elif self.mini_wave:
+                amp_goal = 1.8 + 0.4 * self.hover_t
+            else:
+                amp_goal = 0.0
         amp_k = 1.0 - math.exp(-dt * (10.0 if amp_goal > 0.0 else 8.0))
         if abs(amp_goal - self._wave_amp) > 0.015:
             self._wave_amp += (amp_goal - self._wave_amp) * amp_k
@@ -5320,6 +5330,20 @@ class WavyProgressBar(Fluid120HzProgressBar):
             self.update()
         else:
             self.timer.stop()
+
+    @staticmethod
+    def _build_wave_path(x0: float, x1: float, y_fn) -> QPainterPath:
+        """Build a silky quadratic Bezier spline for a horizontal wave segment."""
+        span = max(0.5, float(x1) - float(x0))
+        n = max(12, int(round(span / 1.5)))
+        pts = [QPointF(x0 + (i / float(n)) * span, y_fn(x0 + (i / float(n)) * span)) for i in range(n + 1)]
+        path = QPainterPath()
+        path.moveTo(pts[0])
+        for i in range(1, len(pts)):
+            mid = QPointF((pts[i - 1].x() + pts[i].x()) * 0.5, (pts[i - 1].y() + pts[i].y()) * 0.5)
+            path.quadTo(pts[i - 1], mid)
+        path.lineTo(pts[-1])
+        return path
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -5365,43 +5389,24 @@ class WavyProgressBar(Fluid120HzProgressBar):
             painter.save()
             painter.setClipPath(clip)
 
-            amp = (5.0 + 1.1 * ht) if self.is_playing else (3.1 + 0.6 * ht)
-            cycles = max(3.2, span / 84.0)
-            steps = max(48, int(round(span / 1.5)))
+            amp = self._wave_amp if self._wave_amp > 0.05 else ((5.0 + 1.0 * ht) if self.is_playing else (2.6 + 0.5 * ht))
+            cycles = max(3.5, span / 76.0)
+            phase = self._wave_phase
 
             def _wave_y(px_val: float) -> float:
                 u = max(0.0, min(1.0, (px_val - pad) / span))
-                edge = min(u, 1.0 - u) / 0.12
-                env = 0.5 * (1.0 - math.cos(min(1.0, edge) * math.pi))
-                return cy + amp * env * math.sin(u * cycles * math.tau - self._wave_phase * 0.65)
+                env = math.sin(u * math.pi) ** 0.30
+                return cy + amp * env * math.sin(u * cycles * math.tau - phase)
 
             if cur_x < w - pad - 1.0:
-                right_p = QPainterPath()
-                r_span = (w - pad) - cur_x
-                r_steps = max(10, int(round(steps * (r_span / span))))
-                for i in range(r_steps + 1):
-                    px = cur_x + (i / float(r_steps)) * r_span
-                    py = _wave_y(px)
-                    if i == 0:
-                        right_p.moveTo(px, py)
-                    else:
-                        right_p.lineTo(px, py)
+                right_p = self._build_wave_path(cur_x, w - pad, _wave_y)
                 un_col = QColor(255, 255, 255, 86) if dark else QColor(20, 28, 48, 72)
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.setPen(QPen(un_col, 1.65, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
                 painter.drawPath(right_p)
 
             if cur_x > pad + 1.0:
-                left_p = QPainterPath()
-                l_span = cur_x - pad
-                l_steps = max(10, int(round(steps * (l_span / span))))
-                for i in range(l_steps + 1):
-                    px = pad + (i / float(l_steps)) * l_span
-                    py = _wave_y(px)
-                    if i == 0:
-                        left_p.moveTo(px, py)
-                    else:
-                        left_p.lineTo(px, py)
+                left_p = self._build_wave_path(pad, cur_x, _wave_y)
                 area_p = QPainterPath(left_p)
                 area_p.lineTo(cur_x, cy)
                 area_p.lineTo(pad, cy)
@@ -5448,38 +5453,25 @@ class WavyProgressBar(Fluid120HzProgressBar):
         cur_x = pad + frac * span
 
         if self.mini_wave:
-            # Dream App bottom mini-playbar horizontal sinusoidal wave + luminous dot
-            amp = (3.3 + 0.7 * ht) if self.is_playing else (2.1 + 0.5 * ht)
-            cycles = max(2.8, span / 95.0)
-            steps = max(36, int(round(span / 1.5)))
+            # Dream App bottom mini-playbar horizontal silky wave + luminous dot (1:1 phase loop)
+            amp = self._wave_amp if self._wave_amp > 0.05 else ((3.4 + 0.7 * ht) if self.is_playing else (1.8 + 0.4 * ht))
+            cycles = max(2.4, span / 110.0)
+            phase = self._wave_phase
 
             def _mini_y(px_val: float) -> float:
                 u = max(0.0, min(1.0, (px_val - pad) / span))
-                edge = min(u, 1.0 - u) / 0.14
-                env = 0.5 * (1.0 - math.cos(min(1.0, edge) * math.pi))
-                return cy + amp * env * math.sin(u * cycles * math.tau - self._wave_phase * 0.65)
+                env = math.sin(u * math.pi) ** 0.32
+                return cy + amp * env * math.sin(u * cycles * math.tau - phase)
 
             if cur_x < w - pad - 1.0:
-                rp = QPainterPath()
-                r_span = (w - pad) - cur_x
-                r_steps = max(8, int(round(steps * (r_span / span))))
-                for i in range(r_steps + 1):
-                    px = cur_x + (i / float(r_steps)) * r_span
-                    py = _mini_y(px)
-                    rp.moveTo(px, py) if i == 0 else rp.lineTo(px, py)
+                rp = self._build_wave_path(cur_x, w - pad, _mini_y)
                 un_col = QColor(255, 255, 255, 68) if dark else QColor(20, 28, 48, 56)
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.setPen(QPen(un_col, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
                 painter.drawPath(rp)
 
             if cur_x > pad + 1.0:
-                lp = QPainterPath()
-                l_span = cur_x - pad
-                l_steps = max(8, int(round(steps * (l_span / span))))
-                for i in range(l_steps + 1):
-                    px = pad + (i / float(l_steps)) * l_span
-                    py = _mini_y(px)
-                    lp.moveTo(px, py) if i == 0 else lp.lineTo(px, py)
+                lp = self._build_wave_path(pad, cur_x, _mini_y)
                 wg = QLinearGradient(QPointF(pad, cy), QPointF(cur_x, cy))
                 wg.setColorAt(0.0, QColor(acc_c.red(), acc_c.green(), acc_c.blue(), 190))
                 wg.setColorAt(1.0, QColor(acc_l.red(), acc_l.green(), acc_l.blue(), 250))
@@ -5701,8 +5693,8 @@ class AnimatedPlayPauseButton(QAbstractButton):
         self.timer.timeout.connect(self.animate_tick)
 
     def _wake(self):
-        self._last_tick = time.monotonic()
         if not self.timer.isActive():
+            self._last_tick = time.monotonic()
             self.timer.start(8)
 
     def set_playing(self, p: bool):
@@ -14071,7 +14063,7 @@ class AmbientBackdrop(QWidget):
         self._tint_anim.valueChanged.connect(self._tint_step)
 
     def advance_phase(self, dt: float):
-        self._phase = (self._phase + dt * 0.42) % (math.tau * 10.0)
+        self._phase += dt * 0.42
         self.update()
 
     def set_cover(self, pm):
