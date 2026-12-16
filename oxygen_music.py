@@ -144,7 +144,7 @@ UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "3.0.4"
+APP_VERSION = "3.0.5"
 GITHUB_REPO = "GODDark10251/OxygenMusic"
 
 
@@ -189,7 +189,7 @@ DEFAULT_SETTINGS = {
     "bg_dim": 62,
     "bg_video_offset": 0,
     "show_center_cover": True,     # album cover in the middle of the visualizer
-    "dot_cursor": True,            # clean Liquid Glass crystal pointer & hover lens (no glow)
+    "dot_cursor": True,            # 6-state Liquid Glass cursor system (Pointer, Halo, Scrub, Drag, Text, Sync)
     "liquid_glass_mouse": False,   # legacy key kept disabled (click ripple glow removed in v2.9.2)
     "viz_style": "aurora",         # aurora / wave / peaks / bars / dots
     "viz_color": "sync",           # sync / accent / rainbow / mono
@@ -2055,14 +2055,50 @@ class VideoUrlWorker(QThread):
 
 _DOT_CURSORS = {}
 
+
+def _rounded_poly_path(pts: list[QPointF], radii: list[float]) -> QPainterPath:
+    """Build a closed QPainterPath with per-vertex quadratic corner rounding."""
+    n = len(pts)
+    path = QPainterPath()
+    if n < 3:
+        return path
+    anchors = []
+    for i in range(n):
+        p_prev = pts[(i - 1) % n]
+        p_curr = pts[i]
+        p_next = pts[(i + 1) % n]
+        rad = float(radii[i]) if i < len(radii) else 1.0
+        v1 = p_prev - p_curr
+        v2 = p_next - p_curr
+        l1 = math.hypot(v1.x(), v1.y()) or 1.0
+        l2 = math.hypot(v2.x(), v2.y()) or 1.0
+        d1 = min(rad, l1 * 0.42)
+        d2 = min(rad, l2 * 0.42)
+        in_pt = QPointF(p_curr.x() + v1.x() / l1 * d1, p_curr.y() + v1.y() / l1 * d1)
+        out_pt = QPointF(p_curr.x() + v2.x() / l2 * d2, p_curr.y() + v2.y() / l2 * d2)
+        anchors.append((in_pt, p_curr, out_pt))
+    path.moveTo(anchors[0][2])
+    for i in range(1, n):
+        in_pt, ctrl, out_pt = anchors[i]
+        path.lineTo(in_pt)
+        path.quadTo(ctrl, out_pt)
+    path.lineTo(anchors[0][0])
+    path.quadTo(anchors[0][1], anchors[0][2])
+    path.closeSubpath()
+    return path
+
+
 def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q: int = 0, angle_q: int = 0) -> QCursor:
-    """2x HiDPI crisp Liquid Glass pointer & clear optical lens cursor (zero outer glow/trail)."""
+    """2x HiDPI 6-state OxygenMusic Liquid Glass Cursor System (Default, Hover, Scrub, Drag, Text, Sync)."""
     dark = bool(SETTINGS.get("dark", True))
-    key = (kind, int(hover_q), int(press_q), 0, 0, dark, ACCENT.rgb())
+    ang_q = int(angle_q) % 24 if kind == "sync" else 0
+    hq = max(0, min(4, int(hover_q)))
+    pq = max(0, min(4, int(press_q)))
+    key = (str(kind), hq, pq, 0, ang_q, dark)
     if key in _DOT_CURSORS:
         return _DOT_CURSORS[key]
-    if len(_DOT_CURSORS) > 480:
-        for _ in range(80):
+    if len(_DOT_CURSORS) > 512:
+        for _ in range(96):
             try:
                 _DOT_CURSORS.pop(next(iter(_DOT_CURSORS)))
             except StopIteration:
@@ -2074,72 +2110,359 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
     pm.setDevicePixelRatio(dpr)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    hv, pr = hover_q / 4.0, press_q / 4.0
-    acc = accent()
-    acc_hi = accent_light()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
+    cx, cy = logical / 2.0, logical / 2.0
+    c = QPointF(cx, cy)
+    hv, pr = hq / 4.0, pq / 4.0
+
+    # Signature OxygenMusic smoked-crystal + luminous ivory-amber palette
+    ivory = QColor(255, 249, 232)
+    amber_hi = QColor(252, 214, 140)
+    amber_mid = QColor(244, 180, 78)
+    amber_deep = QColor(196, 122, 32)
+    silver_hi = QColor(236, 240, 248)
+    silver_dim = QColor(168, 176, 194)
+
+    def _draw_amber_orb(center: QPointF, rad: float, halo_alpha: int = 120):
+        halo_r = rad * 2.6
+        hg = QRadialGradient(center, halo_r)
+        hg.setColorAt(0.0, QColor(amber_mid.red(), amber_mid.green(), amber_mid.blue(), halo_alpha))
+        hg.setColorAt(0.45, QColor(amber_mid.red(), amber_mid.green(), amber_mid.blue(), int(halo_alpha * 0.35)))
+        hg.setColorAt(1.0, QColor(amber_mid.red(), amber_mid.green(), amber_mid.blue(), 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(hg))
+        p.drawEllipse(center, halo_r, halo_r)
+
+        sg = QRadialGradient(QPointF(center.x() - rad * 0.32, center.y() - rad * 0.34), rad * 1.45)
+        sg.setColorAt(0.0, ivory)
+        sg.setColorAt(0.32, amber_hi)
+        sg.setColorAt(0.75, amber_mid)
+        sg.setColorAt(1.0, amber_deep)
+        p.setBrush(QBrush(sg))
+        p.setPen(QPen(QColor(255, 244, 214, 230), 0.7))
+        p.drawEllipse(center, rad, rad)
+
+    # ------------------------------------------------------------------
+    # 05 · Text · Glass I-Beam
+    # ------------------------------------------------------------------
     if kind == "text":
-        cx, cy = logical / 2.0, logical / 2.0
-        p.setPen(QPen(QColor(0, 0, 0, 95), 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawLine(QPointF(cx, cy - 9.0), QPointF(cx, cy + 9.0))
-        fg = QColor(246, 248, 255, 245) if dark else QColor(24, 28, 38, 240)
-        p.setPen(QPen(fg, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawLine(QPointF(cx, cy - 9.0), QPointF(cx, cy + 9.0))
-        p.drawLine(QPointF(cx - 2.8, cy - 9.0), QPointF(cx + 2.8, cy - 9.0))
-        p.drawLine(QPointF(cx - 2.8, cy + 9.0), QPointF(cx + 2.8, cy + 9.0))
-        p.end()
-        cur = QCursor(pm, logical // 2, logical // 2)
-        _DOT_CURSORS[key] = cur
-        return cur
+        h_half = 11.4
+        cap_w = 4.6
+        stem_w = 1.25
+        cap_h = 1.8
+        neck_y = h_half - cap_h - 1.7
 
-    if kind == "resize":
-        cx, cy = logical / 2.0, logical / 2.0
-        p.setPen(QPen(QColor(0, 0, 0, 105), 3.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        p.drawLine(QPointF(cx - 8.5, cy), QPointF(cx + 8.5, cy))
-        p.setPen(QPen(QColor(255, 255, 255, 245), 1.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        p.drawLine(QPointF(cx - 8.5, cy), QPointF(cx + 8.5, cy))
-        for sgn in (-1, 1):
-            tip = cx + sgn * 9.5
-            p.drawLine(QPointF(tip, cy), QPointF(tip - sgn * 3.8, cy - 3.4))
-            p.drawLine(QPointF(tip, cy), QPointF(tip - sgn * 3.8, cy + 3.4))
-        p.end()
-        cur = QCursor(pm, logical // 2, logical // 2)
-        _DOT_CURSORS[key] = cur
-        return cur
+        ibeam = QPainterPath()
+        ibeam.moveTo(cx - cap_w + 0.9, cy - h_half)
+        ibeam.lineTo(cx + cap_w - 0.9, cy - h_half)
+        ibeam.quadTo(QPointF(cx + cap_w, cy - h_half), QPointF(cx + cap_w, cy - h_half + cap_h * 0.5))
+        ibeam.quadTo(QPointF(cx + cap_w, cy - h_half + cap_h), QPointF(cx + cap_w - 0.9, cy - h_half + cap_h))
+        ibeam.cubicTo(
+            QPointF(cx + stem_w + 1.2, cy - h_half + cap_h),
+            QPointF(cx + stem_w, cy - neck_y),
+            QPointF(cx + stem_w, cy - neck_y + 1.0),
+        )
+        ibeam.lineTo(cx + stem_w, cy + neck_y - 1.0)
+        ibeam.cubicTo(
+            QPointF(cx + stem_w, cy + neck_y),
+            QPointF(cx + stem_w + 1.2, cy + h_half - cap_h),
+            QPointF(cx + cap_w - 0.9, cy + h_half - cap_h),
+        )
+        ibeam.quadTo(QPointF(cx + cap_w, cy + h_half - cap_h), QPointF(cx + cap_w, cy + h_half - cap_h * 0.5))
+        ibeam.quadTo(QPointF(cx + cap_w, cy + h_half), QPointF(cx + cap_w - 0.9, cy + h_half))
+        ibeam.lineTo(cx - cap_w + 0.9, cy + h_half)
+        ibeam.quadTo(QPointF(cx - cap_w, cy + h_half), QPointF(cx - cap_w, cy + h_half - cap_h * 0.5))
+        ibeam.quadTo(QPointF(cx - cap_w, cy + h_half - cap_h), QPointF(cx - cap_w + 0.9, cy + h_half - cap_h))
+        ibeam.cubicTo(
+            QPointF(cx - stem_w - 1.2, cy + h_half - cap_h),
+            QPointF(cx - stem_w, cy + neck_y),
+            QPointF(cx - stem_w, cy + neck_y - 1.0),
+        )
+        ibeam.lineTo(cx - stem_w, cy - neck_y + 1.0)
+        ibeam.cubicTo(
+            QPointF(cx - stem_w, cy - neck_y),
+            QPointF(cx - stem_w - 1.2, cy - h_half + cap_h),
+            QPointF(cx - cap_w + 0.9, cy - h_half + cap_h),
+        )
+        ibeam.quadTo(QPointF(cx - cap_w, cy - h_half + cap_h), QPointF(cx - cap_w, cy - h_half + cap_h * 0.5))
+        ibeam.quadTo(QPointF(cx - cap_w, cy - h_half), QPointF(cx - cap_w + 0.9, cy - h_half))
+        ibeam.closeSubpath()
 
-    if hv > 0.05:
-        c = QPointF(logical / 2.0, logical / 2.0)
-        ring_r = 11.8 + 3.4 * hv - 2.4 * pr
+        p.save()
+        p.translate(0.0, 0.8)
+        p.setPen(QPen(QColor(0, 0, 0, 88 if dark else 60), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(QColor(0, 0, 0, 48))
+        p.drawPath(ibeam)
+        p.restore()
 
-        # Ultra-clear crystal lens dome (pure transparent center, zero outer glow/aura)
-        fill_g = QRadialGradient(QPointF(c.x() - ring_r * 0.34, c.y() - ring_r * 0.34), ring_r * 1.45)
-        fill_g.setColorAt(0.0, QColor(255, 255, 255, int(72 * hv)))
-        fill_g.setColorAt(0.45, QColor(acc_hi.red(), acc_hi.green(), acc_hi.blue(), int(18 * hv)))
-        fill_g.setColorAt(0.84, QColor(acc.red(), acc.green(), acc.blue(), int(46 * hv)))
-        fill_g.setColorAt(1.0, QColor(255, 255, 255, int(70 * hv)))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(amber_mid.red(), amber_mid.green(), amber_mid.blue(), 64 if dark else 45), 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawPath(ibeam)
+
+        fill_g = QLinearGradient(QPointF(cx, cy - h_half), QPointF(cx, cy + h_half))
+        if dark:
+            fill_g.setColorAt(0.0, QColor(115, 108, 96, 138))
+            fill_g.setColorAt(0.5, QColor(42, 46, 58, 150))
+            fill_g.setColorAt(1.0, QColor(96, 86, 74, 138))
+            rim_top, rim_mid_c = QColor(255, 240, 200, 248), QColor(242, 180, 86, 238)
+        else:
+            fill_g.setColorAt(0.0, QColor(62, 66, 78, 185))
+            fill_g.setColorAt(0.5, QColor(34, 38, 48, 200))
+            fill_g.setColorAt(1.0, QColor(56, 60, 72, 185))
+            rim_top, rim_mid_c = QColor(255, 224, 152, 248), QColor(214, 138, 34, 242)
+
+        rim_g = QLinearGradient(QPointF(cx - 4.0, cy - h_half), QPointF(cx + 4.0, cy + h_half))
+        rim_g.setColorAt(0.0, rim_top)
+        rim_g.setColorAt(0.5, rim_mid_c)
+        rim_g.setColorAt(1.0, rim_top)
         p.setBrush(QBrush(fill_g))
+        p.setPen(QPen(QBrush(rim_g), 1.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawPath(ibeam)
 
-        # Song-synced chromatic dispersion rim (no fuzzy outer halo)
-        disp_rim = QLinearGradient(QPointF(c.x() - ring_r, c.y() - ring_r), QPointF(c.x() + ring_r, c.y() + ring_r))
-        disp_rim.setColorAt(0.0, QColor(255, 255, 255, 248))
-        disp_rim.setColorAt(0.32, QColor(acc_hi.red(), acc_hi.green(), acc_hi.blue(), 246))
-        disp_rim.setColorAt(0.68, QColor(acc.red(), acc.green(), acc.blue(), 242))
-        disp_rim.setColorAt(1.0, QColor(255, 255, 255, 240))
-        p.setPen(QPen(QBrush(disp_rim), 1.95))
+        p.setPen(QPen(QColor(255, 244, 214, 110 if dark else 85), 0.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(cx - 1.1, cy), QPointF(cx + 1.1, cy))
+        p.end()
+        cur = QCursor(pm, logical // 2, logical // 2)
+        _DOT_CURSORS[key] = cur
+        return cur
+
+    # ------------------------------------------------------------------
+    # 03 · Scrub · Playhead Needle
+    # ------------------------------------------------------------------
+    if kind == "scrub":
+        nh = 14.2 - 1.0 * pr
+        nw = 1.45
+        rod = QRectF(cx - nw, cy - nh, nw * 2.0, nh * 2.0)
+
+        p.save()
+        p.translate(0.0, 0.9)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 82))
+        p.drawRoundedRect(rod.adjusted(-0.5, -0.5, 0.5, 0.5), nw + 0.5, nw + 0.5)
+        p.restore()
+
+        # Subtle left/right horizontal scrub micro-arrows
+        arr_col = QColor(silver_hi.red(), silver_hi.green(), silver_hi.blue(), 196 if dark else 210) if dark else QColor(42, 48, 64, 210)
+        p.setPen(QPen(QColor(0, 0, 0, 90), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        for sgn in (-1.0, 1.0):
+            x0, x1 = cx + sgn * 5.0, cx + sgn * 9.0
+            p.drawLine(QPointF(x0, cy), QPointF(x1, cy))
+            p.drawLine(QPointF(x1, cy), QPointF(x1 - sgn * 2.1, cy - 1.9))
+            p.drawLine(QPointF(x1, cy), QPointF(x1 - sgn * 2.1, cy + 1.9))
+        p.setPen(QPen(arr_col, 1.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        for sgn in (-1.0, 1.0):
+            x0, x1 = cx + sgn * 5.0, cx + sgn * 9.0
+            p.drawLine(QPointF(x0, cy), QPointF(x1, cy))
+            p.drawLine(QPointF(x1, cy), QPointF(x1 - sgn * 2.1, cy - 1.9))
+            p.drawLine(QPointF(x1, cy), QPointF(x1 - sgn * 2.1, cy + 1.9))
+
+        rod_bg = QLinearGradient(QPointF(cx - nw, cy - nh), QPointF(cx + nw, cy + nh))
+        if dark:
+            rod_bg.setColorAt(0.0, QColor(126, 132, 148, 170))
+            rod_bg.setColorAt(0.5, QColor(52, 56, 68, 185))
+            rod_bg.setColorAt(1.0, QColor(88, 94, 110, 170))
+        else:
+            rod_bg.setColorAt(0.0, QColor(74, 80, 96, 200))
+            rod_bg.setColorAt(0.5, QColor(36, 40, 52, 212))
+            rod_bg.setColorAt(1.0, QColor(62, 68, 82, 200))
+        p.setBrush(QBrush(rod_bg))
+        p.setPen(QPen(QColor(232, 238, 248, 210), 0.9))
+        p.drawRoundedRect(rod, nw, nw)
+
+        fil_g = QLinearGradient(QPointF(cx, cy - nh * 0.85), QPointF(cx, cy + nh * 0.85))
+        fil_g.setColorAt(0.0, QColor(255, 224, 152, 0))
+        fil_g.setColorAt(0.28, QColor(246, 192, 92, 210))
+        fil_g.setColorAt(0.50, QColor(255, 248, 224, 250))
+        fil_g.setColorAt(0.72, QColor(246, 192, 92, 210))
+        fil_g.setColorAt(1.0, QColor(255, 224, 152, 0))
+        p.setPen(QPen(QBrush(fil_g), 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(cx, cy - nh * 0.82), QPointF(cx, cy + nh * 0.82))
+
+        _draw_amber_orb(c, 2.95 + 0.35 * pr, halo_alpha=125)
+        p.end()
+        cur = QCursor(pm, logical // 2, logical // 2)
+        _DOT_CURSORS[key] = cur
+        return cur
+
+    # ------------------------------------------------------------------
+    # 04 · Drag · Precision Grip (sliders & splitters)
+    # ------------------------------------------------------------------
+    if kind in ("drag", "resize"):
+        rg = 11.4 - 0.9 * pr
+        band_w = 2.6
+
+        # Subtle cardinal outer alignment ticks
+        tick_col = QColor(220, 226, 238, 96) if dark else QColor(42, 48, 64, 108)
+        p.setPen(QPen(tick_col, 0.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        for dx, dy in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)):
+            p.drawLine(QPointF(cx + dx * (rg + 3.2), cy + dy * (rg + 3.2)),
+                       QPointF(cx + dx * (rg + 5.2), cy + dy * (rg + 5.2)))
+
+        # Contact shadow under outer glass ring
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(0, 0, 0, 74), band_w + 1.4))
+        p.drawEllipse(QPointF(cx, cy + 0.8), rg, rg)
+
+        # Frosted smoked-crystal torus ring
+        ring_fill = QLinearGradient(QPointF(cx - rg, cy - rg), QPointF(cx + rg, cy + rg))
+        if dark:
+            ring_fill.setColorAt(0.0, QColor(186, 192, 206, 152))
+            ring_fill.setColorAt(0.5, QColor(92, 98, 112, 134))
+            ring_fill.setColorAt(1.0, QColor(148, 154, 168, 146))
+        else:
+            ring_fill.setColorAt(0.0, QColor(88, 94, 112, 188))
+            ring_fill.setColorAt(0.5, QColor(46, 52, 66, 178))
+            ring_fill.setColorAt(1.0, QColor(74, 80, 96, 184))
+        p.setPen(QPen(QBrush(ring_fill), band_w))
+        p.drawEllipse(c, rg, rg)
+
+        # Specular outer & inner bevel hairlines
+        outer_rim = QLinearGradient(QPointF(cx - rg, cy - rg), QPointF(cx + rg, cy + rg))
+        outer_rim.setColorAt(0.0, QColor(255, 255, 255, 232))
+        outer_rim.setColorAt(0.45, QColor(218, 224, 238, 175))
+        outer_rim.setColorAt(1.0, QColor(246, 212, 150, 178))
+        p.setPen(QPen(QBrush(outer_rim), 1.0))
+        p.drawEllipse(c, rg + band_w * 0.48, rg + band_w * 0.48)
+        p.setPen(QPen(QColor(225, 232, 245, 135), 0.8))
+        p.drawEllipse(c, rg - band_w * 0.48, rg - band_w * 0.48)
+
+        # Four crisp inner cardinal precision arrows (← → ↑ ↓)
+        arr_in = QColor(238, 242, 250, 222) if dark else QColor(248, 250, 255, 235)
+        p.setPen(QPen(QColor(0, 0, 0, 95), 2.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        for dx, dy in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)):
+            p0 = QPointF(cx + dx * 4.5, cy + dy * 4.5)
+            p1 = QPointF(cx + dx * (rg - 2.6), cy + dy * (rg - 2.6))
+            px, py = -dy, dx
+            p.drawLine(p0, p1)
+            p.drawLine(p1, QPointF(p1.x() - dx * 2.0 + px * 1.7, p1.y() - dy * 2.0 + py * 1.7))
+            p.drawLine(p1, QPointF(p1.x() - dx * 2.0 - px * 1.7, p1.y() - dy * 2.0 - py * 1.7))
+        p.setPen(QPen(arr_in, 1.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        for dx, dy in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)):
+            p0 = QPointF(cx + dx * 4.5, cy + dy * 4.5)
+            p1 = QPointF(cx + dx * (rg - 2.6), cy + dy * (rg - 2.6))
+            px, py = -dy, dx
+            p.drawLine(p0, p1)
+            p.drawLine(p1, QPointF(p1.x() - dx * 2.0 + px * 1.7, p1.y() - dy * 2.0 + py * 1.7))
+            p.drawLine(p1, QPointF(p1.x() - dx * 2.0 - px * 1.7, p1.y() - dy * 2.0 - py * 1.7))
+
+        _draw_amber_orb(c, 3.15 - 0.25 * pr, halo_alpha=128)
+        p.end()
+        cur = QCursor(pm, logical // 2, logical // 2)
+        _DOT_CURSORS[key] = cur
+        return cur
+
+    # ------------------------------------------------------------------
+    # 06 · Sync · Rotating Arc
+    # ------------------------------------------------------------------
+    if kind == "sync":
+        rs = 11.2
+        ang_deg = float(ang_q) * 15.0
+        arc_box = QRectF(-rs, -rs, rs * 2.0, rs * 2.0)
+
+        p.save()
+        p.translate(cx, cy)
+        p.rotate(ang_deg)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
+        for arm in (0.0, 180.0):
+            p.save()
+            p.rotate(arm)
+
+            # Soft fading motion wake behind the leading amber arc
+            for trail_span, w_pen, a_pen in ((64.0, 3.8, 24), (44.0, 3.0, 48), (24.0, 2.2, 74)):
+                tp = QPainterPath()
+                tp.arcMoveTo(arc_box, 12.0 - trail_span)
+                tp.arcTo(arc_box, 12.0 - trail_span, trail_span)
+                p.setPen(QPen(QColor(amber_mid.red(), amber_mid.green(), amber_mid.blue(), a_pen), w_pen,
+                              Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawPath(tp)
+
+            main_arc = QPainterPath()
+            main_arc.arcMoveTo(arc_box, 14.0)
+            main_arc.arcTo(arc_box, 14.0, 108.0)
+
+            p.setPen(QPen(QColor(amber_mid.red(), amber_mid.green(), amber_mid.blue(), 68 if dark else 54), 5.6,
+                          Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawPath(main_arc)
+
+            body_g = QLinearGradient(QPointF(rs, -rs * 0.2), QPointF(-rs * 0.6, -rs * 0.8))
+            if dark:
+                body_g.setColorAt(0.0, QColor(amber_deep.red(), amber_deep.green(), amber_deep.blue(), 196))
+                body_g.setColorAt(0.5, QColor(amber_mid.red(), amber_mid.green(), amber_mid.blue(), 245))
+                body_g.setColorAt(1.0, ivory)
+            else:
+                body_g.setColorAt(0.0, QColor(176, 98, 16, 220))
+                body_g.setColorAt(0.55, QColor(226, 146, 36, 248))
+                body_g.setColorAt(1.0, QColor(255, 224, 150, 255))
+            p.setPen(QPen(QBrush(body_g), 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawPath(main_arc)
+
+            hi_arc = QPainterPath()
+            hi_arc.arcMoveTo(arc_box, 54.0)
+            hi_arc.arcTo(arc_box, 54.0, 66.0)
+            p.setPen(QPen(QColor(255, 250, 236, 230 if dark else 190), 1.05, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawPath(hi_arc)
+            p.restore()
+
+        p.restore()
+        p.end()
+        cur = QCursor(pm, logical // 2, logical // 2)
+        _DOT_CURSORS[key] = cur
+        return cur
+
+    # ------------------------------------------------------------------
+    # 02 · Hover · Translucent Halo Ring
+    # ------------------------------------------------------------------
+    if kind == "hover" or hv > 0.05:
+        hv_eff = max(0.25, hv) if kind == "hover" else hv
+        ring_r = 10.4 + 2.4 * hv_eff - 1.9 * pr
+        band_w = 3.2
+
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        # Soft warm amber halo hugging only the torus perimeter
+        for w_glow, a_glow in ((6.8, int(34 * hv_eff)), (4.8, int(68 * hv_eff))):
+            p.setPen(QPen(QColor(amber_mid.red(), amber_mid.green(), amber_mid.blue(), a_glow), w_glow))
+            p.drawEllipse(c, ring_r, ring_r)
+
+        # Frosted translucent smoked-ivory glass torus fill (hollow center)
+        torus_g = QLinearGradient(QPointF(cx - ring_r, cy - ring_r), QPointF(cx + ring_r, cy + ring_r))
+        if dark:
+            torus_g.setColorAt(0.0, QColor(255, 248, 234, int(150 * hv_eff)))
+            torus_g.setColorAt(0.48, QColor(224, 198, 152, int(102 * hv_eff)))
+            torus_g.setColorAt(1.0, QColor(172, 162, 148, int(92 * hv_eff)))
+        else:
+            torus_g.setColorAt(0.0, QColor(255, 242, 212, int(195 * hv_eff)))
+            torus_g.setColorAt(0.50, QColor(208, 156, 82, int(152 * hv_eff)))
+            torus_g.setColorAt(1.0, QColor(120, 96, 68, int(146 * hv_eff)))
+        p.setPen(QPen(QBrush(torus_g), band_w))
         p.drawEllipse(c, ring_r, ring_r)
 
+        rim_g = QLinearGradient(QPointF(cx - ring_r, cy - ring_r), QPointF(cx + ring_r, cy + ring_r))
+        if dark:
+            rim_g.setColorAt(0.0, QColor(255, 250, 236, int(248 * hv_eff)))
+            rim_g.setColorAt(0.45, QColor(amber_hi.red(), amber_hi.green(), amber_hi.blue(), int(228 * hv_eff)))
+            rim_g.setColorAt(1.0, QColor(amber_mid.red(), amber_mid.green(), amber_mid.blue(), int(218 * hv_eff)))
+        else:
+            rim_g.setColorAt(0.0, QColor(255, 244, 214, int(245 * hv_eff)))
+            rim_g.setColorAt(0.48, QColor(224, 152, 46, int(238 * hv_eff)))
+            rim_g.setColorAt(1.0, QColor(178, 108, 22, int(232 * hv_eff)))
+        p.setPen(QPen(QBrush(rim_g), 1.05))
+        p.drawEllipse(c, ring_r + band_w * 0.48, ring_r + band_w * 0.48)
+        p.setPen(QPen(QColor(255, 244, 218, int(180 * hv_eff)) if dark else QColor(186, 118, 28, int(185 * hv_eff)), 0.9))
+        p.drawEllipse(c, ring_r - band_w * 0.48, ring_r - band_w * 0.48)
+
         cres = QPainterPath()
-        cres.arcMoveTo(QRectF(c.x() - ring_r * 0.78, c.y() - ring_r * 0.78, ring_r * 1.56, ring_r * 1.56), 112.0)
-        cres.arcTo(QRectF(c.x() - ring_r * 0.78, c.y() - ring_r * 0.78, ring_r * 1.56, ring_r * 1.56), 112.0, 68.0)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QColor(255, 255, 255, int(220 * hv)), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        cres_box = QRectF(cx - ring_r, cy - ring_r, ring_r * 2.0, ring_r * 2.0)
+        cres.arcMoveTo(cres_box, 108.0)
+        cres.arcTo(cres_box, 108.0, 66.0)
+        p.setPen(QPen(QColor(255, 255, 255, int(220 * hv_eff)), 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawPath(cres)
 
         caust = QPainterPath()
-        caust.arcMoveTo(QRectF(c.x() - ring_r * 0.80, c.y() - ring_r * 0.80, ring_r * 1.60, ring_r * 1.60), -68.0)
-        caust.arcTo(QRectF(c.x() - ring_r * 0.80, c.y() - ring_r * 0.80, ring_r * 1.60, ring_r * 1.60), -68.0, 56.0)
-        p.setPen(QPen(QColor(acc_hi.red(), acc_hi.green(), acc_hi.blue(), int(185 * hv)), 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        caust.arcMoveTo(cres_box, -72.0)
+        caust.arcTo(cres_box, -72.0, 58.0)
+        p.setPen(QPen(QColor(amber_hi.red(), amber_hi.green(), amber_hi.blue(), int(185 * hv_eff)), 1.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         p.drawPath(caust)
 
         p.end()
@@ -2147,49 +2470,77 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
         _DOT_CURSORS[key] = cur
         return cur
 
-    # Sculpted frosted Liquid Glass crystal pointer (crisp bevel, zero radial glow or trail)
-    ox, oy = 8.0, 5.5
-    arrow = QPainterPath()
-    arrow.moveTo(ox, oy)
-    arrow.lineTo(ox + 0.3, oy + 17.4)
-    arrow.lineTo(ox + 4.9, oy + 13.1)
-    arrow.lineTo(ox + 8.0, oy + 19.6)
-    arrow.lineTo(ox + 10.6, oy + 18.4)
-    arrow.lineTo(ox + 7.4, oy + 11.9)
-    arrow.lineTo(ox + 13.4, oy + 11.3)
-    arrow.closeSubpath()
+    # ------------------------------------------------------------------
+    # 01 · Default · Aero Glass Pointer
+    # ------------------------------------------------------------------
+    ox, oy = 12.0, 8.0
+    arrow_pts = [
+        QPointF(ox, oy),                  # sharp-rounded tip
+        QPointF(ox + 0.8, oy + 18.0),     # bottom-left wing corner
+        QPointF(ox + 5.7, oy + 13.7),     # inner left notch
+        QPointF(ox + 9.2, oy + 20.5),     # swallowtail left bottom
+        QPointF(ox + 12.6, oy + 18.9),    # swallowtail right bottom
+        QPointF(ox + 9.0, oy + 12.1),     # inner right notch
+        QPointF(ox + 15.5, oy + 11.2),    # right wing corner
+    ]
+    arrow = _rounded_poly_path(arrow_pts, [0.45, 1.35, 0.95, 1.25, 1.25, 0.95, 1.35])
 
-    # Thin crisp contact shadow for legibility on light/dark glass (zero wide colored glow)
+    # Soft contact shadow beneath floating pointer
     p.save()
-    p.translate(0.0, 1.1)
-    p.setPen(QPen(QColor(0, 0, 0, 44), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-    p.setBrush(QColor(0, 0, 0, 32))
+    p.translate(0.5, 1.35)
+    p.setPen(QPen(QColor(0, 0, 0, 52 if dark else 44), 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.setBrush(QColor(0, 0, 0, 62 if dark else 48))
     p.drawPath(arrow)
     p.restore()
 
-    fill_g = QLinearGradient(QPointF(ox, oy), QPointF(ox + 12, oy + 18))
-    if dark:
-        fill_g.setColorAt(0.0, QColor(255, 255, 255, 232))
-        fill_g.setColorAt(0.45, QColor(acc_hi.red(), acc_hi.green(), acc_hi.blue(), 224))
-        fill_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 238))
-        rim_g = QLinearGradient(QPointF(ox, oy), QPointF(ox + 12, oy + 18))
-        rim_g.setColorAt(0.0, QColor(255, 255, 255, 252))
-        rim_g.setColorAt(0.48, QColor(acc_hi.red(), acc_hi.green(), acc_hi.blue(), 242))
-        rim_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 248))
-    else:
-        fill_g.setColorAt(0.0, QColor(250, 252, 255, 240))
-        fill_g.setColorAt(0.45, QColor(acc_hi.red(), acc_hi.green(), acc_hi.blue(), 230))
-        fill_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 242))
-        rim_g = QLinearGradient(QPointF(ox, oy), QPointF(ox + 12, oy + 18))
-        rim_g.setColorAt(0.0, QColor(255, 255, 255, 248))
-        rim_g.setColorAt(0.50, QColor(acc.red(), acc.green(), acc.blue(), 235))
-        rim_g.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 245))
-    p.setPen(QPen(QBrush(rim_g), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-    p.setBrush(QBrush(fill_g))
+    # Subtle tight luminous ivory-amber rim halo (or dark micro-halo on light glass)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(QColor(amber_mid.red(), amber_mid.green(), amber_mid.blue(), 66) if dark else QColor(20, 26, 40, 56), 2.5,
+                  Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
     p.drawPath(arrow)
 
-    p.setPen(QPen(QColor(255, 255, 255, 225), 1.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-    p.drawLine(QPointF(ox + 1.2, oy + 2.2), QPointF(ox + 1.4, oy + 13.0))
+    # Smoked translucent crystal interior
+    body_g = QLinearGradient(QPointF(ox, oy), QPointF(ox + 13.5, oy + 18.5))
+    if dark:
+        body_g.setColorAt(0.0, QColor(148, 154, 168, 148))
+        body_g.setColorAt(0.38, QColor(62, 66, 78, 168))
+        body_g.setColorAt(1.0, QColor(34, 37, 48, 184))
+    else:
+        body_g.setColorAt(0.0, QColor(74, 80, 96, 206))
+        body_g.setColorAt(0.42, QColor(38, 42, 54, 218))
+        body_g.setColorAt(1.0, QColor(24, 27, 38, 226))
+
+    rim_g = QLinearGradient(QPointF(ox, oy), QPointF(ox + 15.0, oy + 19.0))
+    if dark:
+        rim_g.setColorAt(0.0, QColor(255, 250, 236, 255))
+        rim_g.setColorAt(0.28, QColor(amber_hi.red(), amber_hi.green(), amber_hi.blue(), 248))
+        rim_g.setColorAt(0.64, QColor(silver_hi.red(), silver_hi.green(), silver_hi.blue(), 218))
+        rim_g.setColorAt(1.0, QColor(silver_dim.red(), silver_dim.green(), silver_dim.blue(), 196))
+    else:
+        rim_g.setColorAt(0.0, QColor(255, 236, 188, 255))
+        rim_g.setColorAt(0.32, QColor(226, 152, 42, 252))
+        rim_g.setColorAt(0.70, QColor(186, 194, 212, 240))
+        rim_g.setColorAt(1.0, QColor(126, 134, 154, 235))
+
+    p.setBrush(QBrush(body_g))
+    p.setPen(QPen(QBrush(rim_g), 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.drawPath(arrow)
+
+    # Interior refraction facet glint & top-left blade ivory flare
+    p.save()
+    p.setClipPath(arrow)
+    facet_g = QLinearGradient(QPointF(ox, oy), QPointF(ox + 9.0, oy + 9.5))
+    facet_g.setColorAt(0.0, QColor(255, 248, 232, 68))
+    facet_g.setColorAt(0.55, QColor(255, 255, 255, 22))
+    facet_g.setColorAt(1.0, QColor(255, 255, 255, 0))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(facet_g))
+    p.drawPath(arrow)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(QColor(255, 250, 236, 195), 0.9, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.drawLine(QPointF(ox + 1.15, oy + 2.1), QPointF(ox + 1.75, oy + 14.8))
+    p.restore()
+
     p.end()
     cur = QCursor(pm, int(ox), int(oy))
     _DOT_CURSORS[key] = cur
@@ -8134,7 +8485,7 @@ class CustomizeDialog(LiquidGlassDialog):
 
         self.sw_dot = LiquidToggleSwitch(SETTINGS["dot_cursor"])
         self.sw_dot.toggled.connect(lambda c: (self.set_setting("dot_cursor", bool(c)), self.win.update_dot_cursor(force=True)))
-        fx_card.add_row("Liquid Glass Crystal Cursor", "Clean frosted glass arrow & clear optical lens pointer (no glow)", self.sw_dot)
+        fx_card.add_row("Liquid Glass Cursor System", "6-state crystal cursor (Pointer, Halo, Scrub, Drag, I-Beam, Sync)", self.sw_dot)
 
         self.combo_fx = GlassComboBox()
         for label, key in (("Full 60/120 Hz Glass", "full"),
@@ -14860,7 +15211,7 @@ class LyricsPanel(QWidget):
         self._prev_orb_pulse = 0.0
         self._last_tick = time.monotonic()
         self.setMouseTracking(True)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._anim = QTimer(self)
         self._anim.timeout.connect(self._tick)
@@ -14896,6 +15247,7 @@ class LyricsPanel(QWidget):
         self.target_scroll_y = 0.0
         self._manual_until = 0.0
         self.empty_text = "Searching lyrics…" if self.loading else "Play a song to view synchronized lyrics"
+        self.setCursor(Qt.CursorShape.ArrowCursor)
         self._relayout_blocks()
         self.update()
 
@@ -15071,12 +15423,14 @@ class LyricsPanel(QWidget):
                 break
         if hi != self.hover_idx:
             self.hover_idx = hi
+            self.setCursor(Qt.CursorShape.PointingHandCursor if hi >= 0 else Qt.CursorShape.ArrowCursor)
             self.setToolTip("Click to seek · Right-click to sync this line to now" if hi >= 0 else "")
             self.update()
 
     def leaveEvent(self, event):
         if self.hover_idx != -1:
             self.hover_idx = -1
+            self.setCursor(Qt.CursorShape.ArrowCursor)
             self.setToolTip("")
             self.update()
 
@@ -18147,6 +18501,7 @@ class OxygenMusic(QMainWindow):
             return
         self.lib_hint.setText("Loading…")
         self.lib_hint.show()
+        self._lib_loading = True
         fns = {"playlists": lambda: client.playlists(), "albums": lambda: client.albums("name", 0, 300),
                "artists": lambda: client.artists()}
         self.run_api(fns[key], lambda items: self._library_loaded(token, key, items),
@@ -18155,11 +18510,13 @@ class OxygenMusic(QMainWindow):
     def _library_loaded(self, token, key, items):
         if token != self._lib_token:
             return
+        self._lib_loading = False
         self._lib_cache[key] = items
         self._fill_library(key, items)
 
     def _library_failed(self, token, msg):
         if token == self._lib_token:
+            self._lib_loading = False
             self.lib_hint.setText(msg)
             self.lib_hint.show()
 
@@ -19038,6 +19395,7 @@ class OxygenMusic(QMainWindow):
 
         # 3. Search Official Online Songs + Artists + Albums concurrently
         online_src = "official" if src == "all" else src
+        self._search_busy = True
         w = DiscoverSearchWorker(q, source=online_src, limit=35, include_collections=True)
         w.results_signal.connect(lambda ok, res, err, t=token, s_lbl=online_src: self._search_online_done(t, ok, res, err, s_lbl))
         w.collections_signal.connect(lambda arts, albs, t=token: self._search_online_collections_done(t, arts, albs))
@@ -19074,6 +19432,7 @@ class OxygenMusic(QMainWindow):
     def _search_online_done(self, token: int, ok: bool, res: list, err: str, online_src: str = "official"):
         if token != self._search_token:
             return
+        self._search_busy = False
         pg = self.page_home
         if ok and res:
             self._merge_search_online(online_src, res)
@@ -19923,24 +20282,82 @@ class OxygenMusic(QMainWindow):
     def resync_bg_video(self, force=True):
         pass
 
-    # ===================== red dot mouse pointer =====================
+    # ===================== Liquid Glass 6-State Cursor System =====================
     def init_dot_cursor(self):
         self._dot_kind = None
         self._dot_key = None
         self._dot_active = False
-        self._dot_hover = 0.0           # eased 0..1: ring opens over clickable things
-        self._dot_press = 0.0           # eased 0..1: ring closes while the button is down
-        self._dot_vx = 0.0
-        self._dot_vy = 0.0
-        self._dot_spd = 0.0
-        self._dot_last_mono = time.monotonic()
+        self._dot_hover = 0.0           # eased 0..1: halo ring opens over clickable controls
+        self._dot_press = 0.0           # eased 0..1: tightens while button is held
+        self._dot_drag_lock = None      # keeps scrub/drag active while dragging even off-axis
+        self._dot_last_extra = "normal"
         self._dot_last_pos = None
         self._dot_last_btn = None
         self._dot_last_goal = 0.0
         self.dot_timer = QTimer(self)
         self.dot_timer.timeout.connect(self.update_dot_cursor)
-        self.dot_timer.start(10)        # crisp ~100 Hz motion blur sampling
+        self.dot_timer.start(16)        # smooth 60 Hz hover morphing & sync arc spin
         self.update_dot_cursor(force=True)
+
+    def _detect_cursor_intent(self, w, pressed: bool) -> tuple[str, float]:
+        if pressed and self._dot_drag_lock in ("scrub", "drag"):
+            return self._dot_drag_lock, 0.0
+        if not pressed:
+            self._dot_drag_lock = None
+
+        shape = w.cursor().shape() if w is not None else None
+        is_media_busy = (
+            hasattr(self, "player")
+            and self.player.mediaStatus() in (QMediaPlayer.MediaStatus.LoadingMedia, QMediaPlayer.MediaStatus.StalledMedia)
+        )
+        is_sync_busy = (
+            is_media_busy
+            or (getattr(self, "_eq_swap", None) is not None)
+            or bool(getattr(self, "_lib_loading", False))
+            or bool(getattr(self, "_search_busy", False))
+            or bool(getattr(self, "_update_state", {}).get("busy", False))
+        )
+
+        # 03 · Scrub · Playhead Needle (wave timeline & progress bars)
+        if w is not None and isinstance(w, Fluid120HzProgressBar):
+            if pressed:
+                self._dot_drag_lock = "scrub"
+            return "scrub", 0.0
+
+        # 04 · Drag · Precision Grip (volume sliders, EQ bands, resize handle)
+        if w is not None and (
+            isinstance(w, (FluidVolumeSlider, QSlider, SidebarResizeHandle))
+            or shape in (Qt.CursorShape.SplitHCursor, Qt.CursorShape.SizeHorCursor,
+                         Qt.CursorShape.SizeVerCursor, Qt.CursorShape.SizeAllCursor)
+        ):
+            if pressed:
+                self._dot_drag_lock = "drag"
+            return "drag", 0.0
+
+        # 05 · Text · Glass I-Beam (inputs / search bars)
+        if w is not None and (shape == Qt.CursorShape.IBeamCursor or isinstance(w, (QLineEdit, QTextEdit))):
+            return "text", 0.0
+
+        # 06 · Sync · Rotating Arc (explicit wait cursor, server pill while syncing, lyrics searching, or active loading over neutral canvas)
+        if (
+            shape in (Qt.CursorShape.WaitCursor, Qt.CursorShape.BusyCursor)
+            or (w is getattr(self, "server_btn", None) and getattr(self, "_lib_loading", False))
+            or (isinstance(w, LyricsPanel) and getattr(w, "loading", False))
+        ):
+            return "sync", 0.0
+
+        # 02 · Hover · Translucent Halo Ring (interactive controls)
+        if w is not None and w.isEnabled() and (
+            shape == Qt.CursorShape.PointingHandCursor
+            or isinstance(w, (QAbstractButton, QComboBox))
+        ):
+            return "normal", 1.0
+
+        if is_sync_busy:
+            return "sync", 0.0
+
+        # 01 · Default · Aero Glass Pointer
+        return "normal", 0.0
 
     def update_dot_cursor(self, force=False):
         cur_pos = QCursor.pos()
@@ -19953,33 +20370,35 @@ class OxygenMusic(QMainWindow):
         pressed = bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
         prev_pos = self._dot_last_pos
         moved = (cur_pos != prev_pos) or (pressed != self._dot_last_btn)
+        was_sync = (getattr(self, "_dot_last_extra", "normal") == "sync")
 
-        if not force and not moved and self._dot_hover == self._dot_last_goal and self._dot_press in (0.0, 1.0):
+        if not force and not moved and not was_sync and self._dot_hover == self._dot_last_goal and self._dot_press in (0.0, 1.0):
             return
-        if moved or force:
+        if moved or force or was_sync:
             self._dot_last_pos = cur_pos
             self._dot_last_btn = pressed
             w = QApplication.widgetAt(cur_pos)
-            shape = w.cursor().shape() if w is not None else None
-            extra, hover_goal = "normal", 0.0
-            if shape == Qt.CursorShape.PointingHandCursor:
-                hover_goal = 1.0
-            elif shape == Qt.CursorShape.IBeamCursor:
-                extra = "text"
-            elif shape in (Qt.CursorShape.SplitHCursor, Qt.CursorShape.SizeHorCursor):
-                extra, hover_goal = "resize", 1.0
+            extra, hover_goal = self._detect_cursor_intent(w, pressed)
             self._dot_last_extra = extra
             self._dot_last_goal = hover_goal
         else:
             extra, hover_goal = getattr(self, "_dot_last_extra", "normal"), self._dot_last_goal
+
         self._dot_hover += (hover_goal - self._dot_hover) * 0.5
         self._dot_press += ((1.0 if pressed else 0.0) - self._dot_press) * 0.6
         if abs(hover_goal - self._dot_hover) < 0.07:
             self._dot_hover = hover_goal
         if abs((1.0 if pressed else 0.0) - self._dot_press) < 0.07:
             self._dot_press = 1.0 if pressed else 0.0
-        self._dot_kind = "press" if pressed else ("hover" if hover_goal else extra)
-        key = (extra, round(self._dot_hover * 4), round(self._dot_press * 4), 0, 0)
+
+        if extra in ("scrub", "drag", "text", "sync"):
+            self._dot_hover = 0.0
+            self._dot_last_goal = 0.0
+
+        ang_q = int((time.monotonic() * 26.0) % 24) if extra == "sync" else 0
+        disp_kind = extra if extra != "normal" else ("hover" if self._dot_hover > 0.05 else "normal")
+        self._dot_kind = "press" if pressed else disp_kind
+        key = (extra, round(self._dot_hover * 4), round(self._dot_press * 4), 0, ang_q)
         if key == self._dot_key and self._dot_active and not force:
             return
         self._dot_key = key
