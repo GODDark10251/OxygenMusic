@@ -144,7 +144,7 @@ UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "3.0.3"
+APP_VERSION = "3.0.4"
 GITHUB_REPO = "GODDark10251/OxygenMusic"
 
 
@@ -4318,7 +4318,6 @@ class _LiveSpectrumAnalyzer:
 # -------------------------------------------------------------------------
 class PureVisualizerStage(QWidget):
     video_tint_changed = pyqtSignal(object)
-    double_clicked = pyqtSignal()
 
     def __init__(self, is_dark=True, parent=None):
         super().__init__(parent)
@@ -4346,7 +4345,6 @@ class PureVisualizerStage(QWidget):
         self.viz_gain = 1.0
         self.show_bars = True
         self.has_search = True
-        self.cover_in_card = True    # False in fullscreen so stage paints album cover directly
         self.peak_heights = np.zeros(self.num_bars_half, dtype=np.float32)
         self.tint = None             # colour taken from the album art (None = song/accent color)
         self.cover_pm = None
@@ -4388,13 +4386,6 @@ class PureVisualizerStage(QWidget):
         self._last_tick = time.monotonic()
         if not self.anim_timer.isActive():
             self.anim_timer.start(8)  # locked 120 Hz stage updates
-
-    def mouseDoubleClickEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.double_clicked.emit()
-            event.accept()
-            return
-        super().mouseDoubleClickEvent(event)
 
     def set_playing(self, playing: bool):
         self.playing = bool(playing)
@@ -4718,44 +4709,13 @@ class PureVisualizerStage(QWidget):
         self.video_alpha = 0.0
         self.video_target = 0.0
 
-    def cover_layout(self, w, h):
-        """Album cover centred in fullscreen mode."""
-        pm = self.cover_pm
-        if not self.show_cover or pm is None or pm.isNull() or h < 360:
-            return None
-        s = min(max(160.0, min(320.0, w * 0.28)), h * 0.42)
-        return QRectF(w / 2.0 - s / 2.0, h * 0.44 - s / 2.0, s, s)
-
-    def draw_cover(self, painter, w, h):
-        rect = self.cover_layout(w, h)
-        if rect is None:
-            return
-        painter.save()
-        e = 1.0 - (1.0 - self.cover_in) ** 3
-        if e < 0.999:
-            painter.setOpacity(e)
-            sc = 0.94 + 0.06 * e
-            cen = rect.center()
-            painter.translate(cen.x(), cen.y() + (1.0 - e) * 8.0)
-            painter.scale(sc, sc)
-            painter.translate(-cen.x(), -cen.y())
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        clip = QPainterPath()
-        clip.addRoundedRect(rect, 28.0, 28.0)
-        painter.setClipPath(clip)
-        painter.drawPixmap(rect.toRect(), self.cover_pm)
-        painter.setClipping(False)
-        draw_glass_bevel_rim(painter, rect, 28.0, is_dark=self.is_dark, width=2.2, tint=self._active_tint())
-        painter.restore()
-
     def _draw_bottom_bars(self, painter, w, h, heights_l, peaks_l, style: str, cap_col: QColor, max_h_px: float = 0.0):
         """Draw crisp full-width mirrored bottom bars + floating peak dots."""
-        is_fs = float(self.corner_radius) <= 0.5
-        pad_x = 6.0 if is_fs else 22.0
+        pad_x = 22.0
         span_w = max(40.0, float(w) - pad_x * 2.0)
-        bot_y = float(h) - (6.0 if is_fs else 10.0)
+        bot_y = float(h) - 10.0
         max_bot_h = float(max_h_px) if max_h_px > 8.0 else (float(h) * 0.48)
-        if not is_fs and style == "aurora":
+        if style == "aurora":
             max_bot_h = min(max_bot_h, float(h) * 0.135, 92.0)
             pad_x = 12.0
             span_w = max(40.0, float(w) - pad_x * 2.0)
@@ -4814,8 +4774,8 @@ class PureVisualizerStage(QWidget):
             back_v = (base_floor * 1.2 + h_b[::-1] * sway_b * (1.10 + 0.28 * self._beat_pulse)) * edge_env
 
             w_span = float(w)
-            max_wave_h = min(float(h) * 0.24, 165.0) if (not is_fs and style == "aurora") else min(float(h) * 0.54, max(145.0, float(h) * 0.48))
-            wave_cap_h = float(h) * (0.26 if (not is_fs and style == "aurora") else 0.54)
+            max_wave_h = min(float(h) * 0.24, 165.0) if style == "aurora" else min(float(h) * 0.54, max(145.0, float(h) * 0.48))
+            wave_cap_h = float(h) * (0.26 if style == "aurora" else 0.54)
             tint_col = self._bg_tint if self._bg_tint is not None else self._active_tint()
             atmo_col = _atmosphere_highlight(tint_col, dark=dark_mode)
             mist_scale = 0.78 if style == "aurora" else 1.0
@@ -5005,7 +4965,7 @@ class PureVisualizerStage(QWidget):
             return
         r = float(self.corner_radius)
         dst = QRectF(0.0, 0.0, float(w), float(h))
-        is_windowed_card = self.cover_in_card and r > 0.5
+        is_windowed_card = r > 0.5
 
         painter.save()
         if r > 0.5:
@@ -5080,8 +5040,6 @@ class PureVisualizerStage(QWidget):
             painter.drawPixmap(0, 0, w, h, self._tint_wash_pm)
             painter.restore()
 
-        if not self.cover_in_card:
-            self.draw_cover(painter, w, h)
         self.draw_visualizer(painter, w, h)
         painter.restore()
         if r > 0.5:
@@ -13007,11 +12965,11 @@ def extract_cover_palette(pm) -> list:
     return out
 
 class ToggleIconButton(QAbstractButton):
-    """Shuffle / repeat / fullscreen / search / tools icon with active accent highlight."""
+    """Shuffle / repeat / search / tools icon with active accent highlight."""
     def __init__(self, kind: str, parent=None):
         super().__init__(parent)
         self.kind = kind
-        self.mode = "off"                   # shuffle/fullscreen/more: off/on   repeat: off/all/one
+        self.mode = "off"                   # shuffle/more: off/on   repeat: off/all/one
         self.setFixedSize(32, 32)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -13020,8 +12978,6 @@ class ToggleIconButton(QAbstractButton):
     def _tip_for(self, mode: str) -> str:
         if self.kind == "shuffle":
             return "Shuffle"
-        if self.kind == "fullscreen":
-            return "Exit full screen  (F11 / Esc)" if mode == "on" else "Full screen  (F11)"
         if self.kind == "search":
             return "Quick online search  (Ctrl+K)"
         if self.kind == "more":
@@ -13077,15 +13033,6 @@ class ToggleIconButton(QAbstractButton):
             painter.drawPath(b)
             arrow(24.5, 11)
             arrow(24.5, 21)
-        elif self.kind == "fullscreen":
-            if on:  # inward corners (exit fullscreen)
-                for cx, cy, dx, dy in ((12.5, 12.5, -1, -1), (19.5, 12.5, 1, -1), (12.5, 19.5, -1, 1), (19.5, 19.5, 1, 1)):
-                    painter.drawLine(QPointF(cx, cy), QPointF(cx + 3.5 * dx, cy))
-                    painter.drawLine(QPointF(cx, cy), QPointF(cx, cy + 3.5 * dy))
-            else:   # outward corners (enter fullscreen)
-                for cx, cy, dx, dy in ((9.5, 9.5, 1, 1), (22.5, 9.5, -1, 1), (9.5, 22.5, 1, -1), (22.5, 22.5, -1, -1)):
-                    painter.drawLine(QPointF(cx, cy), QPointF(cx + 4.0 * dx, cy))
-                    painter.drawLine(QPointF(cx, cy), QPointF(cx, cy + 4.0 * dy))
         elif self.kind == "search":
             draw_sf_icon(painter, "search", QPointF(16.0, 16.0), 14.5, col)
         elif self.kind == "more":
@@ -15913,21 +15860,12 @@ class OxygenMusic(QMainWindow):
         self.customize_shortcut.activated.connect(self.open_customize)
         self.queue_shortcut = QShortcut(QKeySequence("Ctrl+J"), self)
         self.queue_shortcut.activated.connect(self.toggle_queue)
-        self.fullscreen_shortcut = QShortcut(QKeySequence("F11"), self)
-        self.fullscreen_shortcut.activated.connect(self.toggle_fullscreen)
         self.quick_search_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
         self.quick_search_shortcut.activated.connect(self._shortcut_search)
         self.assistant_shortcut = QShortcut(QKeySequence("Ctrl+Space"), self)
         self.assistant_shortcut.activated.connect(self.open_assistant_dialog)
-        self.escape_fullscreen_shortcut = QShortcut(QKeySequence("Escape"), self)
-        self.escape_fullscreen_shortcut.activated.connect(
-            lambda: (self._is_video_fullscreen or self.isFullScreen()) and self._set_video_fullscreen(False))
         self.refresh_shortcut = QShortcut(QKeySequence("F5"), self)
         self.refresh_shortcut.activated.connect(self.refresh_page)
-
-        self._is_video_fullscreen = False
-        self._fs_transitioning = False
-        self._pre_fs_nav = None
 
         self._glass_last = time.monotonic()
         self._glass_mouse_down = False
@@ -16105,7 +16043,6 @@ class OxygenMusic(QMainWindow):
         self.center_stack = QStackedWidget(center_wrapper)
         self.stage = PureVisualizerStage(is_dark=self.is_dark_mode)
         self.stage.video_tint_changed.connect(self._on_video_tint)
-        self.stage.double_clicked.connect(self.toggle_fullscreen)
         self.stage.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.stage.customContextMenuRequested.connect(
             lambda pt: self.show_stage_menu(self.stage.mapToGlobal(pt)))
@@ -16319,17 +16256,6 @@ class OxygenMusic(QMainWindow):
         overlay_container.customContextMenuRequested.connect(
             lambda pt: self.show_stage_menu(overlay_container.mapToGlobal(pt)))
 
-        def on_overlay_dblclick(ev):
-            pos = ev.pos()
-            if (ev.button() == Qt.MouseButton.LeftButton
-                    and not (self.attached_search.isVisible() and self.attached_search.geometry().contains(pos))
-                    and not (self.np_card.isVisible() and self.np_card.geometry().contains(pos))):
-                self.toggle_fullscreen()
-                ev.accept()
-                return
-            QWidget.mouseDoubleClickEvent(overlay_container, ev)
-        overlay_container.mouseDoubleClickEvent = on_overlay_dblclick
-
         def on_stack_resize(ev):
             overlay_container.resize(ev.size())
             overlay_container.raise_()
@@ -16481,13 +16407,10 @@ class OxygenMusic(QMainWindow):
         self.btn_repeat = ToggleIconButton("repeat")
         self.btn_shuffle.hide()
         self.btn_repeat.hide()
-        self.btn_fullscreen = ToggleIconButton("fullscreen")
         self.btn_shuffle.set_mode("on" if SETTINGS["shuffle"] else "off")
         self.btn_repeat.set_mode(SETTINGS["repeat"])
-        self.btn_fullscreen.set_mode("on" if self.isFullScreen() else "off")
         self.btn_shuffle.clicked.connect(self.toggle_shuffle)
         self.btn_repeat.clicked.connect(self.cycle_repeat)
-        self.btn_fullscreen.clicked.connect(self.toggle_fullscreen)
         self.btn_prev.clicked.connect(self.play_previous)
         self.btn_play.clicked.connect(self.toggle_playback)
         self.btn_next.clicked.connect(self.play_next)
@@ -16531,7 +16454,6 @@ class OxygenMusic(QMainWindow):
         self.btn_queue_toggle.clicked.connect(self.toggle_queue)
         rz_layout.addWidget(self.vol_widget)
         rz_layout.addWidget(self.btn_queue_toggle)
-        rz_layout.addWidget(self.btn_fullscreen)
         pb_layout.addWidget(right_zone, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
         pb_wrap_layout.addWidget(self.playbar)
@@ -16544,8 +16466,7 @@ class OxygenMusic(QMainWindow):
         h = self._overlay_container.height()
         if w <= 20 or h <= 20:
             return
-        fs = getattr(self, "_is_video_fullscreen", False)
-        search_vis = self.attached_search.isVisible() and not fs
+        search_vis = self.attached_search.isVisible()
         if search_vis:
             sw = max(220, min(580, w - 48))
             if self.attached_search.width() != sw:
@@ -16556,7 +16477,7 @@ class OxygenMusic(QMainWindow):
         top_y = 68 if search_vis else 0
         cw = w
         ch = max(240, h - top_y)
-        self.np_card.radius = 0.0 if fs else 30.0
+        self.np_card.radius = 30.0
         avail_h = max(220, ch - 20)
 
         wide = (w >= 600)
@@ -16613,23 +16534,20 @@ class OxygenMusic(QMainWindow):
             QTimer.singleShot(20, self.attached_search.search_input.setFocus)
 
     def _sync_playbar_visibility(self):
-        fs = getattr(self, "_is_video_fullscreen", False)
         is_now = (self.current_nav[0] if self.current_nav else "now") == "now"
-        if fs or is_now:
+        if is_now:
             self._pb_wrap.hide()
             self._overlay_container.show()
             self._overlay_container.raise_()
             self.np_card.show()
-            show_qs = bool(getattr(self, "_now_search_open", False)) and not fs
+            show_qs = bool(getattr(self, "_now_search_open", False))
             self.attached_search.setVisible(show_qs)
-            self.stage.cover_in_card = True
             QTimer.singleShot(0, self._layout_overlay)
         else:
             self._pb_wrap.show()
             self._overlay_container.show()
             self._overlay_container.raise_()
             self.attached_search.setVisible(False)
-            self.stage.cover_in_card = True
 
     def _sync_pos_ui(self, pos: int):
         if int(pos) != getattr(self, "_stall_last_pos", -1):
@@ -17122,7 +17040,7 @@ class OxygenMusic(QMainWindow):
         for wdg in (self.btn_play, self.btn_prev, self.btn_next,
                     self.slider_progress, self.vol_icon, self.vol_slider, self.sidebar_handle, self.btn_gear,
                     getattr(self, "btn_account", None), getattr(self, "btn_back", None), self.stage, self.backdrop,
-                    self.btn_shuffle, self.btn_repeat, self.btn_fullscreen, self.btn_heart, self.btn_queue_toggle,
+                    self.btn_shuffle, self.btn_repeat, self.btn_heart, self.btn_queue_toggle,
                     self.np_btn_play, self.np_btn_prev, self.np_btn_next, self.np_slider_progress,
                     self.np_vol_icon, self.np_vol_slider, self.np_btn_shuffle, self.np_btn_repeat,
                     self.np_btn_search, self.np_btn_heart, self.np_btn_queue, getattr(self, "np_btn_more", None),
@@ -17160,9 +17078,8 @@ class OxygenMusic(QMainWindow):
 
     def apply_layout_settings(self):
         s = SETTINGS
-        fs = getattr(self, "_is_video_fullscreen", False)
         is_now = (self.current_nav[0] if getattr(self, "current_nav", None) else "now") == "now"
-        self.attached_search.setVisible(bool(getattr(self, "_now_search_open", False)) and is_now and not fs)
+        self.attached_search.setVisible(bool(getattr(self, "_now_search_open", False)) and is_now)
         self.stage.has_search = self.attached_search.isVisible()
         self.stage.show_cover = bool(s["show_center_cover"])
         self.stage.show_bars = bool(s["show_visualizer"])
@@ -17218,9 +17135,6 @@ class OxygenMusic(QMainWindow):
 
     def show_stage_menu(self, global_pos):
         menu = LiquidGlassMenu(self)
-        fs_label = "Exit full screen   Esc" if getattr(self, "_is_video_fullscreen", False) else "Full screen   F11"
-        menu.addAction(fs_label, self.toggle_fullscreen)
-        menu.addSeparator()
         menu.addAction("🎨 Customize…   Ctrl+,", self.open_customize)
         menu.addAction("⬇ Check for Updates…", self.open_update_dialog)
         sub = menu.addMenu("Visualizer style")
@@ -18432,9 +18346,6 @@ class OxygenMusic(QMainWindow):
     def navigate(self, key, payload=None, push=True):
         if key == "discover":
             key = "home"
-        if key != "now" and getattr(self, "_is_video_fullscreen", False):
-            self._pre_fs_nav = None
-            self._set_video_fullscreen(False)
         if key == "search" and payload is None and getattr(self, "_last_search_q", ""):
             payload = {"q": self._last_search_q, "source": getattr(self.page_home, "_active_src", "all")}
         if push and self.current_nav and self.current_nav != (key, payload):
@@ -19984,94 +19895,12 @@ class OxygenMusic(QMainWindow):
     def toggle_queue(self):
         self.queue_panel.toggle()
 
-    def _set_video_fullscreen(self, enable: bool):
-        enable = bool(enable)
-        if enable == getattr(self, "_is_video_fullscreen", False) and enable == self.isFullScreen():
-            return
-        if getattr(self, "_fs_transitioning", False):
-            return
-        self._fs_transitioning = True
-        try:
-            self._is_video_fullscreen = enable
-            if enable:
-                cur = self.current_nav[0] if self.current_nav else "now"
-                if cur != "now":
-                    self._pre_fs_nav = self.current_nav
-                    self.navigate("now", push=False)
-                else:
-                    self._pre_fs_nav = None
-                    self.pages.setCurrentIndex(0)
-                    self.topbar.hide()
-                self.sidebar_container.hide()
-                self.sidebar_handle.hide()
-                self.queue_panel.hide()
-                self._cw_layout.setContentsMargins(0, 0, 0, 0)
-                self.main_panel.radius = 0.0
-                self.stage.corner_radius = 0.0
-                self.stage.has_search = False
-                self._sync_playbar_visibility()
-                self.main_panel.update()
-                self.stage.update()
-                for b in (self.btn_fullscreen, getattr(self, "np_btn_fullscreen", None)):
-                    if b is not None:
-                        b.set_mode("on")
-                if not self.isFullScreen():
-                    self.showFullScreen()
-                self.setFocus()
-                self.toast("Esc, F11, or double-click to exit full screen", ms=2000)
-            else:
-                self._cw_layout.setContentsMargins(0, 8, 8, 8)
-                self.main_panel.radius = 24.0
-                self.stage.corner_radius = 24.0
-                self.stage.has_search = bool(SETTINGS["show_search"])
-                self.sidebar_container.show()
-                self.sidebar_handle.show()
-                self.queue_panel.show()
-                for b in (self.btn_fullscreen, getattr(self, "np_btn_fullscreen", None)):
-                    if b is not None:
-                        b.set_mode("off")
-                if self.isFullScreen():
-                    self.showNormal()
-                if self._pre_fs_nav is not None:
-                    k, payload = self._pre_fs_nav
-                    self._pre_fs_nav = None
-                    self.navigate(k, payload, push=False)
-                self._sync_playbar_visibility()
-                self.main_panel.update()
-                self.stage.update()
-        finally:
-            self._fs_transitioning = False
-
-    def toggle_fullscreen(self):
-        self._set_video_fullscreen(not (getattr(self, "_is_video_fullscreen", False) or self.isFullScreen()))
-
-    def changeEvent(self, event):
-        super().changeEvent(event)
-        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "btn_fullscreen"):
-            fs = self.isFullScreen()
-            if not getattr(self, "_fs_transitioning", False):
-                if not fs and getattr(self, "_is_video_fullscreen", False):
-                    self._set_video_fullscreen(False)
-                    return
-                mode = "on" if (fs or getattr(self, "_is_video_fullscreen", False)) else "off"
-                for b in (self.btn_fullscreen, getattr(self, "np_btn_fullscreen", None)):
-                    if b is not None:
-                        b.set_mode(mode)
-
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.BackButton:
             self.go_back()
             event.accept()
             return
         super().mousePressEvent(event)
-
-    def keyPressEvent(self, event):
-        if getattr(self, "_is_video_fullscreen", False) and event.key() == Qt.Key.Key_Space:
-            if not isinstance(QApplication.focusWidget(), QLineEdit):
-                self.toggle_playback()
-                event.accept()
-                return
-        super().keyPressEvent(event)
 
     # ===================== background video disabled (replaced by song-synced backdrop) =====================
     def init_bg_video(self):
