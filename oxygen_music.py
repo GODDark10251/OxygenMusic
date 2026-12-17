@@ -104,7 +104,7 @@ from PyQt6.QtWidgets import (
     QLineEdit, QFileDialog, QSplitter, QMessageBox, QFrame,
     QStackedWidget, QAbstractButton, QSystemTrayIcon, QMenu, QInputDialog, QDialog,
     QTabWidget, QCheckBox, QComboBox, QFontComboBox, QColorDialog, QStyledItemDelegate, QStyle, QListView,
-    QAbstractItemView, QTableWidget, QTableWidgetItem, QHeaderView, QScrollArea, QSizePolicy, QGridLayout,
+    QAbstractItemView, QTableWidget, QTableWidgetItem, QHeaderView, QScrollArea, QScrollBar, QSizePolicy, QGridLayout,
     QGraphicsOpacityEffect, QStylePainter, QStyleOptionButton, QSpacerItem, QLayout, QTextEdit, QProgressBar
 )
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
@@ -144,7 +144,7 @@ UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "3.0.8"
+APP_VERSION = "3.0.9"
 GITHUB_REPO = "GODDark10251/OxygenMusic"
 
 
@@ -378,11 +378,12 @@ def m3_tokens(dark: bool | None = None) -> dict[str, QColor]:
         if is_warm_default:
             toks = {
                 "surface": QColor("#141210"),
-                "surface_container_low": QColor("#1A1714"),
+                "surface_container_low": QColor("#1B1816"),
                 "surface_container": QColor("#201C19"),
                 "surface_container_high": QColor("#2B2520"),
                 "surface_container_highest": QColor("#362E28"),
                 "primary": QColor("#F2B872"),
+                "primary_ink": QColor("#F2B872"),
                 "on_primary": QColor("#2E1B06"),
                 "primary_container": QColor("#4A331C"),
                 "on_primary_container": QColor("#FFE0BD"),
@@ -400,11 +401,12 @@ def m3_tokens(dark: bool | None = None) -> dict[str, QColor]:
             prim = _hsv(h, min(0.56, max(0.14, sat * 0.66)) if sat >= 0.14 else 0.08, 0.94)
             toks = {
                 "surface": _hsv(h, sat_n, 0.08),
-                "surface_container_low": _hsv(h, sat_n * 1.05, 0.105),
+                "surface_container_low": _hsv(h, sat_n * 1.05, 0.108),
                 "surface_container": _hsv(h, sat_n * 1.15, 0.125),
                 "surface_container_high": _hsv(h, sat_n * 1.25, 0.17),
                 "surface_container_highest": _hsv(h, min(0.26, sat_n * 1.40), 0.215),
                 "primary": prim,
+                "primary_ink": prim,
                 "on_primary": _contrast_on(prim, 255),
                 "primary_container": _hsv(h, min(0.62, max(0.24, sat * 0.68)), 0.30),
                 "on_primary_container": _hsv(h, min(0.30, sat * 0.34), 0.98),
@@ -418,31 +420,79 @@ def m3_tokens(dark: bool | None = None) -> dict[str, QColor]:
                 "ready_fg": QColor("#8ED8A4"),
             }
     else:
-        sat_n = 0.08 if sat >= 0.14 else 0.02
-        prim = QColor("#8A5000") if is_warm_default else _hsv(h, min(0.84, max(0.22, sat * 0.90)) if sat >= 0.14 else 0.10, 0.46)
-        toks = {
-            "surface": QColor("#F9F4EF") if is_warm_default else _hsv(h, sat_n * 0.5, 0.975),
-            "surface_container_low": QColor("#F6EFE8") if is_warm_default else _hsv(h, sat_n * 0.65, 0.96),
-            "surface_container": QColor("#F1E8DE") if is_warm_default else _hsv(h, sat_n * 0.85, 0.94),
-            "surface_container_high": QColor("#E7DDD1") if is_warm_default else _hsv(h, sat_n * 1.05, 0.905),
-            "surface_container_highest": QColor("#DDD1C3") if is_warm_default else _hsv(h, sat_n * 1.2, 0.865),
-            "primary": prim,
-            "on_primary": QColor("#FFFFFF"),
-            "primary_container": QColor("#FFDDB7") if is_warm_default else _hsv(h, min(0.42, max(0.18, sat * 0.46)), 0.92),
-            "on_primary_container": QColor("#2E1B06") if is_warm_default else _hsv(h, min(0.85, max(0.45, sat * 0.88)), 0.22),
-            "secondary_container": QColor("#E5D8C9") if is_warm_default else _hsv(h, sat_n * 1.1, 0.89),
-            "on_secondary_container": QColor("#1E1915"),
-            "tertiary_container": QColor("#ECE0D3") if is_warm_default else _hsv((h + 0.14) % 1.0, sat_n * 1.1, 0.90),
-            "outline_variant": QColor("#C9BBAE") if is_warm_default else _hsv(h, sat_n * 1.2, 0.78),
-            "on_surface": QColor("#1E1915"),
-            "on_surface_variant": QColor("#5C5248"),
-            "ready_bg": QColor("#D5EEDC"),
-            "ready_fg": QColor("#175E34"),
-        }
+        if is_warm_default:
+            toks = {
+                "surface": QColor("#F6F0E8"),
+                "surface_container_low": QColor("#FBF7F2"),
+                "surface_container": QColor("#F3ECE4"),
+                "surface_container_high": QColor("#EAE0D5"),
+                "surface_container_highest": QColor("#E0D4C7"),
+                "primary": QColor("#E9A353"),
+                "primary_ink": QColor("#8D530C"),
+                "on_primary": QColor("#2C1904"),
+                "primary_container": QColor("#F4D4AD"),
+                "on_primary_container": QColor("#2C1904"),
+                "secondary_container": QColor("#E5DACD"),
+                "on_secondary_container": QColor("#1F1A17"),
+                "tertiary_container": QColor("#EFE6DC"),
+                "outline_variant": QColor("#D8CCC0"),
+                "on_surface": QColor("#1F1A17"),
+                "on_surface_variant": QColor("#63564B"),
+                "ready_bg": QColor("#D8EFE0"),
+                "ready_fg": QColor("#18522E"),
+            }
+        else:
+            sat_n = 0.08 if sat >= 0.14 else 0.025
+            prim = _hsv(h, min(0.64, max(0.32, sat * 0.72)), 0.86)
+            toks = {
+                "surface": _hsv(h, sat_n * 0.70, 0.962),
+                "surface_container_low": _hsv(h, sat_n * 0.40, 0.986),
+                "surface_container": _hsv(h, sat_n * 0.85, 0.948),
+                "surface_container_high": _hsv(h, sat_n * 1.08, 0.910),
+                "surface_container_highest": _hsv(h, sat_n * 1.25, 0.872),
+                "primary": prim,
+                "primary_ink": prim.darker(165),
+                "on_primary": _contrast_on(prim, 255),
+                "primary_container": _hsv(h, min(0.42, max(0.18, sat * 0.46)), 0.92),
+                "on_primary_container": QColor("#1F1A17"),
+                "secondary_container": _hsv(h, sat_n * 1.1, 0.89),
+                "on_secondary_container": QColor("#1F1A17"),
+                "tertiary_container": _hsv((h + 0.14) % 1.0, sat_n * 1.1, 0.90),
+                "outline_variant": _hsv(h, sat_n * 1.25, 0.83),
+                "on_surface": QColor("#1F1A17"),
+                "on_surface_variant": QColor("#63564B"),
+                "ready_bg": QColor("#D8EFE0"),
+                "ready_fg": QColor("#18522E"),
+            }
     if len(_M3_TOKENS_CACHE) > 24:
         _M3_TOKENS_CACHE.clear()
     _M3_TOKENS_CACHE[key] = toks
     return toks
+
+
+def m3_scrollbar_qss(dark: bool | None = None) -> str:
+    """Slim 5px curved pill 'Line Guider' scrollbars synced to the active Material You primary color."""
+    tok = m3_tokens(dark)
+    p = tok["primary"]
+    r, g, b = p.red(), p.green(), p.blue()
+    return (
+        f"QScrollBar:vertical {{ background: transparent; width: 5px; margin: 12px 2px 12px 0; border: none; }}"
+        f"QScrollBar::handle:vertical {{ background: rgba({r}, {g}, {b}, 0.35); border-radius: 2px; min-height: 28px; }}"
+        f"QScrollBar::handle:vertical:hover, QScrollBar::handle:vertical:pressed {{ background: rgba({r}, {g}, {b}, 0.75); }}"
+        f"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical, QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ height: 0; background: none; border: none; }}"
+        f"QScrollBar:horizontal {{ background: transparent; height: 5px; margin: 0 12px 2px 12px; border: none; }}"
+        f"QScrollBar::handle:horizontal {{ background: rgba({r}, {g}, {b}, 0.35); border-radius: 2px; min-width: 28px; }}"
+        f"QScrollBar::handle:horizontal:hover, QScrollBar::handle:horizontal:pressed {{ background: rgba({r}, {g}, {b}, 0.75); }}"
+        f"QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal, QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ width: 0; background: none; border: none; }}"
+    )
+
+
+def scroll_area_qss(dark: bool | None = None) -> str:
+    return (
+        "QScrollArea { background: transparent; border: none; }"
+        "QScrollArea > QWidget > QWidget { background: transparent; }"
+        + m3_scrollbar_qss(dark)
+    )
 
 def _with_alpha(c: QColor, a) -> QColor:
     c = QColor(c)
@@ -2032,6 +2082,7 @@ class VideoUrlWorker(QThread):
             self.ready.emit("", self.token)
 
 _DOT_CURSORS = {}
+_DOT_CURSOR_PM = {}
 
 
 def _rounded_poly_path(pts: list[QPointF], radii: list[float]) -> QPainterPath:
@@ -2066,8 +2117,8 @@ def _rounded_poly_path(pts: list[QPointF], radii: list[float]) -> QPainterPath:
     return path
 
 
-def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q: int = 0, angle_q: int = 0) -> QCursor:
-    """2x HiDPI 6-state OxygenMusic Material 3 Pixel Cursor System (Pointer, Squircle Halo, Playhead, Grip, I-Beam, M3 Arc)."""
+def render_m3_cursor_pixmap(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q: int = 0, angle_q: int = 0) -> tuple[QPixmap, QPointF]:
+    """Render 2x HiDPI Material 3 Pixel Cursor pixmap + logical hotspot (Pointer, Squircle Halo, Playhead, Grip, I-Beam, M3 Arc, Scrollbar Pill)."""
     dark = bool(SETTINGS.get("dark", True))
     tok = m3_tokens(dark)
     prim = tok["primary"]
@@ -2075,12 +2126,12 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
     hq = max(0, min(4, int(hover_q)))
     pq = max(0, min(4, int(press_q)))
     key = (str(kind), hq, pq, 0, ang_q, dark, int(ACCENT.rgb()))
-    if key in _DOT_CURSORS:
-        return _DOT_CURSORS[key]
-    if len(_DOT_CURSORS) > 512:
+    if key in _DOT_CURSOR_PM:
+        return _DOT_CURSOR_PM[key]
+    if len(_DOT_CURSOR_PM) > 512:
         for _ in range(96):
             try:
-                _DOT_CURSORS.pop(next(iter(_DOT_CURSORS)))
+                _DOT_CURSOR_PM.pop(next(iter(_DOT_CURSOR_PM)))
             except StopIteration:
                 break
 
@@ -2155,9 +2206,29 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
         p.drawPath(ibeam)
 
         p.end()
-        cur = QCursor(pm, logical // 2, logical // 2)
-        _DOT_CURSORS[key] = cur
-        return cur
+        res = (pm, QPointF(logical * 0.5, logical * 0.5))
+        _DOT_CURSOR_PM[key] = res
+        return res
+
+    # ------------------------------------------------------------------
+    # 07 · Scrollbar ("Line Guider") · Slim Curve-Edged Capsule Pill
+    # ------------------------------------------------------------------
+    if kind in ("scrollbar_v", "scrollbar_h"):
+        is_h = (kind == "scrollbar_h")
+        pw = 24.0 if is_h else (4.6 - 0.6 * pr)
+        ph = (4.6 - 0.6 * pr) if is_h else 24.0
+        pr_rect = QRectF(cx - pw * 0.5, cy - ph * 0.5, pw, ph)
+        cr = min(pw, ph) * 0.5
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(_with_alpha(prim, 64 if dark else 48))
+        p.drawRoundedRect(pr_rect.adjusted(-2.2, -2.2, 2.2, 2.2), cr + 2.2, cr + 2.2)
+        p.setBrush(prim)
+        p.setPen(QPen(QColor(24, 18, 14, 175) if dark else QColor(44, 25, 4, 140), 0.9))
+        p.drawRoundedRect(pr_rect, cr, cr)
+        p.end()
+        res = (pm, QPointF(logical * 0.5, logical * 0.5))
+        _DOT_CURSOR_PM[key] = res
+        return res
 
     # ------------------------------------------------------------------
     # 03 · Scrub · Expressive Playhead (vertical pill + < > micro-chevrons)
@@ -2201,9 +2272,9 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
         p.drawRoundedRect(rod, nw, nw)
 
         p.end()
-        cur = QCursor(pm, logical // 2, logical // 2)
-        _DOT_CURSORS[key] = cur
-        return cur
+        res = (pm, QPointF(logical * 0.5, logical * 0.5))
+        _DOT_CURSOR_PM[key] = res
+        return res
 
     # ------------------------------------------------------------------
     # 04 · Drag · Tactile Grip (outer ring, center prim dot, 4 arrowheads)
@@ -2243,9 +2314,9 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
         p.drawEllipse(c, dot_r, dot_r)
 
         p.end()
-        cur = QCursor(pm, logical // 2, logical // 2)
-        _DOT_CURSORS[key] = cur
-        return cur
+        res = (pm, QPointF(logical * 0.5, logical * 0.5))
+        _DOT_CURSOR_PM[key] = res
+        return res
 
     # ------------------------------------------------------------------
     # 06 · Sync · M3 Expressive Arc (thick 270° rotating arc + center dot)
@@ -2279,9 +2350,9 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
         p.restore()
 
         p.end()
-        cur = QCursor(pm, logical // 2, logical // 2)
-        _DOT_CURSORS[key] = cur
-        return cur
+        res = (pm, QPointF(logical * 0.5, logical * 0.5))
+        _DOT_CURSOR_PM[key] = res
+        return res
 
     # ------------------------------------------------------------------
     # 02 · Hover · Material Pill Halo (rounded squircle contour + peach glow)
@@ -2309,9 +2380,9 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
         p.drawRoundedRect(sq_r, sq_rad, sq_rad)
 
         p.end()
-        cur = QCursor(pm, logical // 2, logical // 2)
-        _DOT_CURSORS[key] = cur
-        return cur
+        res = (pm, QPointF(logical * 0.5, logical * 0.5))
+        _DOT_CURSOR_PM[key] = res
+        return res
 
     # ------------------------------------------------------------------
     # 01 · Default · Pixel Tonal Pointer (crisp ivory-cream + peach accent rim)
@@ -2362,9 +2433,148 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
     p.restore()
 
     p.end()
-    cur = QCursor(pm, int(ox), int(oy))
+    res = (pm, QPointF(ox, oy))
+    _DOT_CURSOR_PM[key] = res
+    return res
+
+
+def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q: int = 0, angle_q: int = 0) -> QCursor:
+    """Cached native QCursor built from the Material 3 Pixel cursor renderer."""
+    dark = bool(SETTINGS.get("dark", True))
+    ang_q = int(angle_q) % 24 if kind == "sync" else 0
+    key = (str(kind), max(0, min(4, int(hover_q))), max(0, min(4, int(press_q))), 0, ang_q, dark, int(ACCENT.rgb()))
+    if key in _DOT_CURSORS:
+        return _DOT_CURSORS[key]
+    pm, hs = render_m3_cursor_pixmap(kind, hover_q, press_q, speed_q, angle_q)
+    cur = QCursor(pm, int(hs.x()), int(hs.y()))
     _DOT_CURSORS[key] = cur
     return cur
+
+
+class M3CursorOverlay(QWidget):
+    """Floating hardware-composited Material 3 Pixel cursor overlay with smooth 200ms spring morph transitions."""
+    LOGICAL_W = 56
+    HALF = 28.0
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFixedSize(self.LOGICAL_W, self.LOGICAL_W)
+        self._state = "normal"
+        self._from_state = "normal"
+        self._morph_t = 1.0
+        self._hover_t = 0.0
+        self._press_t = 0.0
+        self._press_goal = 0.0
+        self._ang_q = 0
+        self._local_pos = QPointF(-200.0, -200.0)
+        self._last_ts = time.monotonic()
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(8)
+        self._anim_timer.timeout.connect(self._step)
+        self.hide()
+
+    def set_preview_state(self, state: str, from_state: str | None = None, morph_t: float = 1.0, press_t: float = 0.0):
+        """Deterministic state helper for offscreen testing & inspection."""
+        self._from_state = str(from_state or state)
+        self._state = str(state)
+        self._morph_t = max(0.0, min(1.0, float(morph_t)))
+        self._press_t = max(0.0, min(1.0, float(press_t)))
+        self.update()
+
+    def set_pointer_state(self, state: str, pressed: bool, local_pos: QPointF | None = None, ang_q: int = 0):
+        state = str(state or "normal")
+        dirty = False
+        if state != self._state:
+            self._from_state = self._state if self._morph_t >= 0.45 else self._from_state
+            self._state = state
+            self._morph_t = 0.0
+            dirty = True
+        pg = 1.0 if pressed else 0.0
+        if abs(pg - self._press_goal) > 0.01:
+            self._press_goal = pg
+            dirty = True
+        if state == "sync" and ang_q != self._ang_q:
+            self._ang_q = int(ang_q)
+            dirty = True
+        if local_pos is not None:
+            self._local_pos = QPointF(local_pos)
+            self._sync_geometry()
+        if dirty or state == "sync":
+            self._last_ts = time.monotonic()
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+            self.update()
+
+    def _current_hotspot(self, st: str) -> QPointF:
+        return QPointF(12.0, 8.0) if st == "normal" else QPointF(24.0, 24.0)
+
+    def _sync_geometry(self):
+        e = 1.0 - (1.0 - self._morph_t) ** 3
+        h0 = self._current_hotspot(self._from_state)
+        h1 = self._current_hotspot(self._state)
+        hx = h0.x() + (h1.x() - h0.x()) * e
+        hy = h0.y() + (h1.y() - h0.y()) * e
+        pad = 4.0
+        x = int(round(self._local_pos.x() - hx - pad))
+        y = int(round(self._local_pos.y() - hy - pad))
+        if self.x() != x or self.y() != y:
+            self.move(x, y)
+
+    def _step(self):
+        now = time.monotonic()
+        dt = max(0.001, min(0.05, now - self._last_ts))
+        self._last_ts = now
+        active = False
+        if self._morph_t < 1.0:
+            self._morph_t = min(1.0, self._morph_t + dt * 5.2)  # ~195ms M3 spring transition
+            active = True
+        dp = self._press_goal - self._press_t
+        if abs(dp) > 0.01:
+            self._press_t += dp * (1.0 - math.exp(-dt * 24.0))
+            active = True
+        else:
+            self._press_t = self._press_goal
+        if self._state == "sync":
+            self._ang_q = int((now * 26.0) % 24)
+            active = True
+        self._sync_geometry()
+        self.update()
+        if not active:
+            self._anim_timer.stop()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        e = 1.0 - (1.0 - self._morph_t) ** 3  # cubic-bezier(0.22, 1, 0.36, 1) ease-out spring
+        press_sc = 1.0 - 0.14 * self._press_t
+        pq = int(round(self._press_t * 4))
+        pad = 4.0
+
+        def _draw_layer(st: str, alpha: float, sc: float):
+            if alpha <= 0.02:
+                return
+            hq = 4 if st == "hover" else 0
+            pm, hs = render_m3_cursor_pixmap(st, hover_q=hq, press_q=pq, angle_q=self._ang_q)
+            p.save()
+            p.setOpacity(max(0.0, min(1.0, alpha)))
+            cx = pad + hs.x()
+            cy = pad + hs.y()
+            p.translate(cx, cy)
+            p.scale(sc * press_sc, sc * press_sc)
+            p.translate(-cx, -cy)
+            p.drawPixmap(QPointF(pad, pad), pm)
+            p.restore()
+
+        if self._from_state != self._state and e < 0.995:
+            _draw_layer(self._from_state, 1.0 - e, 1.0 - 0.32 * e)
+            _draw_layer(self._state, e, 0.68 + 0.32 * e)
+        else:
+            _draw_layer(self._state, 1.0, 1.0)
 
 
 def _read_local_cover_image(source: str = "", image_url: str = "") -> QImage:
@@ -5302,12 +5512,12 @@ class PureVisualizerStage(QWidget):
         bkey = (tint.rgb() if SETTINGS.get("dynamic_color", True) else 0, w, h, self.is_dark, is_windowed_card)
         if self._blur_key != bkey or self._blur_cache.isNull():
             stage_bg = QPixmap(w, h)
-            stage_bg.fill(tok["surface"])
+            stage_bg.fill(tok["surface_container_low"])
             bp = QPainter(stage_bg)
             bp.setRenderHint(QPainter.RenderHint.Antialiasing)
             if SETTINGS.get("dynamic_color", True):
                 wt = QColor(tint)
-                wt.setAlpha(38 if self.is_dark else 34)
+                wt.setAlpha(44 if self.is_dark else 38)
                 rg = QRadialGradient(QPointF(w * 0.28, h * 0.44), max(w, h) * 0.65)
                 rg.setColorAt(0.0, wt)
                 rg.setColorAt(1.0, QColor(wt.red(), wt.green(), wt.blue(), 0))
@@ -6076,7 +6286,7 @@ class SlidingPanel(QWidget):
     happened (drag, double-click, shortcut, animation), so saved settings can never go stale.
     """
     MIN_CONTENT = 72
-    HANDLE_W = 10
+    HANDLE_W = 14
     opened_changed = pyqtSignal(bool)
     width_changed = pyqtSignal(int)
 
@@ -7565,11 +7775,11 @@ class AuthDialog(LiquidGlassDialog):
         lay.addWidget(self.mode_chips)
 
         # Scrollable Form Stage
-        scroll = QScrollArea()
+        scroll = SmoothScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setStyleSheet(SCROLL_QSS + "QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
+        scroll.setStyleSheet(scroll_area_qss())
         scroll.viewport().setStyleSheet("background: transparent;")
         form_wrap = QWidget()
         form_wrap.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -7931,11 +8141,11 @@ class CustomizeDialog(LiquidGlassDialog):
         }
         for idx, (key, _g, _t, _d) in enumerate(self.SECTIONS):
             self._section_index[key] = idx
-            sc = QScrollArea()
+            sc = SmoothScrollArea()
             sc.setWidgetResizable(True)
             sc.setFrameShape(QFrame.Shape.NoFrame)
             sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            sc.setStyleSheet(SCROLL_QSS + "QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
+            sc.setStyleSheet(scroll_area_qss())
             sc.viewport().setStyleSheet("background: transparent;")
             sc.setWidget(builders[key]())
             self.stack.addWidget(sc)
@@ -9149,31 +9359,281 @@ def fmt_duration(sec: int) -> str:
     return f"{sec // 60}:{sec % 60:02d}"
 
 class SmoothWheelMixin:
-    """Mouse-wheel scrolling that glides (eased) instead of jumping a notch at a time."""
+    """Mouse-wheel scrolling that glides (eased) instead of jumping a notch at a time, with containment."""
+    _contain_scroll = False
+
     def wheelEvent(self, event):
         bar = self.verticalScrollBar()
-        step = event.angleDelta().y()
-        if (SETTINGS.get("glass_fx", "full") == "off" or bar.maximum() <= 0 or step == 0
-                or not event.pixelDelta().isNull()):           # touchpads already scroll smoothly
+        horiz = False
+        if (bar is None or bar.maximum() <= 0) and hasattr(self, "horizontalScrollBar"):
+            hbar = self.horizontalScrollBar()
+            if hbar is not None and hbar.maximum() > 0:
+                bar = hbar
+                horiz = True
+        if SETTINGS.get("glass_fx", "full") == "off" or bar is None or bar.maximum() <= 0:
+            super().wheelEvent(event)
+            return
+        if not event.pixelDelta().isNull():
+            super().wheelEvent(event)
+            if self._contain_scroll:
+                event.accept()
+            return
+        step = (event.angleDelta().x() or event.angleDelta().y()) if horiz else event.angleDelta().y()
+        if step == 0:
             super().wheelEvent(event)
             return
         anim = getattr(self, "_sw_anim", None)
-        if anim is None:
+        if anim is None or anim.targetObject() is not bar:
             anim = QPropertyAnimation(bar, b"value", self)
             anim.setEasingCurve(QEasingCurve.Type.OutQuart)
-            anim.setDuration(330)
+            anim.setDuration(310)
             self._sw_anim = anim
         running = anim.state() == QPropertyAnimation.State.Running
         base = anim.endValue() if running else bar.value()
-        target = int(max(bar.minimum(), min(bar.maximum(), base - step * 1.05)))
+        target = int(max(bar.minimum(), min(bar.maximum(), base - step * 1.15)))
         if target == bar.value() and not running:
-            super().wheelEvent(event)                           # already at the edge: let the parent page scroll
+            if self._contain_scroll:
+                event.accept()
+            else:
+                super().wheelEvent(event)
             return
         anim.stop()
         anim.setStartValue(bar.value())
         anim.setEndValue(target)
         anim.start()
         event.accept()
+
+
+class SmoothScrollArea(SmoothWheelMixin, QScrollArea):
+    pass
+
+
+class _CarouselNavPill(QAbstractButton):
+    """Material 3 Expressive floating circular ‹ / › button for horizontal carousels."""
+    def __init__(self, direction: int, parent=None):
+        super().__init__(parent)
+        self._dir = -1 if direction < 0 else 1
+        self._alpha = 0.0
+        self.setFixedSize(34, 34)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_fade(self, a: float):
+        a = max(0.0, min(1.0, float(a)))
+        if abs(a - self._alpha) > 0.008:
+            self._alpha = a
+            self.setVisible(self._alpha > 0.02)
+            self.update()
+
+    def paintEvent(self, event):
+        if self._alpha <= 0.02:
+            return
+        dark = bool(SETTINGS.get("dark", True))
+        tok = m3_tokens(dark)
+        hov = self.underMouse()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setOpacity(self._alpha)
+        r = QRectF(1.0, 1.0, float(self.width()) - 2.0, float(self.height()) - 2.0)
+        bg = tok["primary"] if hov else tok["surface_container_high"]
+        fg = tok["on_primary"] if hov else tok["on_surface"]
+        p.setBrush(bg)
+        p.setPen(Qt.PenStyle.NoPen if hov else QPen(tok["outline_variant"], 1.1))
+        p.drawEllipse(r)
+        cx, cy = r.center().x(), r.center().y()
+        d = self._dir
+        chev = QPainterPath()
+        chev.moveTo(cx - 2.4 * d, cy - 5.2)
+        chev.lineTo(cx + 3.0 * d, cy)
+        chev.lineTo(cx - 2.4 * d, cy + 5.2)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(fg, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawPath(chev)
+
+
+class HorizontalCarousel(QWidget):
+    """Wraps a horizontal QAbstractScrollArea with mouse-wheel-to-horizontal easing, drag-to-scroll & M3 ‹ › hover pills."""
+    def __init__(self, scroll_widget: QAbstractScrollArea, parent=None):
+        super().__init__(parent)
+        self.scroll = scroll_widget
+        self._dragging = False
+        self._drag_origin = QPointF()
+        self._drag_start_val = 0
+        self._drag_last_x = 0.0
+        self._drag_vx = 0.0
+        self._drag_last_ts = 0.0
+        self._drag_src_btn = None
+        self._hov = False
+        self._fade_t = 0.0
+        self._fade_goal = 0.0
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(scroll_widget)
+
+        self._btn_l = _CarouselNavPill(-1, self)
+        self._btn_r = _CarouselNavPill(1, self)
+        self._btn_l.clicked.connect(lambda: self._nudge(-1))
+        self._btn_r.clicked.connect(lambda: self._nudge(1))
+        self._btn_l.hide()
+        self._btn_r.hide()
+
+        self._h_anim = QPropertyAnimation(self.scroll.horizontalScrollBar(), b"value", self)
+        self._h_anim.setEasingCurve(QEasingCurve.Type.OutQuart)
+        self._h_anim.setDuration(320)
+
+        self._fade_timer = QTimer(self)
+        self._fade_timer.setInterval(16)
+        self._fade_timer.timeout.connect(self._tick_fade)
+
+        hbar = self.scroll.horizontalScrollBar()
+        hbar.valueChanged.connect(lambda _v: self._sync_arrows())
+        hbar.rangeChanged.connect(lambda _a, _b: self._sync_arrows())
+
+        self.setMouseTracking(True)
+        self._install_filters()
+
+    def _install_filters(self):
+        self.installEventFilter(self)
+        self.scroll.installEventFilter(self)
+        vp = self.scroll.viewport()
+        if vp is not None:
+            vp.installEventFilter(self)
+            vp.setMouseTracking(True)
+        inner = self.scroll.widget() if isinstance(self.scroll, QScrollArea) else None
+        if inner is not None:
+            inner.installEventFilter(self)
+            for ch in inner.findChildren(QWidget):
+                ch.installEventFilter(self)
+
+    def restyle(self):
+        self._btn_l.update()
+        self._btn_r.update()
+
+    def _tick_fade(self):
+        diff = self._fade_goal - self._fade_t
+        self._fade_t += diff * 0.25
+        if abs(diff) < 0.02:
+            self._fade_t = self._fade_goal
+            self._fade_timer.stop()
+        self._sync_arrows()
+
+    def _sync_arrows(self):
+        hbar = self.scroll.horizontalScrollBar()
+        val, mx = hbar.value(), hbar.maximum()
+        a = self._fade_t
+        self._btn_l.set_fade(a if (mx > 4 and val > 2) else 0.0)
+        self._btn_r.set_fade(a if (mx > 4 and val < mx - 2) else 0.0)
+        self._btn_l.raise_()
+        self._btn_r.raise_()
+
+    def _nudge(self, direction: int):
+        hbar = self.scroll.horizontalScrollBar()
+        if hbar.maximum() <= 0:
+            return
+        step = max(220, int(self.width() * 0.72))
+        running = self._h_anim.state() == QPropertyAnimation.State.Running
+        base = self._h_anim.endValue() if running else hbar.value()
+        tgt = int(max(hbar.minimum(), min(hbar.maximum(), base + direction * step)))
+        self._h_anim.stop()
+        self._h_anim.setStartValue(hbar.value())
+        self._h_anim.setEndValue(tgt)
+        self._h_anim.start()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        w, h = self.width(), self.height()
+        cy = max(6, (h - 40) // 2 - 17)
+        self._btn_l.move(6, cy)
+        self._btn_r.move(max(8, w - 40), cy)
+        self._sync_arrows()
+
+    def eventFilter(self, obj, event):
+        et = event.type()
+        if et == QEvent.Type.ChildAdded and isinstance(event.child(), QWidget):
+            event.child().installEventFilter(self)
+        elif et == QEvent.Type.Enter:
+            if not self._hov:
+                self._hov = True
+                self._fade_goal = 1.0
+                self._fade_timer.start()
+        elif et == QEvent.Type.Leave:
+            if not self.rect().contains(self.mapFromGlobal(QCursor.pos())):
+                self._hov = False
+                self._fade_goal = 0.0
+                self._fade_timer.start()
+        elif et == QEvent.Type.Wheel:
+            hbar = self.scroll.horizontalScrollBar()
+            if hbar.maximum() > 0:
+                if not event.pixelDelta().isNull():
+                    pd = event.pixelDelta().x() or event.pixelDelta().y()
+                    if pd != 0:
+                        hbar.setValue(int(max(0, min(hbar.maximum(), hbar.value() - pd))))
+                        event.accept()
+                        return True
+                else:
+                    delta = event.angleDelta().x() or event.angleDelta().y()
+                    if delta != 0:
+                        running = self._h_anim.state() == QPropertyAnimation.State.Running
+                        base = self._h_anim.endValue() if running else hbar.value()
+                        tgt = int(max(0, min(hbar.maximum(), base - delta * 1.15)))
+                        if tgt != hbar.value() or running:
+                            self._h_anim.stop()
+                            self._h_anim.setStartValue(hbar.value())
+                            self._h_anim.setEndValue(tgt)
+                            self._h_anim.start()
+                        event.accept()
+                        return True
+        elif et == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            if obj not in (self._btn_l, self._btn_r):
+                hbar = self.scroll.horizontalScrollBar()
+                if hbar.maximum() > 0:
+                    self._dragging = False
+                    self._drag_origin = event.globalPosition()
+                    self._drag_last_x = self._drag_origin.x()
+                    self._drag_last_ts = time.monotonic()
+                    self._drag_vx = 0.0
+                    self._drag_start_val = hbar.value()
+                    self._drag_src_btn = obj if isinstance(obj, QAbstractButton) else None
+        elif et == QEvent.Type.MouseMove and (event.buttons() & Qt.MouseButton.LeftButton):
+            hbar = self.scroll.horizontalScrollBar()
+            if hbar.maximum() > 0 and self._drag_origin != QPointF():
+                gx = event.globalPosition().x()
+                dx = gx - self._drag_origin.x()
+                dy = event.globalPosition().y() - self._drag_origin.y()
+                if not self._dragging and abs(dx) >= 7.0 and abs(dx) >= abs(dy) * 0.9:
+                    self._dragging = True
+                    self._h_anim.stop()
+                    if self._drag_src_btn is not None:
+                        self._drag_src_btn.setDown(False)
+                if self._dragging:
+                    now = time.monotonic()
+                    dt = max(0.004, now - self._drag_last_ts)
+                    self._drag_vx = (gx - self._drag_last_x) / dt
+                    self._drag_last_x = gx
+                    self._drag_last_ts = now
+                    hbar.setValue(int(max(0, min(hbar.maximum(), self._drag_start_val - dx))))
+                    return True
+        elif et == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            was_drag = self._dragging
+            self._dragging = False
+            self._drag_origin = QPointF()
+            src_btn = self._drag_src_btn
+            self._drag_src_btn = None
+            if was_drag:
+                if src_btn is not None:
+                    src_btn.setDown(False)
+                hbar = self.scroll.horizontalScrollBar()
+                if abs(self._drag_vx) > 90.0 and hbar.maximum() > 0:
+                    glide = max(-420.0, min(420.0, -self._drag_vx * 0.22))
+                    tgt = int(max(0, min(hbar.maximum(), hbar.value() + glide)))
+                    self._h_anim.stop()
+                    self._h_anim.setStartValue(hbar.value())
+                    self._h_anim.setEndValue(tgt)
+                    self._h_anim.start()
+                return True
+        return super().eventFilter(obj, event)
 
 class HoverFadeMixin:
     """Tracks which row the mouse is over and eases a 0..1 'hover amount' per row, so highlights and play
@@ -9233,7 +9693,7 @@ def delegate_hover(delegate, option, index) -> float:
     return 1.0 if (option.state & QStyle.StateFlag.State_MouseOver) else 0.0
 
 class SmoothList(SmoothWheelMixin, QListWidget):
-    pass
+    _contain_scroll = True
 
 
 class QueueDelegate(QStyledItemDelegate):
@@ -9895,12 +10355,13 @@ def section_label(text: str) -> QLabel:
 SCROLL_QSS = (
     "QScrollArea { background: transparent; border: none; }"
     "QScrollArea > QWidget > QWidget { background: transparent; }"
-    "QScrollBar:vertical { background: transparent; width: 8px; margin: 6px 2px 6px 0; }"
-    "QScrollBar::handle:vertical { background: rgba(155, 165, 185, 0.36); border-radius: 4px; min-height: 28px; }"
-    "QScrollBar::handle:vertical:hover { background: rgba(185, 195, 215, 0.62); }"
+    "QScrollBar:vertical { background: transparent; width: 5px; margin: 12px 2px 12px 0; }"
+    "QScrollBar::handle:vertical { background: rgba(242, 184, 114, 0.35); border-radius: 2px; min-height: 28px; }"
+    "QScrollBar::handle:vertical:hover { background: rgba(242, 184, 114, 0.75); }"
     "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical, QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { height: 0; background: none; border: none; }"
-    "QScrollBar:horizontal { background: transparent; height: 8px; margin: 0 6px 2px 6px; }"
-    "QScrollBar::handle:horizontal { background: rgba(155, 165, 185, 0.36); border-radius: 4px; min-width: 28px; }"
+    "QScrollBar:horizontal { background: transparent; height: 5px; margin: 0 12px 2px 12px; }"
+    "QScrollBar::handle:horizontal { background: rgba(242, 184, 114, 0.35); border-radius: 2px; min-width: 28px; }"
+    "QScrollBar::handle:horizontal:hover { background: rgba(242, 184, 114, 0.75); }"
     "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal, QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { width: 0; background: none; border: none; }"
 )
 
@@ -9928,18 +10389,21 @@ class BrowsePage(QWidget):
             row.addWidget(self.filter_edit)
         v.addLayout(row)
         self.status = QLabel("")
-        self.status.setStyleSheet("color: rgba(180, 192, 214, 0.92); font-weight: 800; background: transparent;")
+        self.status.setStyleSheet(f"color: {m3_tokens(bool(SETTINGS.get('dark', True)))['on_surface_variant'].name()}; font-weight: 800; background: transparent;")
         v.addWidget(self.status)
         self.grid = MediaGrid(win.request_cover)
         v.addWidget(self.grid, 1)
 
     def restyle(self):
         dark = bool(SETTINGS.get("dark", True))
+        tok = m3_tokens(dark)
         if self.sort_combo is not None and hasattr(self.sort_combo, "restyle"):
             self.sort_combo.restyle()
         self.status.setStyleSheet(
-            f"color: {'rgba(204, 214, 234, 0.90)' if dark else 'rgba(44, 54, 76, 0.92)'}; font-weight: 800; background: transparent;"
+            f"color: {tok['on_surface_variant'].name()}; font-weight: 800; background: transparent;"
         )
+        self.grid.setStyleSheet("QListWidget { background: transparent; border: none; outline: none; }"
+                                "QListWidget::item { background: transparent; }" + m3_scrollbar_qss(dark))
 
 class HomeHeroCard(QFrame):
     """Spatial welcome banner for Home with dynamic accent bloom and thick Liquid Glass bevel."""
@@ -10711,7 +11175,7 @@ class DreamResumeBanner(QFrame):
         dark = bool(SETTINGS.get("dark", True))
         tok = m3_tokens(dark)
         self.tag_lbl.setStyleSheet(
-            f"color: {tok['primary'].name()}; background: transparent; "
+            f"color: {tok['primary_ink'].name()}; background: transparent; "
             f"padding: 0px; font-size: 7.8pt; font-weight: 900; letter-spacing: 1.0px;"
         )
         tc = tok["primary_container"]
@@ -10914,6 +11378,7 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         bw.addWidget(self.hero_banner)
 
         # Recently Played Square Cards Row (matches Dream App Home)
+        self._carousels = []
         self.quick_wrap = QWidget()
         qw = QVBoxLayout(self.quick_wrap)
         qw.setContentsMargins(0, 0, 0, 0)
@@ -10921,7 +11386,9 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         self.lbl_quick = section_label("Recently Played")
         qw.addWidget(self.lbl_quick)
         self.tiles = MediaGrid(win.request_cover, strip=True, card=138)
-        qw.addWidget(self.tiles)
+        tiles_car = HorizontalCarousel(self.tiles)
+        self._carousels.append(tiles_car)
+        qw.addWidget(tiles_car)
         bw.addWidget(self.quick_wrap)
 
         # Clean Catalog Filter Strip right above Curated Mixes
@@ -10967,7 +11434,10 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         self.artist_row.setSpacing(10)
         self._populate_artists([])
         art_scroll.setWidget(art_inner)
-        aw.addWidget(art_scroll)
+        art_car = HorizontalCarousel(art_scroll)
+        self._art_carousel = art_car
+        self._carousels.append(art_car)
+        aw.addWidget(art_car)
         bw.addWidget(self.artist_wrap)
 
         # ---- Tamil Playback Singers Row ----
@@ -10997,7 +11467,9 @@ class HomePage(SmoothWheelMixin, QScrollArea):
             sng_row.addWidget(sc)
         sng_row.addStretch(1)
         sng_scroll.setWidget(sng_inner)
-        sgw.addWidget(sng_scroll)
+        sng_car = HorizontalCarousel(sng_scroll)
+        self._carousels.append(sng_car)
+        sgw.addWidget(sng_car)
         bw.addWidget(self.singer_wrap)
 
         self.genre_wrap, self.lbl_genres = self._build_mix_row("Explore Genres", self.GENRE_MIXES)
@@ -11128,7 +11600,9 @@ class HomePage(SmoothWheelMixin, QScrollArea):
             row.addWidget(mc)
         row.addStretch(1)
         scroll.setWidget(inner)
-        wl.addWidget(scroll)
+        mix_car = HorizontalCarousel(scroll)
+        self._carousels.append(mix_car)
+        wl.addWidget(mix_car)
         return wrap, lbl
 
     def _populate_artists(self, library_artists: list):
@@ -11162,6 +11636,9 @@ class HomePage(SmoothWheelMixin, QScrollArea):
             ac.triggered.connect(lambda n, s, ap: self._open_artist(n, s, ap))
             self.artist_row.addWidget(ac)
         self.artist_row.addStretch(1)
+        if hasattr(self, "_art_carousel"):
+            self._art_carousel._install_filters()
+            self._art_carousel._sync_arrows()
 
     @property
     def search_input(self):
@@ -11607,6 +12084,10 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         menu.exec(global_pos)
 
     def restyle(self):
+        dark = bool(SETTINGS.get("dark", True))
+        self.setStyleSheet(scroll_area_qss(dark))
+        for car in getattr(self, "_carousels", ()):
+            car.restyle()
         self.filter_chips.restyle()
         self.search_filter_chips.restyle()
         self.home_table.restyle()
@@ -11614,7 +12095,6 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         self.offline_table.restyle()
         self.top_card.update()
         self.hero_banner.restyle()
-        dark = bool(SETTINGS.get("dark", True))
         tok = m3_tokens(dark)
         on_surf = tok["on_surface"].name()
         if hasattr(self, "greeting"):
@@ -12405,11 +12885,12 @@ class SearchPage(SmoothWheelMixin, QScrollArea):
         super().wheelEvent(event)
 
     def restyle(self):
+        dark = bool(SETTINGS.get("dark", True))
+        self.setStyleSheet(scroll_area_qss(dark))
         self.filter_chips.restyle()
         self.offline_table.restyle()
         self.table.restyle()
         self.top_card.update()
-        dark = bool(SETTINGS.get("dark", True))
         tok = m3_tokens(dark)
         self.btn_search.update()
         bg = tok["surface_container_high"].name()
@@ -12418,6 +12899,7 @@ class SearchPage(SmoothWheelMixin, QScrollArea):
         self.count_pill.setStyleSheet(
             f"font-size: 8.5pt; font-weight: 800; color: {fg}; background: {bg}; border: 1.0px solid {bd}; border-radius: 14px; padding: 4px 13px;"
         )
+        self.setStyleSheet(scroll_area_qss(dark))
         self.status.setStyleSheet(f"color: {tok['on_surface_variant'].name()}; font-size: 9.5pt; font-weight: 800;")
 
     def set_offline_songs(self, songs):
@@ -12861,10 +13343,12 @@ class DetailPage(SmoothWheelMixin, QScrollArea):
 
     def restyle(self):
         dark = bool(SETTINGS.get("dark", True))
+        tok = m3_tokens(dark)
+        self.setStyleSheet(scroll_area_qss(dark))
         self.kind_lbl.setStyleSheet(
-            f"color: {(accent_light() if dark else accent()).name()}; font-size: 8.6pt; font-weight: 900; letter-spacing: 1.2px; background: transparent;"
+            f"color: {tok['primary_ink'].name()}; font-size: 8.6pt; font-weight: 900; letter-spacing: 1.2px; background: transparent;"
         )
-        sub_c = "rgba(218, 226, 244, 0.86)" if dark else "rgba(38, 46, 66, 0.88)"
+        sub_c = tok["on_surface_variant"].name()
         self.sub_lbl.setStyleSheet(f"color: {sub_c}; font-size: 10pt; font-weight: 800; background: transparent;")
         self.status.setStyleSheet(f"color: {sub_c}; font-size: 9.5pt; font-weight: 800; background: transparent;")
         self.table.restyle()
@@ -13592,9 +14076,71 @@ class BrandLogoLabel(QWidget):
         rem_w = max(0.0, avail - w1)
         if rem_w > 6:
             p.setFont(f_light)
-            p.setPen(tok["primary"])
+            p.setPen(tok["primary_ink"])
             txt2 = QFontMetrics(f_light).elidedText(p2, Qt.TextElideMode.ElideRight, int(rem_w))
             p.drawText(QRectF(tx + w1, 0, rem_w, h), Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignVCenter.value, txt2)
+
+
+class ServerStatusPill(QAbstractButton):
+    """Material 3 Expressive capsule pill for bottom-sidebar server endpoint with live 6px green indicator."""
+    def __init__(self, text="Connect to a server…", parent=None):
+        super().__init__(parent)
+        self._text = text
+        self._connected = False
+        self._compact = False
+        self.setFixedHeight(36)
+        self.setMinimumWidth(36)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_status(self, connected: bool, text: str, compact: bool = False):
+        self._connected = bool(connected)
+        self._text = str(text or "")
+        self._compact = bool(compact)
+        self.setText(self._text)
+        self.update()
+
+    def paintEvent(self, event):
+        w, h = float(self.width()), float(self.height())
+        if w < 12 or h < 12:
+            return
+        dark = bool(SETTINGS.get("dark", True))
+        tok = m3_tokens(dark)
+        hov = self.underMouse()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        rad = h * 0.5
+        rect = QRectF(0.0, 0.0, w, h)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(tok["surface_container_highest"] if hov else tok["surface_container_high"])
+        p.drawRoundedRect(rect, rad, rad)
+
+        dot_col = QColor("#8ED8A4" if dark else "#1E8E3E") if self._connected else tok["on_surface_variant"]
+        fg = tok["on_surface"] if self._connected else tok["on_surface_variant"]
+        f = QFont(FONT_FAMILY, 9, QFont.Weight.Bold)
+        f.setStyleHint(QFont.StyleHint.SansSerif)
+        p.setFont(f)
+        fm = QFontMetrics(f)
+
+        if self._compact or w < 64:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(dot_col)
+            p.drawEllipse(QPointF(w * 0.5, h * 0.5), 3.2, 3.2)
+            return
+
+        txt = fm.elidedText(self._text, Qt.TextElideMode.ElideRight, max(12, int(w - 34)))
+        txt_w = fm.horizontalAdvance(txt)
+        dot_d = 6.0
+        gap = 8.0
+        total_w = dot_d + gap + txt_w
+        x0 = max(12.0, (w - total_w) * 0.5)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(dot_col)
+        p.drawEllipse(QRectF(x0, (h - dot_d) * 0.5, dot_d, dot_d))
+        p.setPen(fg)
+        p.drawText(QRectF(x0 + dot_d + gap, 0.0, txt_w + 4.0, h),
+                   Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignVCenter.value, txt)
 
 
 class ElidedPushButton(QPushButton):
@@ -13812,9 +14358,6 @@ class OfflineTrackList(SmoothWheelMixin, HoverFadeMixin, QListWidget):
         self.setStyleSheet(
             "QListWidget { background: transparent; border: none; outline: none; }"
             "QListWidget::item { background: transparent; }"
-            "QScrollBar:vertical { background: transparent; width: 7px; margin: 2px; }"
-            "QScrollBar::handle:vertical { background: rgba(150, 150, 150, 0.34); border-radius: 3px; }"
-            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
         )
 
 def library_subtitle(entry: dict, kind: str) -> str:
@@ -13947,10 +14490,7 @@ class LibraryList(SmoothWheelMixin, HoverFadeMixin, QListWidget):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setItemDelegate(LibraryDelegate(self))
         self.setStyleSheet("QListWidget { background: transparent; border: none; outline: none; }"
-                           "QListWidget::item { background: transparent; }"
-                           "QScrollBar:vertical { background: transparent; width: 8px; margin: 2px; }"
-                           "QScrollBar::handle:vertical { background: rgba(150, 150, 150, 0.35); border-radius: 4px; }"
-                           "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }")
+                           "QListWidget::item { background: transparent; }")
 
     def add_entries(self, entries, kind):
         for e in entries:
@@ -14271,11 +14811,12 @@ class AmbientBackdrop(QWidget):
         QPainter(self).fillRect(0, 0, w, h, tok["surface"])
 
 class FrostedGlassFrame(QFrame):
-    """100% Opaque Pixel Material 3 tonal container card (#201C19 in dark, #F1E8DE in light)."""
-    def __init__(self, radius=24.0, is_dark=True, parent=None):
+    """100% Opaque Pixel Material 3 tonal container card (#201C19/#1B1816 in dark, #F3ECE4/#FBF7F2 in light)."""
+    def __init__(self, radius=24.0, is_dark=True, parent=None, surface_role="surface_container"):
         super().__init__(parent)
         self.radius = min(float(radius or 24.0), 28.0)
         self.is_dark = is_dark
+        self.surface_role = surface_role
         self._glass_cache = None
         self._glass_key = None
 
@@ -14288,7 +14829,7 @@ class FrostedGlassFrame(QFrame):
         r = min(28.0, self.radius if self.radius > 0.0 else 24.0)
         tok = m3_tokens(self.is_dark)
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(tok["surface_container"])
+        p.setBrush(tok.get(self.surface_role, tok["surface_container"]))
         p.drawRoundedRect(QRectF(0.0, 0.0, float(w), float(h)), r, r)
 
 # -------------------------------------------------------------------------
@@ -14408,16 +14949,7 @@ class AttachedSearchWidget(QWidget):
                 background: {prim};
                 color: {on_prim};
             }}
-            QScrollBar:vertical {{
-                background: transparent;
-                width: 8px;
-                margin: 4px;
-                border-radius: 4px;
-            }}
-            QScrollBar::handle:vertical {{
-                background: {sb};
-                border-radius: 4px;
-            }}
+            {m3_scrollbar_qss(self.is_dark)}
         """)
 
 
@@ -15127,8 +15659,9 @@ class LyricsPanel(QWidget):
 
     def wheelEvent(self, event):
         if not self._block_rects:
+            event.accept()
             return
-        dy = -event.angleDelta().y() * 0.55
+        dy = -event.pixelDelta().y() if not event.pixelDelta().isNull() else (-event.angleDelta().y() * 0.65)
         max_sc = max(0.0, self._total_h - self.height() * 0.45)
         min_sc = -self.height() * 0.35
         self.target_scroll_y = max(min_sc, min(max_sc, self.target_scroll_y + dy))
@@ -15317,17 +15850,11 @@ class LyricsPanel(QWidget):
                     QPointF(cx + math.cos(ang) * r1, cy + math.sin(ang) * r1),
                 )
 
-            # Inner frosted glass spatial orb + live internal vertical equalizer columns (lR4WqX2YpH8 aesthetic)
+            # Inner Material 3 tonal spatial orb + live internal vertical equalizer columns (100% opaque, zero glass rim)
+            tok_orb = m3_tokens(self.is_dark)
             disc_r = ring_r * (1.0 + 0.06 * pulse + 0.03 * bass)
-            orb_g = QRadialGradient(QPointF(cx - disc_r * 0.25, cy - disc_r * 0.28), disc_r * 1.45)
-            if self.is_dark:
-                orb_g.setColorAt(0.0, QColor(min(255, wave_col.red() // 5 + 32), min(255, wave_col.green() // 5 + 34), min(255, wave_col.blue() // 5 + 42), 185))
-                orb_g.setColorAt(1.0, QColor(8, 10, 16, 225))
-            else:
-                orb_g.setColorAt(0.0, QColor(255, 255, 255, 220))
-                orb_g.setColorAt(1.0, QColor(220, 228, 242, 200))
-            painter.setBrush(QBrush(orb_g))
-            painter.setPen(QPen(QColor(255, 255, 255, 165) if self.is_dark else QColor(255, 255, 255, 235), 2.1))
+            painter.setBrush(tok_orb["surface_container_high"])
+            painter.setPen(QPen(tok_orb["outline_variant"], 1.8))
             painter.drawEllipse(QPointF(cx, cy), disc_r, disc_r)
 
             painter.save()
@@ -15426,34 +15953,30 @@ class LyricsPanel(QWidget):
                 pt_sz = 15.8 * scale
                 wt = QFont.Weight.DemiBold
 
-            alpha = int(max(14, min(255, base_alpha * edge_fade * e_ease)))
-            col = QColor(255, 255, 255, alpha) if self.is_dark else QColor(18, 20, 28, alpha)
+            tok_lyr = m3_tokens(self.is_dark)
+            alpha = int(max(18, min(255, base_alpha * edge_fade * e_ease)))
+            col = _with_alpha(tok_lyr["on_surface"] if (is_active or focus_t > 0.35 or is_hover) else tok_lyr["on_surface_variant"], alpha)
             base_f.setPointSizeF(pt_sz)
             base_f.setWeight(wt)
             base_f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, -0.35 if (is_active or focus_t > 0.5) else -0.1)
             painter.setFont(base_f)
-            st = getattr(self, "_stage_ref", None)
-            t_col = getattr(st, "_bg_tint", None) if st is not None else None
-            atmo = _atmosphere_highlight(t_col, dark=self.is_dark) if t_col is not None else accent_light()
+            atmo = tok_lyr["primary"]
             ga = (focus_t if self._line_focus else 1.0) * edge_fade * e_ease
 
             if is_hover and not (is_active or focus_t > 0.35):
                 glow_r = sr.adjusted(4.0, 2.0, -4.0, -2.0)
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(255, 255, 255, 16 if self.is_dark else 24))
+                painter.setBrush(tok_lyr["surface_container_high"])
                 painter.drawRoundedRect(glow_r, 14.0, 14.0)
 
             text_r = sr.adjusted(14.0, 2.0, -14.0, -2.0)
             draw_flags = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap | Qt.TextFlag.TextIncludeTrailingSpaces
             if (is_active or focus_t > 0.08) and self.is_dark:
-                # Radiant borderless Apple/Dream UI active-line bloom (zero boxy outline!)
-                for off, mul_a in ((1.8, 34), (1.0, 56)):
-                    glow_txt = QColor(atmo.red(), atmo.green(), atmo.blue(), int(mul_a * ga))
+                for off, mul_a in ((1.6, 26), (0.9, 44)):
+                    glow_txt = _with_alpha(atmo, int(mul_a * ga))
                     painter.setPen(glow_txt)
                     for dx, dy in ((-off, 0.0), (off, 0.0), (0.0, -off * 0.7), (0.0, off)):
                         painter.drawText(text_r.translated(dx, dy), draw_flags, txt)
-                painter.setPen(QColor(0, 0, 0, int(72 * ga)))
-                painter.drawText(text_r.translated(0.0, 1.5), draw_flags, txt)
             painter.setPen(col)
             painter.drawText(text_r, draw_flags, txt)
 
@@ -15984,10 +16507,10 @@ class OxygenMusic(QMainWindow):
         content_layout.setContentsMargins(0, 0, 0, 0)
         content_layout.setSpacing(0)
 
-        # ---- Left sidebar: ONE seamless translucent Liquid Glass rail (Navigation + "Your Library") ----
+        # ---- Left sidebar: ONE seamless Material 3 rail (Navigation + "Your Library") ----
         self.sidebar_wrap = QWidget()
         wrap_outer = QVBoxLayout(self.sidebar_wrap)
-        wrap_outer.setContentsMargins(8, 8, 0, 8)
+        wrap_outer.setContentsMargins(14, 14, 0, 14)
         wrap_outer.setSpacing(0)
 
         self.rail_panel = FrostedGlassFrame(radius=24.0, is_dark=self.is_dark_mode)
@@ -16097,9 +16620,7 @@ class OxygenMusic(QMainWindow):
         self.lib_stack.addWidget(self.track_list)
         sb_layout.addWidget(self.lib_stack, 1)
 
-        self.server_btn = ElidedPushButton("Connect to a server…")
-        self.server_btn.setFixedHeight(36)
-        self.server_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.server_btn = ServerStatusPill("Connect to a server…")
         self.server_btn.clicked.connect(self.open_server_dialog)
         sb_layout.addWidget(self.server_btn)
         wrap_layout.addWidget(self.sidebar, 1)
@@ -16119,12 +16640,12 @@ class OxygenMusic(QMainWindow):
         # Center Area with Visualizer Stage
         center_wrapper = QWidget()
         cw_layout = QVBoxLayout(center_wrapper)
-        cw_layout.setContentsMargins(0, 8, 8, 8)
+        cw_layout.setContentsMargins(0, 14, 14, 14)
         cw_layout.setSpacing(0)
         self._cw_layout = cw_layout
-        self.main_panel = FrostedGlassFrame(radius=24.0, is_dark=self.is_dark_mode)
+        self.main_panel = FrostedGlassFrame(radius=24.0, is_dark=self.is_dark_mode, surface_role="surface_container_low")
         mp_layout = QVBoxLayout(self.main_panel)
-        mp_layout.setContentsMargins(0, 0, 0, 0)
+        mp_layout.setContentsMargins(0, 6, 4, 6)
         mp_layout.setSpacing(0)
 
         self.center_stack = QStackedWidget(center_wrapper)
@@ -16389,12 +16910,12 @@ class OxygenMusic(QMainWindow):
         # right-hand play queue drawer (Pixel Material 3 Expressive surface drawer)
         self.queue_wrap = QWidget()
         qw_layout = QVBoxLayout(self.queue_wrap)
-        qw_layout.setContentsMargins(0, 8, 8, 8)
+        qw_layout.setContentsMargins(0, 14, 14, 14)
         qw_layout.setSpacing(0)
-        self.queue_frame = FrostedGlassFrame(radius=28.0, is_dark=self.is_dark_mode)
+        self.queue_frame = FrostedGlassFrame(radius=24.0, is_dark=self.is_dark_mode)
         qw_layout.addWidget(self.queue_frame)
         ql = QVBoxLayout(self.queue_frame)
-        ql.setContentsMargins(14, 16, 14, 12)
+        ql.setContentsMargins(14, 16, 10, 14)
         ql.setSpacing(10)
         qh = QHBoxLayout()
         qh.setSpacing(8)
@@ -16459,7 +16980,7 @@ class OxygenMusic(QMainWindow):
         pb_wrap = QWidget()
         self._pb_wrap = pb_wrap
         pb_wrap_layout = QVBoxLayout(pb_wrap)
-        pb_wrap_layout.setContentsMargins(8, 0, 8, 8)
+        pb_wrap_layout.setContentsMargins(14, 0, 14, 14)
         pb_wrap_layout.setSpacing(0)
 
         self.playbar = FrostedGlassFrame(radius=28.0, is_dark=self.is_dark_mode)
@@ -17038,14 +17559,7 @@ class OxygenMusic(QMainWindow):
             QSlider::handle:horizontal {{ background: {prim}; border: none; width: 6px; height: 16px; margin: -5px 0; border-radius: 3px; }}
             QSlider::groove:vertical {{ width: 6px; background: {schi}; border-radius: 3px; }}
             QSlider::handle:vertical {{ background: {prim}; border: none; width: 16px; height: 6px; margin: 0 -5px; border-radius: 3px; }}
-            QScrollBar:vertical {{ background: transparent; width: 8px; margin: 6px 2px 6px 0; }}
-            QScrollBar::handle:vertical {{ background: {bd}; border-radius: 4px; min-height: 28px; }}
-            QScrollBar::handle:vertical:hover {{ background: {sub}; }}
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical, QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ height: 0; background: none; border: none; }}
-            QScrollBar:horizontal {{ background: transparent; height: 8px; margin: 0 6px 2px 6px; }}
-            QScrollBar::handle:horizontal {{ background: {bd}; border-radius: 4px; min-width: 28px; }}
-            QScrollBar::handle:horizontal:hover {{ background: {sub}; }}
-            QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal, QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{ width: 0; background: none; border: none; }}
+            {m3_scrollbar_qss(self.is_dark_mode)}
         """)
 
     def toggle_theme(self):
@@ -17058,6 +17572,7 @@ class OxygenMusic(QMainWindow):
         cur_tint = getattr(self.stage, "tint", None) if (self.current_title and self.current_title != "No track loaded") else None
         apply_global_style_settings(cur_tint if SETTINGS.get("dynamic_color", True) else None)
         _DOT_CURSORS.clear()
+        _DOT_CURSOR_PM.clear()
         self.update_dot_cursor(force=True)
         self.restyle_all()
 
@@ -17104,8 +17619,9 @@ class OxygenMusic(QMainWindow):
         self.update_library_list_style()
         self.style_nav()
         for w in (self.page_home, self.page_detail, self.page_prompt, self.page_albums,
-                  self.page_artists, self.page_playlists, self.page_detail.table):
-            w.restyle()
+                  self.page_artists, self.page_playlists, self.page_detail.table, self.page_home.hero_banner):
+            if w is not None and hasattr(w, "restyle"):
+                w.restyle()
         self.refresh_cover_label()
         self.lib_chips.restyle()
         self.refresh_queue_view()
@@ -17145,6 +17661,7 @@ class OxygenMusic(QMainWindow):
         apply_global_style_settings(tint_color if SETTINGS.get("dynamic_color", True) else None)
         if ACCENT.rgb() != prev_rgb:
             _DOT_CURSORS.clear()
+            _DOT_CURSOR_PM.clear()
             self.update_dot_cursor(force=True)
             self.restyle_all()
 
@@ -17152,6 +17669,7 @@ class OxygenMusic(QMainWindow):
         cur_tint = getattr(self.stage, "tint", None) if (self.current_title and self.current_title != "No track loaded") else None
         apply_global_style_settings(cur_tint if SETTINGS.get("dynamic_color", True) else None)
         _DOT_CURSORS.clear()
+        _DOT_CURSOR_PM.clear()
         self.update_dot_cursor(force=True)
         self.restyle_all()
         self.apply_visualizer_settings()
@@ -18175,27 +18693,17 @@ class OxygenMusic(QMainWindow):
     def update_server_button(self, w: int = None):
         if w is None:
             w = self.sidebar_container.width() if hasattr(self, "sidebar_container") else 280
-        dark = bool(getattr(self, "is_dark_mode", True))
-        tok = m3_tokens(dark)
-        bg = tok["surface_container_high"].name()
-        hov = tok["surface_container_highest"].name()
-        fg_col = tok["primary"].name() if self.client else tok["on_surface_variant"].name()
-        self.server_btn.setStyleSheet(
-            f"QPushButton {{ background: {bg}; border: none; "
-            f"border-radius: 18px; padding: 6px 12px; font-weight: 800; color: {fg_col}; }} "
-            f"QPushButton:hover {{ background: {hov}; color: {tok['on_surface'].name()}; }}"
-        )
         if self._sb_compact:
-            self.server_btn.setText("Cloud" if self.client else "＋")
+            lbl = "Cloud" if self.client else "＋"
             self.server_btn.setToolTip("Connected to " + self.client.url if self.client else "Connect to a server")
-            return
-        if self.client:
+        elif self.client:
             host = re.sub(r"^https?://", "", self.client.url)
-            self.server_btn.setText(host if w >= 200 else "Server")
+            lbl = host if w >= 190 else "Server"
             self.server_btn.setToolTip("Connected - click to change or disconnect")
         else:
-            self.server_btn.setText("Connect to a server…" if w >= 215 else "Connect…")
+            lbl = "Connect to a server…" if w >= 210 else "Connect…"
             self.server_btn.setToolTip("Browse Navidrome / Jellyfin from here")
+        self.server_btn.set_status(bool(self.client), lbl, compact=bool(self._sb_compact))
 
     # ---- "Your Library" panel (Spotify style) ----
     def set_library_chip(self, key, initial=False):
@@ -20001,25 +20509,55 @@ class OxygenMusic(QMainWindow):
     def resync_bg_video(self, force=True):
         pass
 
-    # ===================== Liquid Glass 6-State Cursor System =====================
+    # ===================== Material 3 Pixel Smooth Morphing Cursor System =====================
     def init_dot_cursor(self):
         self._dot_kind = None
         self._dot_key = None
         self._dot_active = False
-        self._dot_hover = 0.0           # eased 0..1: halo ring opens over clickable controls
-        self._dot_press = 0.0           # eased 0..1: tightens while button is held
-        self._dot_drag_lock = None      # keeps scrub/drag active while dragging even off-axis
+        self._dot_blank = False
+        self._dot_hover = 0.0
+        self._dot_press = 0.0
+        self._dot_drag_lock = None
         self._dot_last_extra = "normal"
         self._dot_last_pos = None
         self._dot_last_btn = None
         self._dot_last_goal = 0.0
+        self.cursor_overlay = M3CursorOverlay(self)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
         self.dot_timer = QTimer(self)
         self.dot_timer.timeout.connect(self.update_dot_cursor)
-        self.dot_timer.start(16)        # smooth 60 Hz hover morphing & sync arc spin
+        self.dot_timer.start(16)
         self.update_dot_cursor(force=True)
 
+    def eventFilter(self, obj, event):
+        try:
+            et = event.type()
+            if et in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
+                      QEvent.Type.Wheel, QEvent.Type.HoverMove):
+                if hasattr(self, "cursor_overlay") and self.cursor_overlay.isVisible():
+                    gpos = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else QCursor.pos()
+                    lpos = QPointF(self.mapFromGlobal(gpos))
+                    self.cursor_overlay.set_pointer_state(
+                        self.cursor_overlay._state,
+                        bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton),
+                        local_pos=lpos,
+                        ang_q=self.cursor_overlay._ang_q,
+                    )
+            elif et in (QEvent.Type.Leave, QEvent.Type.WindowDeactivate) and obj is self:
+                if hasattr(self, "cursor_overlay") and self.cursor_overlay.isVisible():
+                    self.cursor_overlay.hide()
+                    if self._dot_blank and self._dot_active:
+                        QApplication.restoreOverrideCursor()
+                        self._dot_active = False
+                        self._dot_blank = False
+        except RuntimeError:
+            pass
+        return super().eventFilter(obj, event)
+
     def _detect_cursor_intent(self, w, pressed: bool) -> tuple[str, float]:
-        if pressed and self._dot_drag_lock in ("scrub", "drag"):
+        if pressed and self._dot_drag_lock in ("scrub", "drag", "scrollbar_v", "scrollbar_h"):
             return self._dot_drag_lock, 0.0
         if not pressed:
             self._dot_drag_lock = None
@@ -20037,6 +20575,13 @@ class OxygenMusic(QMainWindow):
             or bool(getattr(self, "_update_state", {}).get("busy", False))
         )
 
+        # 07 · Scrollbar ("Line Guider") slim capsule pill hover
+        if w is not None and isinstance(w, QScrollBar):
+            st = "scrollbar_h" if w.orientation() == Qt.Orientation.Horizontal else "scrollbar_v"
+            if pressed:
+                self._dot_drag_lock = st
+            return st, 0.0
+
         # 03 · Scrub · Playhead Needle (wave timeline & progress bars)
         if w is not None and isinstance(w, Fluid120HzProgressBar):
             if pressed:
@@ -20053,11 +20598,11 @@ class OxygenMusic(QMainWindow):
                 self._dot_drag_lock = "drag"
             return "drag", 0.0
 
-        # 05 · Text · Glass I-Beam (inputs / search bars)
+        # 05 · Text · Pixel I-Beam (inputs / search bars)
         if w is not None and (shape == Qt.CursorShape.IBeamCursor or isinstance(w, (QLineEdit, QTextEdit))):
             return "text", 0.0
 
-        # 06 · Sync · Rotating Arc (explicit wait cursor, server pill while syncing, lyrics searching, or active loading over neutral canvas)
+        # 06 · Sync · Rotating Arc
         if (
             shape in (Qt.CursorShape.WaitCursor, Qt.CursorShape.BusyCursor)
             or (w is getattr(self, "server_btn", None) and getattr(self, "_lib_loading", False))
@@ -20065,7 +20610,7 @@ class OxygenMusic(QMainWindow):
         ):
             return "sync", 0.0
 
-        # 02 · Hover · Translucent Halo Ring (interactive controls)
+        # 02 · Hover · Material Pill Halo (interactive controls)
         if w is not None and w.isEnabled() and (
             shape == Qt.CursorShape.PointingHandCursor
             or isinstance(w, (QAbstractButton, QComboBox))
@@ -20075,15 +20620,18 @@ class OxygenMusic(QMainWindow):
         if is_sync_busy:
             return "sync", 0.0
 
-        # 01 · Default · Aero Glass Pointer
+        # 01 · Default · Pixel Tonal Pointer
         return "normal", 0.0
 
     def update_dot_cursor(self, force=False):
         cur_pos = QCursor.pos()
         if not SETTINGS.get("dot_cursor", True):
+            if hasattr(self, "cursor_overlay"):
+                self.cursor_overlay.hide()
             if self._dot_active:
                 QApplication.restoreOverrideCursor()
                 self._dot_active = False
+                self._dot_blank = False
                 self._dot_kind = self._dot_key = None
             return
         pressed = bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
@@ -20091,32 +20639,62 @@ class OxygenMusic(QMainWindow):
         moved = (cur_pos != prev_pos) or (pressed != self._dot_last_btn)
         was_sync = (getattr(self, "_dot_last_extra", "normal") == "sync")
 
-        if not force and not moved and not was_sync and self._dot_hover == self._dot_last_goal and self._dot_press in (0.0, 1.0):
+        w = QApplication.widgetAt(cur_pos)
+        local_pt = self.mapFromGlobal(cur_pos)
+        use_overlay = (
+            os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+            and self.isVisible()
+            and self.rect().contains(local_pt)
+            and QApplication.activePopupWidget() is None
+            and QApplication.activeModalWidget() is None
+            and (w is None or w.window() is self)
+        )
+
+        if not force and not moved and not was_sync and self._dot_hover == self._dot_last_goal and self._dot_press in (0.0, 1.0) and use_overlay == self._dot_blank:
             return
-        if moved or force or was_sync:
+        if moved or force or was_sync or (use_overlay != self._dot_blank):
             self._dot_last_pos = cur_pos
             self._dot_last_btn = pressed
-            w = QApplication.widgetAt(cur_pos)
             extra, hover_goal = self._detect_cursor_intent(w, pressed)
             self._dot_last_extra = extra
             self._dot_last_goal = hover_goal
         else:
             extra, hover_goal = getattr(self, "_dot_last_extra", "normal"), self._dot_last_goal
 
-        self._dot_hover += (hover_goal - self._dot_hover) * 0.5
-        self._dot_press += ((1.0 if pressed else 0.0) - self._dot_press) * 0.6
-        if abs(hover_goal - self._dot_hover) < 0.07:
-            self._dot_hover = hover_goal
-        if abs((1.0 if pressed else 0.0) - self._dot_press) < 0.07:
-            self._dot_press = 1.0 if pressed else 0.0
-
-        if extra in ("scrub", "drag", "text", "sync"):
+        if extra in ("scrub", "drag", "text", "sync", "scrollbar_v", "scrollbar_h"):
             self._dot_hover = 0.0
             self._dot_last_goal = 0.0
+        else:
+            self._dot_hover += (hover_goal - self._dot_hover) * 0.5
+            if abs(hover_goal - self._dot_hover) < 0.07:
+                self._dot_hover = hover_goal
+        self._dot_press += ((1.0 if pressed else 0.0) - self._dot_press) * 0.6
+        if abs((1.0 if pressed else 0.0) - self._dot_press) < 0.07:
+            self._dot_press = 1.0 if pressed else 0.0
 
         ang_q = int((time.monotonic() * 26.0) % 24) if extra == "sync" else 0
         disp_kind = extra if extra != "normal" else ("hover" if self._dot_hover > 0.05 else "normal")
         self._dot_kind = "press" if pressed else disp_kind
+
+        if use_overlay and hasattr(self, "cursor_overlay"):
+            self.cursor_overlay.set_pointer_state(disp_kind, pressed=pressed, local_pos=QPointF(local_pt), ang_q=ang_q)
+            if not self.cursor_overlay.isVisible():
+                self.cursor_overlay.show()
+            self.cursor_overlay.raise_()
+            if not self._dot_blank or not self._dot_active:
+                blank = QCursor(Qt.CursorShape.BlankCursor)
+                if self._dot_active:
+                    QApplication.changeOverrideCursor(blank)
+                else:
+                    QApplication.setOverrideCursor(blank)
+                    self._dot_active = True
+                self._dot_blank = True
+            self._dot_key = ("overlay", disp_kind)
+            return
+
+        if hasattr(self, "cursor_overlay") and self.cursor_overlay.isVisible():
+            self.cursor_overlay.hide()
+        self._dot_blank = False
         key = (extra, round(self._dot_hover * 4), round(self._dot_press * 4), 0, ang_q)
         if key == self._dot_key and self._dot_active and not force:
             return
