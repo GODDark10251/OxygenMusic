@@ -144,7 +144,7 @@ UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "3.0.5"
+APP_VERSION = "3.0.6"
 GITHUB_REPO = "GODDark10251/OxygenMusic"
 
 
@@ -345,12 +345,72 @@ def apply_global_style_settings(song_color: QColor | None = None):
         _SONG_SYNC_ACCENT = None
         c = QColor(SETTINGS.get("accent", "#eb0029"))
         ACCENT = c if c.isValid() else QColor("#eb0029")
+    _M3_TOKENS_CACHE.clear()
     FONT_FAMILY = SETTINGS.get("font") or DEFAULT_FONT
     app = QApplication.instance()
     if app is not None:
         f = QFont(FONT_FAMILY)
         f.setWeight(QFont.Weight.Bold)
         app.setFont(f)
+
+
+_M3_TOKENS_CACHE: dict[tuple[int, bool], dict[str, QColor]] = {}
+
+
+def m3_tokens(dark: bool | None = None) -> dict[str, QColor]:
+    """Pixel Material 3 / Material You tonal color tokens seeded dynamically from ACCENT."""
+    d = bool(SETTINGS.get("dark", True)) if dark is None else bool(dark)
+    key = (int(ACCENT.rgb()), d)
+    if key in _M3_TOKENS_CACHE:
+        return _M3_TOKENS_CACHE[key]
+    h, s, _v, _ = ACCENT.getHsvF()
+    h = 0.62 if h < 0.0 else h
+    sat = max(0.08, min(0.85, s))
+    sat_n = min(0.18, sat * 0.24)  # subtle Material You neutral surface seeding
+
+    def _hsv(hf: float, sf: float, vf: float, a: int = 255) -> QColor:
+        return QColor.fromHsvF(hf % 1.0, max(0.0, min(1.0, sf)), max(0.0, min(1.0, vf)), max(0, min(255, int(a))) / 255.0)
+
+    if d:
+        toks = {
+            "surface": _hsv(h, sat_n * 0.70, 0.06),
+            "surface_container_low": _hsv(h, sat_n * 0.85, 0.11, 212),
+            "surface_container": _hsv(h, sat_n * 0.95, 0.145, 218),
+            "surface_container_high": _hsv(h, sat_n * 1.15, 0.19, 228),
+            "surface_container_highest": _hsv(h, min(0.24, sat_n * 1.35), 0.25, 238),
+            "primary": accent_light(),
+            "on_primary": _contrast_on(accent_light()),
+            "primary_container": _hsv(h, min(0.62, max(0.26, sat * 0.72)), 0.36, 215),
+            "on_primary_container": _hsv(h, min(0.32, sat * 0.38), 0.98),
+            "secondary_container": _hsv(h, min(0.28, sat * 0.32), 0.27, 205),
+            "on_secondary_container": _hsv(h, 0.12, 0.95),
+            "tertiary_container": _hsv((h + 0.11) % 1.0, min(0.45, max(0.20, sat * 0.50)), 0.32, 210),
+            "outline_variant": _hsv(h, min(0.22, sat_n * 1.2), 0.52, 74),
+            "on_surface": QColor(238, 241, 250),
+            "on_surface_variant": QColor(186, 194, 214, 220),
+        }
+    else:
+        toks = {
+            "surface": _hsv(h, sat_n * 0.35, 0.98),
+            "surface_container_low": _hsv(h, sat_n * 0.45, 0.96, 228),
+            "surface_container": _hsv(h, sat_n * 0.65, 0.935, 232),
+            "surface_container_high": _hsv(h, sat_n * 0.85, 0.905, 240),
+            "surface_container_highest": _hsv(h, min(0.20, sat_n * 1.1), 0.87, 246),
+            "primary": accent(),
+            "on_primary": _contrast_on(accent()),
+            "primary_container": _hsv(h, min(0.42, max(0.18, sat * 0.45)), 0.94, 238),
+            "on_primary_container": _hsv(h, min(0.85, max(0.45, sat * 0.88)), 0.22),
+            "secondary_container": _hsv(h, min(0.26, sat * 0.28), 0.89, 230),
+            "on_secondary_container": QColor(24, 28, 40),
+            "tertiary_container": _hsv((h + 0.11) % 1.0, min(0.35, max(0.15, sat * 0.38)), 0.90, 232),
+            "outline_variant": QColor(86, 98, 124, 58),
+            "on_surface": QColor(20, 24, 34),
+            "on_surface_variant": QColor(68, 76, 96, 224),
+        }
+    if len(_M3_TOKENS_CACHE) > 24:
+        _M3_TOKENS_CACHE.clear()
+    _M3_TOKENS_CACHE[key] = toks
+    return toks
 
 def _with_alpha(c: QColor, a) -> QColor:
     c = QColor(c)
@@ -2789,6 +2849,159 @@ def _is_video_noise(title: str, channel: str = "", query: str = "") -> bool:
     return any((k in tl or k in cl) and (k not in ql) for k in vid_terms)
 
 
+_EDITION_KW_RE = re.compile(
+    r"\b(remix|lofi|lo-fi|slowed|reverb|unplugged|acoustic|instrumental|karaoke|bgm|mashup|reprise|sped\s*up|8d|live)\b",
+    re.IGNORECASE,
+)
+_MOVIE_TAG_RE = re.compile(
+    r"\s*(?:[\(\[]\s*(?:from\s+[^)\]]+|original\s+motion\s+picture[^)\]]*|motion\s+picture[^)\]]*|ost|"
+    r"soundtrack[^)\]]*|tamil|hindi|telugu|malayalam|kannada|punjabi|feat\.?[^)\]]*|ft\.?[^)\]]*|"
+    r"official[^)\]]*|lyric[^)\]]*|audio|video[^)\]]*|full\s*(?:song|audio|video)|4k|hd|hq|remastered)\s*[\)\]]"
+    r"|\s+-\s*from\s+[\"']?[^-|\[\]]+$)",
+    re.IGNORECASE,
+)
+_ARTIST_STOP_WORDS = {"artist", "official", "various", "audio", "studio", "music", "topic", "offline", "unknown", "track"}
+
+
+def _phonetic_norm(text: str) -> str:
+    """Fold Tamil/Hindi/English transliteration spelling variants into a canonical phonetic key."""
+    s = re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+    if not s:
+        return ""
+    for pat, rep in (
+        ("dh", "d"), ("th", "t"), ("bh", "b"), ("kh", "k"), ("gh", "g"), ("ph", "p"), ("sh", "s"),
+        ("aa", "a"), ("ae", "e"), ("ai", "e"), ("ea", "e"), ("ee", "i"), ("oo", "u"), ("ou", "u"), ("y", "i"),
+    ):
+        s = s.replace(pat, rep)
+    words = [re.sub(r"(.)\1+", r"\1", w) for w in s.split() if w]
+    return " ".join(words)
+
+
+def _canonical_title_and_edition(raw_title: str) -> tuple[str, str]:
+    t = html.unescape(str(raw_title or "")).strip()
+    if not t:
+        return "", ""
+    editions = sorted({m.group(1).lower().replace("-", "").replace(" ", "") for m in _EDITION_KW_RE.finditer(t)})
+    stripped = _CLEAN_TAG_RE.sub("", t)
+    stripped = _MOVIE_TAG_RE.sub("", stripped)
+    # Remove any leftover parenthetical edition/movie suffixes from title core for phonetic comparison
+    core = re.sub(r"\s*[\(\[][^)\]]*[\)\]]", "", stripped).strip(" -|–")
+    if len(core) < 3:
+        core = stripped.strip(" -|–") or t
+    return _phonetic_norm(core), "|".join(editions)
+
+
+def _artist_token_set(artist: str) -> set[str]:
+    low = html.unescape(str(artist or "")).lower()
+    raw_parts = re.split(r"[,&/]|\bfeat\.?\b|\bft\.?\b|\bx\b", low)
+    toks = set()
+    for part in raw_parts:
+        for w in re.findall(r"[a-z0-9]+", part):
+            if len(w) >= 3 and w not in _ARTIST_STOP_WORDS:
+                toks.add(_phonetic_norm(w) or w)
+    return toks
+
+
+def _tracks_are_duplicate(a: dict, b: dict) -> bool:
+    if a is b:
+        return True
+    aid = str(a.get("id") or "").strip()
+    bid = str(b.get("id") or "").strip()
+    if aid and bid and aid == bid:
+        return True
+    alp = str(a.get("local_path") or "").strip()
+    blp = str(b.get("local_path") or "").strip()
+    if alp and blp and alp == blp:
+        return True
+    au = str(a.get("url") or "").strip()
+    bu = str(b.get("url") or "").strip()
+    if au and bu and au == bu:
+        return True
+
+    ca, eda = _canonical_title_and_edition(a.get("title") or a.get("raw_title") or "")
+    cb, edb = _canonical_title_and_edition(b.get("title") or b.get("raw_title") or "")
+    if not ca or ca != cb or eda != edb:
+        return False
+
+    arta = _artist_token_set(a.get("artist") or "")
+    artb = _artist_token_set(b.get("artist") or "")
+    if arta and artb and (arta & artb):
+        return True
+
+    da = int(a.get("duration") or 0)
+    db = int(b.get("duration") or 0)
+    if (not arta or not artb) or da == 0 or db == 0 or abs(da - db) <= 15:
+        return True
+    return False
+
+
+def _track_dedup_priority(tr: dict) -> int:
+    score = int(tr.get("official_score") or 0)
+    src = str(tr.get("source") or "").lower()
+    if src == "jiosaavn":
+        score += 24
+    elif src == "ytmusic":
+        score += 14
+    if tr.get("direct_url"):
+        score += 45
+    if tr.get("is_official"):
+        score += 18
+    if int(tr.get("duration") or 0) > 0:
+        score += 12
+    if tr.get("cover") or tr.get("thumb") or tr.get("local_cover"):
+        score += 10
+    title = str(tr.get("title") or "")
+    if "(from " not in title.lower():
+        score += 18
+    return score
+
+
+def dedupe_tracks(tracks: list[dict], existing: list[dict] | None = None, preserve_idx: int = -1) -> tuple[list[dict], int]:
+    """Deduplicate tracks across title/movie tags/transliteration/lyricist variants, returning (unique_list, mapped_idx)."""
+    seen_buckets: dict[tuple[str, str], list[dict]] = {}
+    out: list[dict] = []
+    mapped_idx = 0
+
+    def _bucket_add(item: dict):
+        key = _canonical_title_and_edition(item.get("title") or item.get("raw_title") or "")
+        seen_buckets.setdefault(key, []).append(item)
+
+    for ex in (existing or []):
+        if isinstance(ex, dict):
+            _bucket_add(ex)
+
+    preserve_obj = tracks[preserve_idx] if (0 <= preserve_idx < len(tracks)) else None
+    for idx, tr in enumerate(tracks or []):
+        if not isinstance(tr, dict):
+            continue
+        key = _canonical_title_and_edition(tr.get("title") or tr.get("raw_title") or "")
+        cands = seen_buckets.get(key) or []
+        dup_of = next((c for c in cands if _tracks_are_duplicate(tr, c)), None)
+        if dup_of is not None:
+            # If this duplicate happens to be the user's clicked index in `out`, keep pointing to it
+            if tr is preserve_obj:
+                for oi, o in enumerate(out):
+                    if o is dup_of:
+                        mapped_idx = oi
+                        break
+            # Upgrade stored copy's playable/art fields if the incoming duplicate is richer (and came from same input list)
+            elif existing is None:
+                try:
+                    oi = out.index(dup_of)
+                    if _track_dedup_priority(tr) > _track_dedup_priority(dup_of) and preserve_obj is not dup_of:
+                        out[oi] = tr
+                        idx_b = cands.index(dup_of)
+                        cands[idx_b] = tr
+                except ValueError:
+                    pass
+            continue
+        _bucket_add(tr)
+        if tr is preserve_obj:
+            mapped_idx = len(out)
+        out.append(tr)
+    return out, max(0, min(mapped_idx, max(0, len(out) - 1)))
+
+
 def _saavn_item_to_track(item: dict, idx: int = 1, fallback_album: str = "", fallback_artist: str = "", query: str = "") -> dict | None:
     """Normalize a JioSaavn track object into an OxygenMusic playable song dict."""
     if not isinstance(item, dict):
@@ -3240,6 +3453,7 @@ def _fetch_online_album_tracks(entry: dict) -> tuple[dict, list[dict]]:
                 })
         except Exception:
             pass
+    tracks = dedupe_tracks(tracks)[0]
     info["songs"] = len(tracks)
     return info, tracks
 
@@ -3377,7 +3591,10 @@ def _fetch_online_artist_detail(entry: dict) -> tuple[dict, list[dict], list[dic
             pass
 
     if not songs and name:
-        songs = _search_jiosaavn_official(name, limit=18) or _search_ytmusic_official_songs(name, limit=18)
+        songs = _search_jiosaavn_official(name, limit=24) or _search_ytmusic_official_songs(name, limit=24)
+    songs = dedupe_tracks(songs)[0]
+    for ni, tr in enumerate(songs, 1):
+        tr["track"] = ni
     return info, albums, songs
 
 
@@ -3878,8 +4095,9 @@ class DiscoverSearchWorker(QThread):
 
     def _search_official_studio(self):
         with ThreadPoolExecutor(max_workers=2) as pool:
-            f_saavn = pool.submit(_search_jiosaavn_official, self.query, min(25, self.limit))
-            f_ytm = pool.submit(_search_ytmusic_official_songs, self.query, min(20, self.limit))
+            headroom = min(40, self.limit + 16)
+            f_saavn = pool.submit(_search_jiosaavn_official, self.query, min(30, headroom))
+            f_ytm = pool.submit(_search_ytmusic_official_songs, self.query, min(28, headroom))
             try:
                 saavn_list = f_saavn.result(timeout=7) or []
             except Exception:
@@ -3889,24 +4107,17 @@ class DiscoverSearchWorker(QThread):
             except Exception:
                 ytm_list = []
 
-        # Merge studio catalogs cleanly, deduplicating by (clean_title, first_artist) keeping instant-play 320k first
-        merged = []
-        seen = set()
-        for item in saavn_list + ytm_list:
-            norm_t = re.sub(r"[^a-z0-9]+", " ", (item.get("title") or "").lower()).strip()
-            norm_a = re.sub(r"[^a-z0-9]+", " ", (item.get("artist") or "").split(",")[0].lower()).strip()
-            key = (norm_t, norm_a[:18]) if norm_t else (item.get("id"), "")
-            if key in seen:
-                continue
-            seen.add(key)
-            merged.append(item)
-
-        if not merged:
+        if not (saavn_list or ytm_list):
             # Emergency strict audio-only topic fallback
             self._search_ytdlp(strict_audio_only=True)
             return
 
-        merged.sort(key=lambda x: (-int(x.get("official_score", 0)), 0 if x.get("direct_url") else 1, int(x.get("_orig_idx", 0))))
+        # Rank best studio quality first, then canonical phonetic deduplication (strips movie tags & lyricist swaps)
+        combined = sorted(
+            saavn_list + ytm_list,
+            key=lambda x: (-int(x.get("official_score", 0)), 0 if x.get("direct_url") else 1, int(x.get("_orig_idx", 0))),
+        )
+        merged = dedupe_tracks(combined)[0]
         for ni, tr in enumerate(merged[: self.limit], 1):
             tr["track"] = ni
         self.results_signal.emit(True, merged[: self.limit], "")
@@ -3965,6 +4176,7 @@ class DiscoverSearchWorker(QThread):
                     '_orig_idx': idx,
                 })
             out.sort(key=lambda x: (-int(x.get('official_score', 0)), int(x.get('_orig_idx', 0))))
+            out = dedupe_tracks(out)[0]
             for ni, tr in enumerate(out, 1):
                 tr['track'] = ni
             self.results_signal.emit(True, out, "")
@@ -6062,27 +6274,31 @@ class AnimatedPlayPauseButton(QAbstractButton):
         center = QPointF(w / 2.0, h / 2.0)
         dark_ui = bool(SETTINGS.get("dark", True))
         if self.glass_pill:
-            # Luminous song-synced rounded-square "squircle" button matching Dream UI
+            # Expressive Pixel Material 3 shape-morphing Play/Pause FAB (circle when paused -> soft squircle when playing)
+            tok = m3_tokens(dark_ui)
             d = (38.0 if self.mini_pill else 42.0) * self.hover_scale
-            sq_r = (12.0 if self.mini_pill else 13.5) * self.hover_scale
+            t_sq = max(0.0, min(1.0, float(self.morph_ratio)))
+            r_paused = d * 0.48
+            r_playing = (12.0 if self.mini_pill else 13.5) * self.hover_scale
+            sq_r = r_paused + (r_playing - r_paused) * t_sq
             pr = QRectF(center.x() - d * 0.5, center.y() - d * 0.5, d, d)
             ac = accent()
             acl = accent_light()
             fill_g = QLinearGradient(pr.topLeft(), pr.bottomRight())
             if dark_ui:
-                fill_g.setColorAt(0.0, acl)
+                fill_g.setColorAt(0.0, tok["primary"])
                 fill_g.setColorAt(1.0, ac)
             else:
-                fill_g.setColorAt(0.0, ac.lighter(116))
-                fill_g.setColorAt(1.0, ac.darker(112))
-            halo_col = acl if dark_ui else ac
-            glyph = _contrast_on(acl if dark_ui else ac, 250)
+                fill_g.setColorAt(0.0, ac.lighter(114))
+                fill_g.setColorAt(1.0, ac.darker(110))
+            halo_col = tok["primary"] if dark_ui else ac
+            glyph = tok["on_primary"] if dark_ui else _contrast_on(ac, 250)
 
-            bloom_a = int((62 if dark_ui else 42) + 48 * self.morph_ratio + (self.hover_scale - 1.0) * 220)
+            bloom_a = int((56 if dark_ui else 38) + 46 * self.morph_ratio + (self.hover_scale - 1.0) * 210)
             if bloom_a > 0:
                 bloom_r = min(float(w), float(h)) * 0.52
                 rg = QRadialGradient(center, bloom_r)
-                hc = QColor(halo_col); hc.setAlpha(max(0, min(145, bloom_a)))
+                hc = QColor(halo_col); hc.setAlpha(max(0, min(140, bloom_a)))
                 rg.setColorAt(0.35, hc)
                 rg.setColorAt(1.0, QColor(halo_col.red(), halo_col.green(), halo_col.blue(), 0))
                 painter.setPen(Qt.PenStyle.NoPen)
@@ -6093,8 +6309,8 @@ class AnimatedPlayPauseButton(QAbstractButton):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawRoundedRect(pr, sq_r, sq_r)
             fx = glass_fx_for(self)
-            draw_liquid_glass_lens_fx(painter, pr, sq_r, is_dark=True, fx=fx, hover=1.0 if self.underMouse() else 0.55, press=1.0 if self.isDown() else 0.0, tint=acl)
-            draw_glass_bevel_rim(painter, pr, sq_r, is_dark=dark_ui, width=1.2, alpha_mul=0.82, tint=acl, fx=fx, chromatic=0.75)
+            draw_liquid_glass_lens_fx(painter, pr, sq_r, is_dark=True, fx=fx, hover=1.0 if self.underMouse() else 0.52, press=1.0 if self.isDown() else 0.0, tint=acl)
+            draw_glass_bevel_rim(painter, pr, sq_r, is_dark=dark_ui, width=1.15, alpha_mul=0.78, tint=tok["primary_container"], fx=fx, chromatic=0.65)
         else:
             radius = 23.0 * self.hover_scale
             white = bool(SETTINGS.get("play_white", True))
@@ -9187,15 +9403,19 @@ class CoverLoader(QObject):
                 pass
 
 def paint_cover_placeholder(p: QPainter, rect: QRectF):
+    t = m3_tokens()
     g = QLinearGradient(rect.topLeft(), rect.bottomRight())
-    g.setColorAt(0.0, QColor(48, 52, 64))
-    g.setColorAt(1.0, QColor(20, 22, 30))
+    g.setColorAt(0.0, t["primary_container"])
+    g.setColorAt(0.55, t["tertiary_container"])
+    g.setColorAt(1.0, t["surface_container_highest"])
     p.fillRect(rect, QBrush(g))
-    f = QFont(FONT_FAMILY)
-    f.setPointSizeF(max(10.0, rect.width() * 0.18))
-    p.setFont(f)
-    p.setPen(QColor(255, 255, 255, 170))
-    p.drawText(rect, Qt.AlignmentFlag.AlignCenter.value, "♫")
+    glow = QRadialGradient(QPointF(rect.center().x() - rect.width() * 0.18, rect.center().y() - rect.height() * 0.2), rect.width() * 0.72)
+    hc = QColor(t["primary"])
+    hc.setAlpha(44)
+    glow.setColorAt(0.0, hc)
+    glow.setColorAt(1.0, QColor(hc.red(), hc.green(), hc.blue(), 0))
+    p.fillRect(rect, QBrush(glow))
+    draw_sf_icon(p, "note", rect.center(), max(16.0, rect.width() * 0.28), _with_alpha(t["on_primary_container"], 220))
 
 def _trim_qimage_bars(qi: QImage) -> QImage:
     """Strip solid-color YouTube pillarbox/letterbox padding around square album covers on QImage."""
@@ -9432,32 +9652,252 @@ def delegate_hover(delegate, option, index) -> float:
 class SmoothList(SmoothWheelMixin, QListWidget):
     pass
 
+
+class QueueDelegate(QStyledItemDelegate):
+    """Pixel Material 3 Expressive Play Queue card rows with rounded album thumbnails, tonal active pill & eq bars."""
+    def paint(self, painter, option, index):
+        e = index.data(Qt.ItemDataRole.UserRole) or {}
+        if not e:
+            return
+        lst = self.parent()
+        dark = bool(SETTINGS.get("dark", True))
+        t = m3_tokens(dark)
+        hv = delegate_hover(self, option, index)
+        playing = (e.get("qid") is not None and e.get("qid") == getattr(lst, "playing_qid", None))
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        r = QRectF(option.rect).adjusted(2.0, 2.5, -2.0, -2.5)
+        rad = 18.0
+
+        card_p = QPainterPath()
+        card_p.addRoundedRect(r, rad, rad)
+        if playing:
+            bg = QLinearGradient(r.topLeft(), r.bottomRight())
+            pc = t["primary_container"]
+            bg.setColorAt(0.0, _with_alpha(pc, min(255, pc.alpha() + int(22 * hv))))
+            bg.setColorAt(1.0, _with_alpha(t["secondary_container"], min(255, t["secondary_container"].alpha() + int(16 * hv))))
+            painter.setBrush(QBrush(bg))
+            painter.setPen(QPen(_with_alpha(t["primary"], 165), 1.25))
+            painter.drawPath(card_p)
+        elif hv > 0.01:
+            sc = t["surface_container_high"]
+            painter.setBrush(_with_alpha(sc, int(115 + 110 * hv)))
+            painter.setPen(QPen(_with_alpha(t["outline_variant"], int(72 * hv)), 1.0))
+            painter.drawPath(card_p)
+        else:
+            sc_low = t["surface_container_low"]
+            painter.setBrush(_with_alpha(sc_low, 78 if dark else 145))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawPath(card_p)
+
+        art_sz = 44.0
+        art_r = QRectF(r.left() + 8.0, r.center().y() - art_sz * 0.5, art_sz, art_sz)
+        cov_key = e.get("local_cover") or e.get("cover") or e.get("thumb") or ""
+        pm = lst.cover_pixmap(cov_key) if hasattr(lst, "cover_pixmap") else None
+
+        clip = QPainterPath()
+        clip.addRoundedRect(art_r, 12.0, 12.0)
+        painter.save()
+        painter.setClipPath(clip)
+        if isinstance(pm, QPixmap) and not pm.isNull():
+            painter.drawPixmap(art_r.toRect(), pm)
+        else:
+            paint_cover_placeholder(painter, art_r)
+
+        if playing:
+            painter.fillRect(art_r, QColor(10, 12, 18, 132))
+            bc = t["primary"] if dark else QColor(255, 255, 255)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(bc)
+            bx0 = art_r.center().x() - 6.5
+            by_bot = art_r.center().y() + 6.5
+            for bi, bh in enumerate((9.0, 14.0, 10.5)):
+                painter.drawRoundedRect(QRectF(bx0 + bi * 5.0, by_bot - bh, 3.0, bh), 1.5, 1.5)
+        elif hv > 0.05:
+            painter.fillRect(art_r, QColor(8, 10, 16, int(118 * hv)))
+            draw_sf_icon(painter, "play", art_r.center(), 15.5, QColor(255, 255, 255, int(245 * hv)))
+        painter.restore()
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(_with_alpha(t["primary"] if playing else t["outline_variant"], 145 if playing else 90), 1.0))
+        painter.drawRoundedRect(art_r, 12.0, 12.0)
+
+        dur_s = int(e.get("duration") or 0)
+        dur_txt = fmt_duration(dur_s) if dur_s > 0 else ""
+        dur_w = 0.0
+        if dur_txt:
+            df = QFont(FONT_FAMILY)
+            df.setPointSizeF(7.8)
+            df.setWeight(QFont.Weight.Bold)
+            painter.setFont(df)
+            tw_d = QFontMetrics(df).horizontalAdvance(dur_txt)
+            dur_w = tw_d + (14.0 if playing else 8.0)
+            dr = QRectF(r.right() - dur_w - 8.0, r.center().y() - 10.0, dur_w, 20.0)
+            if playing:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(_with_alpha(t["primary"], 48 if dark else 34))
+                painter.drawRoundedRect(dr, 10.0, 10.0)
+                painter.setPen(t["on_primary_container"])
+            else:
+                painter.setPen(t["on_surface_variant"])
+            painter.drawText(dr, Qt.AlignmentFlag.AlignCenter, dur_txt)
+
+        tx = art_r.right() + 11.0
+        tw = max(40.0, r.right() - (dur_w + 14.0 if dur_txt else 10.0) - tx)
+
+        title_col = t["on_primary_container"] if playing else t["on_surface"]
+        sub_col = _with_alpha(t["on_primary_container"], 208) if playing else t["on_surface_variant"]
+
+        tf = QFont(FONT_FAMILY)
+        tf.setPointSizeF(9.7)
+        tf.setWeight(QFont.Weight.Black if playing else QFont.Weight.ExtraBold)
+        painter.setFont(tf)
+        painter.setPen(title_col)
+        t_el = QFontMetrics(tf).elidedText(str(e.get("title") or "Track"), Qt.TextElideMode.ElideRight, int(tw))
+        painter.drawText(QRectF(tx, r.center().y() - 19.0, tw, 19.0),
+                         Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignVCenter.value, t_el)
+
+        sf = QFont(FONT_FAMILY)
+        sf.setPointSizeF(8.2)
+        sf.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(sf)
+        painter.setPen(sub_col)
+        art_str = str(e.get("artist") or "Artist")
+        s_el = QFontMetrics(sf).elidedText(art_str, Qt.TextElideMode.ElideRight, int(tw))
+        painter.drawText(QRectF(tx, r.center().y() + 1.0, tw, 17.0),
+                         Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignVCenter.value, s_el)
+
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        return QSize(max(180, option.rect.width()), 64)
+
+
+class QueueList(HoverFadeMixin, SmoothList):
+    """Material 3 Play Queue list with rounded thumbnails, hover card lift, and single-click artwork play."""
+    play_index_requested = pyqtSignal(int)
+
+    def __init__(self, request_cover=None, parent=None):
+        super().__init__(parent)
+        self.request_cover = request_cover
+        self._hf_init()
+        self.playing_qid = None
+        self._pm_cache: dict[str, QPixmap] = {}
+        self._pending_cov: set[str] = set()
+        self.setItemDelegate(QueueDelegate(self))
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setStyleSheet("QListWidget { background: transparent; border: none; outline: none; }"
+                           "QListWidget::item { background: transparent; border: none; }")
+
+    def cover_pixmap(self, cov_key: str) -> QPixmap | None:
+        if not cov_key:
+            return None
+        if cov_key in self._pm_cache:
+            return self._pm_cache[cov_key]
+        if not cov_key.startswith(("http://", "https://", "local://")) and os.path.exists(cov_key):
+            raw = QPixmap(cov_key)
+            if not raw.isNull():
+                pm = rounded_pixmap(raw, 88, 22.0)
+                self._pm_cache[cov_key] = pm
+                return pm
+        return None
+
+    def _on_cov_loaded(self, cov_key: str, pm):
+        self._pending_cov.discard(cov_key)
+        if pm is not None and not pm.isNull():
+            self._pm_cache[cov_key] = rounded_pixmap(trim_cover_bars(pm), 88, 22.0)
+            while len(self._pm_cache) > 220:
+                self._pm_cache.pop(next(iter(self._pm_cache)))
+            self.viewport().update()
+
+    def set_queue_items(self, queue: list[dict], playing_qid=None):
+        self.playing_qid = playing_qid
+        self.blockSignals(True)
+        self.clear()
+        for e in (queue or []):
+            it = QListWidgetItem()
+            it.setData(Qt.ItemDataRole.UserRole, e)
+            it.setSizeHint(QSize(0, 64))
+            self.addItem(it)
+            cov = str(e.get("local_cover") or e.get("cover") or e.get("thumb") or "").strip()
+            is_local_img = bool(cov) and not cov.startswith(("http://", "https://", "local://")) and os.path.exists(cov)
+            if (cov and not is_local_img
+                    and cov not in self._pm_cache and cov not in self._pending_cov
+                    and callable(self.request_cover)):
+                self._pending_cov.add(cov)
+                self.request_cover(cov, 120, lambda pm, k=cov: self._on_cov_loaded(k, pm))
+        self.blockSignals(False)
+        self.viewport().update()
+
+    def mouseMoveEvent(self, event):
+        pos = event.position().toPoint()
+        item = self.itemAt(pos)
+        row = self.row(item) if item is not None else -1
+        self.set_hover_row(row)
+        if item is not None:
+            vr = QRectF(self.visualItemRect(item)).adjusted(2.0, 2.5, -2.0, -2.5)
+            art_r = QRectF(vr.left() + 8.0, vr.center().y() - 22.0, 44.0, 44.0)
+            self.setCursor(Qt.CursorShape.PointingHandCursor if art_r.contains(event.position()) else Qt.CursorShape.ArrowCursor)
+        else:
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            it = self.itemAt(event.position().toPoint())
+            if it is not None:
+                vr = QRectF(self.visualItemRect(it)).adjusted(2.0, 2.5, -2.0, -2.5)
+                art_r = QRectF(vr.left() + 8.0, vr.center().y() - 22.0, 44.0, 44.0)
+                if art_r.contains(event.position()):
+                    self.play_index_requested.emit(self.row(it))
+                    event.accept()
+                    return
+        super().mousePressEvent(event)
+
 class CardDelegate(QStyledItemDelegate):
     def paint(self, painter, option, index):
         entry = index.data(Qt.ItemDataRole.UserRole) or {}
         kind = index.data(Qt.ItemDataRole.UserRole + 1) or "album"
         pm = index.data(Qt.ItemDataRole.UserRole + 2)
         dark = bool(SETTINGS.get("dark", True))
+        tok = m3_tokens(dark)
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         card_r = QRectF(option.rect).adjusted(2.0, 2.0, -2.0, -2.0)
         t = delegate_hover(self, option, index)
 
-        # Full iOS 27 Liquid Glass card slab with crisp dark-mode depth & readable light-mode frost
+        # Pixel Material 3 tonal surface container card (surfaceContainer -> surfaceContainerHigh on hover)
         card_path = QPainterPath()
         card_path.addRoundedRect(card_r, 24.0, 24.0)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(255, 255, 255, int(12 + 22 * t)) if dark else QColor(246, 249, 255, int(134 + 48 * t)))
+        base_sc = tok["surface_container"]
+        hov_sc = tok["surface_container_high"]
+        c_mix = QColor(
+            int(base_sc.red() + (hov_sc.red() - base_sc.red()) * t),
+            int(base_sc.green() + (hov_sc.green() - base_sc.green()) * t),
+            int(base_sc.blue() + (hov_sc.blue() - base_sc.blue()) * t),
+            int((138 if dark else 200) + (82 if dark else 48) * t),
+        )
+        painter.setBrush(c_mix)
         painter.drawPath(card_path)
         vp = self.parent().viewport() if (self.parent() is not None and hasattr(self.parent(), "viewport")) else self.parent()
         fx = glass_fx_for(vp) if t > 0.01 else None
         if t > 0.01:
-            draw_liquid_glass_lens_fx(painter, card_r, 24.0, is_dark=dark, fx=fx, hover=t, tint=accent_light())
-        draw_glass_bevel_rim(
-            painter, card_r, 24.0, is_dark=dark, width=1.1 + 0.45 * t, alpha_mul=0.36 + 0.60 * t,
-            tint=None if dark else QColor(90, 110, 150), fx=fx,
-        )
+            draw_liquid_glass_lens_fx(painter, card_r, 24.0, is_dark=dark, fx=fx, hover=t * 0.72, tint=tok["primary"])
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(_with_alpha(tok["primary"] if t > 0.2 else tok["outline_variant"], int(80 + 110 * t)), 1.0 + 0.35 * t))
+        painter.drawPath(card_path)
 
         cover = card_cover_rect(QRectF(option.rect))
         clip = QPainterPath()
@@ -9505,32 +9945,36 @@ class CardDelegate(QStyledItemDelegate):
             painter.fillRect(cover, QColor(0, 0, 0, int(95 * t)))
         painter.setClipping(False)
 
-        if t > 0.01:                                   # the play button rises and grows into place
+        if t > 0.01:                                   # Expressive Pixel Material 3 Squircle Play FAB rises smoothly
             circle = play_circle_rect(cover)
-            k = 0.55 + 0.45 * t
-            cx, cy = circle.center().x(), circle.center().y() + (1.0 - t) * 9.0
+            k = 0.64 + 0.36 * t
+            cx, cy = circle.center().x(), circle.center().y() + (1.0 - t) * 8.0
+            fab_s = 40.0 * k
+            fab_r = QRectF(cx - fab_s * 0.5, cy - fab_s * 0.5, fab_s, fab_s)
+            fab_rad = 14.0 * k
             painter.setOpacity(min(1.0, t * 1.2))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(accent(245))
-            painter.drawEllipse(QPointF(cx, cy), 22.0 * k, 22.0 * k)
+            painter.setPen(QPen(_with_alpha(tok["primary_container"], 180), 1.0))
+            painter.setBrush(tok["primary"])
+            painter.drawRoundedRect(fab_r, fab_rad, fab_rad)
             tri = QPainterPath()
-            tri.moveTo(cx - 5.0 * k, cy - 8.0 * k)
-            tri.lineTo(cx + 9.0 * k, cy)
-            tri.lineTo(cx - 5.0 * k, cy + 8.0 * k)
+            tri.moveTo(cx - 4.6 * k, cy - 7.4 * k)
+            tri.lineTo(cx + 8.2 * k, cy)
+            tri.lineTo(cx - 4.6 * k, cy + 7.4 * k)
             tri.closeSubpath()
-            painter.setBrush(QColor(255, 255, 255))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(tok["on_primary"])
             painter.drawPath(tri)
             painter.setOpacity(1.0)
 
         if kind == "artist":
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(255, 255, 255, 72 if dark else 130), 1.4))
+            painter.setPen(QPen(_with_alpha(tok["outline_variant"], 140), 1.3))
             painter.drawEllipse(cover.adjusted(0.7, 0.7, -0.7, -0.7))
         else:
-            draw_glass_bevel_rim(painter, cover, 18.0, is_dark=dark, width=1.25, alpha_mul=0.45 + 0.55 * t)
+            draw_glass_bevel_rim(painter, cover, 18.0, is_dark=dark, width=1.15, alpha_mul=0.42 + 0.55 * t, tint=tok["outline_variant"])
 
-        fg = QColor(248, 250, 255) if dark else QColor(15, 20, 32)
-        sub = QColor(206, 214, 232, 224) if dark else QColor(54, 64, 84)
+        fg = tok["on_surface"]
+        sub = tok["on_surface_variant"]
         f1 = QFont(FONT_FAMILY)
         f1.setPointSizeF(10.0)
         f1.setWeight(QFont.Weight.ExtraBold)
@@ -9691,14 +10135,19 @@ class TrackTable(SmoothWheelMixin, QTableWidget):
 
     def restyle(self):
         dark = bool(SETTINGS.get("dark", True))
-        line = "rgba(255, 255, 255, 0.08)" if dark else "rgba(0, 0, 0, 0.08)"
-        hover = "rgba(255, 255, 255, 0.06)" if dark else "rgba(0, 0, 0, 0.045)"
-        hdr_c = "rgba(170, 178, 194, 0.85)" if dark else "rgba(90, 96, 110, 0.90)"
+        tok = m3_tokens(dark)
+        ov = tok["outline_variant"]
+        line = f"rgba({ov.red()}, {ov.green()}, {ov.blue()}, 96)"
+        sc_h = tok["surface_container_high"]
+        hover = f"rgba({sc_h.red()}, {sc_h.green()}, {sc_h.blue()}, {155 if dark else 190})"
+        pc = tok["primary_container"]
+        sel_bg = f"rgba({pc.red()}, {pc.green()}, {pc.blue()}, {pc.alpha()})"
+        hdr_c = tok["on_surface_variant"].name()
         self.setStyleSheet(f"""
             QTableWidget {{ background: transparent; border: none; outline: none; }}
             QTableWidget::item {{ padding: 4px 10px; border: none; border-radius: 14px; }}
             QTableWidget::item:hover {{ background: {hover}; }}
-            QTableWidget::item:selected {{ background: {accent_rgba(0.28)}; color: {'#ffffff' if dark else '#1d1d1f'}; }}
+            QTableWidget::item:selected {{ background: {sel_bg}; color: {tok['on_primary_container'].name()}; }}
             QHeaderView {{ background: transparent; border: none; }}
             QHeaderView::section {{ background: transparent; border: none; border-bottom: 1.5px solid {line};
                                     padding: 8px 10px; color: {hdr_c}; font-size: 8.5pt; font-weight: 800; text-align: left; }}
@@ -10208,8 +10657,12 @@ class GlassCapsuleButton(QAbstractButton):
 
         bg = QLinearGradient(r.topLeft(), r.bottomRight())
         if self.variant == "accent":
-            c0 = accent(int(232 + 23 * hv))
-            c1 = accent_light(int(208 + 42 * hv))
+            tok = m3_tokens(dark)
+            pcol = tok["primary"]
+            c0 = pcol.lighter(108 if dark else 104) if hv > 0.05 else pcol
+            c0.setAlpha(int(242 + 13 * hv))
+            c1 = pcol.darker(108 if dark else 112)
+            c1.setAlpha(int(235 + 20 * hv))
             bg.setColorAt(0.0, c0)
             bg.setColorAt(1.0, c1)
         elif self.variant == "pearl":
@@ -10253,7 +10706,7 @@ class GlassCapsuleButton(QAbstractButton):
             draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.4, alpha_mul=0.72 + 0.25 * hv, fx=fx)
 
         if self.variant == "accent":
-            fg = _contrast_on(accent(), 255)
+            fg = m3_tokens(dark)["on_primary"]
         elif self.variant == "pearl":
             fg = QColor(16, 18, 26) if dark else QColor(255, 255, 255)
         elif self.variant == "emerald":
@@ -10341,6 +10794,7 @@ class MixCard(QAbstractButton):
 
     def paintEvent(self, event):
         dark = bool(SETTINGS.get("dark", True))
+        tok = m3_tokens(dark)
         hv = self._hv
         pr = self._pr
         p = QPainter(self)
@@ -10348,41 +10802,40 @@ class MixCard(QAbstractButton):
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
         p.save()
-        lift_y = -3.5 * hv + 1.8 * pr
+        lift_y = -3.0 * hv + 1.5 * pr
         p.translate(0.0, lift_y)
 
         if hv > 0.02:
             glow = QRadialGradient(self.width() * 0.5, self.height() * 0.45, self.width() * 0.72)
-            gc = QColor(self.accent_badge if self.accent_badge.isValid() else accent_light())
-            gc.setAlpha(int(48 * hv))
+            gc = QColor(self.accent_badge if self.accent_badge.isValid() else tok["primary"])
+            gc.setAlpha(int(44 * hv))
             glow.setColorAt(0.0, gc)
             glow.setColorAt(1.0, QColor(gc.red(), gc.green(), gc.blue(), 0))
             p.fillRect(QRectF(0, 4, self.width(), self.height() - 4), QBrush(glow))
 
         card_r = QRectF(1.0, 4.0, self.width() - 2.0, self.height() - 6.0)
         card_path = QPainterPath()
-        card_path.addRoundedRect(card_r, 26.0, 26.0)
-        card_bg = QColor(255, 255, 255, int(18 + 26 * hv)) if dark else QColor(255, 255, 255, int(170 + 48 * hv))
+        card_path.addRoundedRect(card_r, 24.0, 24.0)
+        base_sc = tok["surface_container"]
+        hov_sc = tok["surface_container_high"]
+        card_bg = QColor(
+            int(base_sc.red() + (hov_sc.red() - base_sc.red()) * hv),
+            int(base_sc.green() + (hov_sc.green() - base_sc.green()) * hv),
+            int(base_sc.blue() + (hov_sc.blue() - base_sc.blue()) * hv),
+            int((148 if dark else 208) + (76 if dark else 40) * hv),
+        )
         p.setBrush(card_bg)
         p.setPen(Qt.PenStyle.NoPen)
         p.drawPath(card_path)
         fx = glass_fx_for(self)
-        draw_liquid_glass_lens_fx(p, card_r, 26.0, is_dark=dark, fx=fx, hover=hv, press=pr, tint=self.accent_badge if self.accent_badge.isValid() else accent_light())
-        draw_glass_bevel_rim(p, card_r, 26.0, is_dark=dark, width=1.25 + 0.55 * hv,
-                             alpha_mul=0.38 + 0.62 * hv, tint=accent_light() if hv > 0.2 else None, fx=fx)
-
-        if hv > 0.02 and not GLASS_LOW_DETAIL[0]:
-            p.save()
-            p.setClipPath(card_path)
-            sheen = QLinearGradient(card_r.topLeft(), QPointF(card_r.right() * (0.4 + 0.5 * hv), card_r.center().y()))
-            sheen.setColorAt(0.0, QColor(255, 255, 255, int(38 * hv)))
-            sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
-            p.fillRect(card_r, QBrush(sheen))
-            p.restore()
+        draw_liquid_glass_lens_fx(p, card_r, 24.0, is_dark=dark, fx=fx, hover=hv * 0.7, press=pr, tint=self.accent_badge if self.accent_badge.isValid() else tok["primary"])
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(_with_alpha(tok["primary"] if hv > 0.2 else tok["outline_variant"], int(78 + 108 * hv)), 1.0 + 0.35 * hv))
+        p.drawPath(card_path)
 
         art_r = QRectF(10, 13, self.width() - 20, self.width() - 20)
         art_path = QPainterPath()
-        art_path.addRoundedRect(art_r, 19.0, 19.0)
+        art_path.addRoundedRect(art_r, 18.0, 18.0)
         p.save()
         p.setClipPath(art_path)
 
@@ -10397,18 +10850,7 @@ class MixCard(QAbstractButton):
                 self._art_cache_key = ck
             p.drawPixmap(art_r.toRect(), self._art_cache)
         else:
-            # Neutral smoked Liquid Glass surface while image loads (never loud empty colors)
-            g = QLinearGradient(art_r.topLeft(), art_r.bottomRight())
-            if dark:
-                g.setColorAt(0.0, QColor(42, 46, 58, 225))
-                g.setColorAt(1.0, QColor(18, 20, 28, 235))
-            else:
-                g.setColorAt(0.0, QColor(235, 238, 246))
-                g.setColorAt(1.0, QColor(214, 220, 234))
-            p.fillRect(art_r, QBrush(g))
-            p.drawTiledPixmap(art_r, _glass_noise_pixmap())
-            draw_sf_icon(p, "note", QPointF(art_r.center().x(), art_r.center().y() - 8), 28.0,
-                         QColor(255, 255, 255, 85) if dark else QColor(40, 45, 58, 95))
+            paint_cover_placeholder(p, art_r)
 
         # Bottom glass scrim for crisp badge legibility over album photography
         bar_r = QRectF(art_r.left(), art_r.bottom() - 36, art_r.width(), 36)
@@ -10426,34 +10868,36 @@ class MixCard(QAbstractButton):
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self.badge or self.title)
         if self.tag:
             nf = QFont(FONT_FAMILY)
-            nf.setPointSizeF(8.6)
-            nf.setWeight(QFont.Weight.Bold)
+            nf.setPointSizeF(8.3)
+            nf.setWeight(QFont.Weight.Black)
             p.setFont(nf)
             tag_r = QRectF(art_r.right() - 31, art_r.bottom() - 26, 24, 18)
-            p.setPen(QPen(QColor(255, 255, 255, 130), 1.4))
-            p.setBrush(QColor(255, 255, 255, 42))
+            p.setPen(QPen(_with_alpha(tok["primary_container"], 175), 1.0))
+            p.setBrush(_with_alpha(tok["secondary_container"], 210))
             p.drawRoundedRect(tag_r, 8.0, 8.0)
-            p.setPen(QColor(255, 255, 255, 245))
+            p.setPen(tok["on_secondary_container"])
             p.drawText(tag_r, Qt.AlignmentFlag.AlignCenter, self.tag)
         p.restore()
 
-        draw_glass_bevel_rim(p, art_r, 19.0, is_dark=dark, width=1.8, alpha_mul=0.92 if hv else 0.72)
+        draw_glass_bevel_rim(p, art_r, 18.0, is_dark=dark, width=1.15, alpha_mul=0.72 if hv else 0.45, tint=tok["outline_variant"])
 
         if hv > 0.01:
             pr = self._play_rect()
-            k = 0.72 + 0.28 * hv
-            c = QPointF(pr.center().x(), pr.center().y() + (1.0 - hv) * 8.0)
+            k = 0.68 + 0.32 * hv
+            c = QPointF(pr.center().x(), pr.center().y() + (1.0 - hv) * 7.0)
+            fab_s = 38.0 * k
+            fab_r = QRectF(c.x() - fab_s * 0.5, c.y() - fab_s * 0.5, fab_s, fab_s)
             p.setOpacity(min(1.0, hv * 1.15))
-            p.setPen(QPen(QColor(255, 255, 255, 130), 1.1))
-            p.setBrush(QColor(255, 255, 255, 235) if dark else QColor(20, 24, 34, 235))
-            p.drawEllipse(c, 19.0 * k, 19.0 * k)
+            p.setPen(QPen(_with_alpha(tok["primary_container"], 175), 1.0))
+            p.setBrush(tok["primary"])
+            p.drawRoundedRect(fab_r, 13.0 * k, 13.0 * k)
             tri = QPainterPath()
             tri.moveTo(c.x() - 4.2 * k, c.y() - 6.8 * k)
             tri.lineTo(c.x() + 7.8 * k, c.y())
             tri.lineTo(c.x() - 4.2 * k, c.y() + 6.8 * k)
             tri.closeSubpath()
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(14, 16, 24) if dark else QColor(255, 255, 255))
+            p.setBrush(tok["on_primary"])
             p.drawPath(tri)
             p.setOpacity(1.0)
 
@@ -10461,7 +10905,7 @@ class MixCard(QAbstractButton):
         tf.setPointSizeF(9.8)
         tf.setWeight(QFont.Weight.ExtraBold)
         p.setFont(tf)
-        p.setPen(QColor(246, 248, 255) if dark else QColor(20, 22, 30))
+        p.setPen(tok["on_surface"])
         p.drawText(QRectF(12, self.width() - 3, self.width() - 24, 20),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                    QFontMetrics(tf).elidedText(self.title, Qt.TextElideMode.ElideRight, self.width() - 24))
@@ -10470,7 +10914,7 @@ class MixCard(QAbstractButton):
         sf.setPointSizeF(8.3)
         sf.setWeight(QFont.Weight.Bold)
         p.setFont(sf)
-        p.setPen(QColor(186, 194, 212, 205) if dark else QColor(85, 92, 108, 220))
+        p.setPen(tok["on_surface_variant"])
         p.drawText(QRectF(12, self.width() + 17, self.width() - 24, 18),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                    QFontMetrics(sf).elidedText(self.subtitle, Qt.TextElideMode.ElideRight, self.width() - 24))
@@ -10547,6 +10991,7 @@ class ArtistSpotCard(QAbstractButton):
 
     def paintEvent(self, event):
         dark = bool(SETTINGS.get("dark", True))
+        tok = m3_tokens(dark)
         hv = self._hv
         pr = self._pr
         p = QPainter(self)
@@ -10554,18 +10999,27 @@ class ArtistSpotCard(QAbstractButton):
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
         p.save()
-        p.translate(0.0, -3.5 * hv + 1.8 * pr)
+        p.translate(0.0, -3.0 * hv + 1.5 * pr)
 
         card_r = QRectF(1.0, 4.0, self.width() - 2.0, self.height() - 6.0)
         card_path = QPainterPath()
-        card_path.addRoundedRect(card_r, 26.0, 26.0)
-        p.setBrush(QColor(255, 255, 255, int(18 + 26 * hv)) if dark else QColor(255, 255, 255, int(170 + 48 * hv)))
+        card_path.addRoundedRect(card_r, 24.0, 24.0)
+        base_sc = tok["surface_container"]
+        hov_sc = tok["surface_container_high"]
+        c_mix = QColor(
+            int(base_sc.red() + (hov_sc.red() - base_sc.red()) * hv),
+            int(base_sc.green() + (hov_sc.green() - base_sc.green()) * hv),
+            int(base_sc.blue() + (hov_sc.blue() - base_sc.blue()) * hv),
+            int((142 if dark else 204) + (80 if dark else 42) * hv),
+        )
+        p.setBrush(c_mix)
         p.setPen(Qt.PenStyle.NoPen)
         p.drawPath(card_path)
         fx = glass_fx_for(self)
-        draw_liquid_glass_lens_fx(p, card_r, 26.0, is_dark=dark, fx=fx, hover=hv, press=pr, tint=accent_light())
-        draw_glass_bevel_rim(p, card_r, 26.0, is_dark=dark, width=1.25 + 0.55 * hv,
-                             alpha_mul=0.38 + 0.62 * hv, tint=accent_light() if hv > 0.2 else None, fx=fx)
+        draw_liquid_glass_lens_fx(p, card_r, 24.0, is_dark=dark, fx=fx, hover=hv * 0.7, press=pr, tint=tok["primary"])
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(_with_alpha(tok["primary"] if hv > 0.2 else tok["outline_variant"], int(78 + 108 * hv)), 1.0 + 0.35 * hv))
+        p.drawPath(card_path)
         if hv > 0.02 and not GLASS_LOW_DETAIL[0]:
             p.save()
             p.setClipPath(card_path)
@@ -10611,19 +11065,21 @@ class ArtistSpotCard(QAbstractButton):
 
         if hv > 0.01:
             pr = self._play_rect()
-            k = 0.72 + 0.28 * hv
+            k = 0.68 + 0.32 * hv
             c = QPointF(pr.center().x(), pr.center().y() + (1.0 - hv) * 6.0)
+            fab_s = 36.0 * k
+            fab_r = QRectF(c.x() - fab_s * 0.5, c.y() - fab_s * 0.5, fab_s, fab_s)
             p.setOpacity(min(1.0, hv * 1.15))
-            p.setPen(QPen(QColor(255, 255, 255, 135), 1.0))
-            p.setBrush(QColor(255, 255, 255, 235) if dark else QColor(20, 24, 34, 235))
-            p.drawEllipse(c, 17.5 * k, 17.5 * k)
+            p.setPen(QPen(_with_alpha(tok["primary_container"], 175), 1.0))
+            p.setBrush(tok["primary"])
+            p.drawRoundedRect(fab_r, 12.5 * k, 12.5 * k)
             tri = QPainterPath()
             tri.moveTo(c.x() - 3.8 * k, c.y() - 6.2 * k)
             tri.lineTo(c.x() + 7.2 * k, c.y())
             tri.lineTo(c.x() - 3.8 * k, c.y() + 6.2 * k)
             tri.closeSubpath()
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(14, 16, 24) if dark else QColor(255, 255, 255))
+            p.setBrush(tok["on_primary"])
             p.drawPath(tri)
             p.setOpacity(1.0)
 
@@ -10631,7 +11087,7 @@ class ArtistSpotCard(QAbstractButton):
         tf.setPointSizeF(9.8)
         tf.setWeight(QFont.Weight.ExtraBold)
         p.setFont(tf)
-        p.setPen(QColor(246, 248, 255) if dark else QColor(20, 22, 30))
+        p.setPen(tok["on_surface"])
         p.drawText(QRectF(10, 128, self.width() - 20, 20), Qt.AlignmentFlag.AlignCenter,
                    QFontMetrics(tf).elidedText(self.name, Qt.TextElideMode.ElideRight, self.width() - 20))
 
@@ -10639,13 +11095,13 @@ class ArtistSpotCard(QAbstractButton):
         sf.setPointSizeF(8.3)
         sf.setWeight(QFont.Weight.Bold)
         p.setFont(sf)
-        p.setPen(QColor(186, 194, 212, 200) if dark else QColor(90, 96, 112, 220))
+        p.setPen(tok["on_surface_variant"])
         p.drawText(QRectF(10, 148, self.width() - 20, 18), Qt.AlignmentFlag.AlignCenter, self.role)
         p.restore()
 
 
 class DreamResumeBanner(QFrame):
-    """Dream UI Hero Resume / Featured banner on Home with faded artwork backdrop."""
+    """Pixel Material 3 Expressive Hero Resume / Now Playing banner with embedded artwork tile & tonal pills."""
     resume_clicked = pyqtSignal(dict)
     open_clicked = pyqtSignal()
 
@@ -10656,46 +11112,64 @@ class DreamResumeBanner(QFrame):
         self.pm = None
         self.tint = None
         self._req_token = 0
-        self.setFixedHeight(176)
+        self.setFixedHeight(184)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(26, 20, 26, 20)
-        lay.setSpacing(16)
+        lay.setContentsMargins(20, 18, 24, 18)
+        lay.setSpacing(20)
+
+        self.art_box = QLabel()
+        self.art_box.setFixedSize(118, 118)
+        self.art_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self.art_box, 0, Qt.AlignmentFlag.AlignVCenter)
+
         left = QVBoxLayout()
         left.setSpacing(4)
+        tag_row = QHBoxLayout()
+        tag_row.setContentsMargins(0, 0, 0, 2)
+        tag_row.setSpacing(8)
         self.tag_lbl = QLabel("CONTINUE LISTENING")
+        self.badge_lbl = QLabel("")
+        self.badge_lbl.hide()
+        tag_row.addWidget(self.tag_lbl)
+        tag_row.addWidget(self.badge_lbl)
+        tag_row.addStretch(1)
+
         self.title_lbl = QLabel("Midnight Mirage")
         self.title_lbl.setWordWrap(False)
         self.sub_lbl = QLabel("Ready to play · Spatial Master")
-        self.btn_resume = GlassCapsuleButton("▶  Resume", variant="pearl", height=38)
+        self.btn_resume = GlassCapsuleButton("▶  Resume", variant="accent", height=38)
         self.btn_resume.clicked.connect(lambda: self.resume_clicked.emit(dict(self.entry)))
         btn_row = QHBoxLayout()
-        btn_row.setContentsMargins(0, 8, 0, 0)
+        btn_row.setContentsMargins(0, 6, 0, 0)
         btn_row.setSpacing(10)
         btn_row.addWidget(self.btn_resume)
         btn_row.addStretch(1)
 
         left.addStretch(1)
-        left.addWidget(self.tag_lbl)
+        left.addLayout(tag_row)
         left.addWidget(self.title_lbl)
         left.addWidget(self.sub_lbl)
         left.addLayout(btn_row)
         left.addStretch(1)
         lay.addLayout(left, 1)
-        lay.addStretch(1)
         self.restyle()
 
     def set_track(self, entry: dict | None, is_playing: bool = False, tag: str = ""):
         self.entry = dict(entry or {})
         name = self.entry.get("title") or self.entry.get("name") or "OxygenMusic Mix"
         artist = self.entry.get("artist") or "Tap Resume to start listening"
-        src = self.entry.get("official_badge") or self.entry.get("source") or ""
-        sub = f"{artist}  ·  {src}" if (artist and src and src.lower() not in artist.lower()) else artist
-        self.tag_lbl.setText(tag or ("NOW PLAYING" if is_playing else ("CONTINUE LISTENING" if self.entry else "FEATURED MIX")))
+        src = str(self.entry.get("official_badge") or self.entry.get("source") or "").strip()
+        self.tag_lbl.setText(tag or ("●  NOW PLAYING" if is_playing else ("CONTINUE LISTENING" if self.entry else "FEATURED MIX")))
         self.title_lbl.setText(name)
-        self.sub_lbl.setText(sub)
+        self.sub_lbl.setText(artist)
+        if src and src.lower() not in artist.lower():
+            self.badge_lbl.setText(src.upper())
+            self.badge_lbl.show()
+        else:
+            self.badge_lbl.hide()
         self.btn_resume.setText("Open Player" if is_playing else ("▶  Resume" if self.entry else "▶  Play Mix"))
 
         self._req_token += 1
@@ -10714,7 +11188,12 @@ class DreamResumeBanner(QFrame):
         else:
             self.pm = None
             self.tint = None
+            self._refresh_art_box()
             self.update()
+
+    def _refresh_art_box(self):
+        if hasattr(self, "art_box"):
+            self.art_box.setPixmap(rounded_pixmap(self.pm, 118, 22.0))
 
     def _on_pm(self, tok: int, pm):
         if tok != self._req_token or pm is None or pm.isNull():
@@ -10724,6 +11203,7 @@ class DreamResumeBanner(QFrame):
             self.tint = dominant_color(self.pm)
         except Exception:
             self.tint = None
+        self._refresh_art_box()
         self.update()
 
     def mousePressEvent(self, event):
@@ -10733,10 +11213,29 @@ class DreamResumeBanner(QFrame):
 
     def restyle(self):
         dark = bool(SETTINGS.get("dark", True))
-        ac = accent_light() if dark else accent()
-        self.tag_lbl.setStyleSheet(f"color: {ac.name()}; font-size: 7.8pt; font-weight: 900; letter-spacing: 1.2px; background: transparent;")
-        self.title_lbl.setStyleSheet(f"color: {'#ffffff' if dark else '#111622'}; font-size: 21pt; font-weight: 900; letter-spacing: -0.6px; background: transparent;")
-        self.sub_lbl.setStyleSheet(f"color: {('rgba(235, 224, 210, 0.88)' if dark else 'rgba(42, 48, 66, 0.86)')}; font-size: 9.8pt; font-weight: 800; background: transparent;")
+        tok = m3_tokens(dark)
+        pc = tok["secondary_container"]
+        self.tag_lbl.setStyleSheet(
+            f"color: {tok['on_secondary_container'].name()}; "
+            f"background: rgba({pc.red()}, {pc.green()}, {pc.blue()}, {pc.alpha()}); "
+            f"border-radius: 10px; padding: 3px 10px; "
+            f"font-size: 7.4pt; font-weight: 900; letter-spacing: 0.9px;"
+        )
+        tc = tok["primary_container"]
+        self.badge_lbl.setStyleSheet(
+            f"color: {tok['on_primary_container'].name()}; "
+            f"background: rgba({tc.red()}, {tc.green()}, {tc.blue()}, {tc.alpha()}); "
+            f"border-radius: 10px; padding: 3px 9px; "
+            f"font-size: 7.3pt; font-weight: 900; letter-spacing: 0.6px;"
+        )
+        self.title_lbl.setStyleSheet(
+            f"color: {tok['on_surface'].name()}; font-size: 21pt; font-weight: 900; letter-spacing: -0.6px; background: transparent;"
+        )
+        sv = tok["on_surface_variant"]
+        self.sub_lbl.setStyleSheet(
+            f"color: rgba({sv.red()}, {sv.green()}, {sv.blue()}, {sv.alpha()}); font-size: 10pt; font-weight: 800; background: transparent;"
+        )
+        self._refresh_art_box()
         self.btn_resume.update()
         self.update()
 
@@ -10745,21 +11244,24 @@ class DreamResumeBanner(QFrame):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         dark = bool(SETTINGS.get("dark", True))
+        tok = m3_tokens(dark)
         r = QRectF(1.0, 1.0, max(40.0, float(self.width()) - 2.0), max(40.0, float(self.height()) - 2.0))
-        rad = 24.0
+        rad = 28.0
         path = QPainterPath()
         path.addRoundedRect(r, rad, rad)
         p.save()
         p.setClipPath(path)
 
-        tc = self.tint if (self.tint is not None and SETTINGS.get("dynamic_color", True)) else accent()
+        tc = self.tint if (self.tint is not None and SETTINGS.get("dynamic_color", True)) else tok["primary"]
         base = QLinearGradient(r.topLeft(), r.bottomRight())
         if dark:
-            base.setColorAt(0.0, QColor(min(255, int(tc.red() * 0.18 + 20)), min(255, int(tc.green() * 0.18 + 22)), min(255, int(tc.blue() * 0.18 + 30)), 228))
-            base.setColorAt(1.0, QColor(14, 16, 24, 216))
+            pc = tok["primary_container"]
+            sc = tok["surface_container"]
+            base.setColorAt(0.0, QColor(min(255, int(pc.red() * 0.6 + sc.red() * 0.4)), min(255, int(pc.green() * 0.6 + sc.green() * 0.4)), min(255, int(pc.blue() * 0.6 + sc.blue() * 0.4)), 232))
+            base.setColorAt(1.0, _with_alpha(tok["surface_container_low"], 226))
         else:
-            base.setColorAt(0.0, QColor(246, 249, 255, 220))
-            base.setColorAt(1.0, QColor(228, 236, 250, 200))
+            base.setColorAt(0.0, tok["primary_container"])
+            base.setColorAt(1.0, tok["surface_container_low"])
         p.fillRect(r, QBrush(base))
 
         if self.pm is not None and not self.pm.isNull():
@@ -10769,25 +11271,27 @@ class DreamResumeBanner(QFrame):
             sx = max(0, (scaled.width() - art_w) // 2)
             sy = max(0, (scaled.height() - art_h) // 2)
             p.save()
-            p.setOpacity(0.55 if dark else 0.34)
+            p.setOpacity(0.46 if dark else 0.28)
             p.drawPixmap(r.toRect(), scaled, QRect(sx, sy, art_w, art_h))
             p.restore()
 
-            # Horizontal readability scrim from left text column smoothly into artwork right
             fade = QLinearGradient(r.topLeft(), r.topRight())
+            sc_l = tok["surface_container_low"]
             if dark:
-                fade.setColorAt(0.0, QColor(14, 16, 24, 238))
-                fade.setColorAt(0.42, QColor(14, 16, 24, 175))
-                fade.setColorAt(0.75, QColor(14, 16, 24, 58))
-                fade.setColorAt(1.0, QColor(14, 16, 24, 18))
+                fade.setColorAt(0.0, QColor(sc_l.red(), sc_l.green(), sc_l.blue(), 238))
+                fade.setColorAt(0.45, QColor(sc_l.red(), sc_l.green(), sc_l.blue(), 180))
+                fade.setColorAt(0.80, QColor(sc_l.red(), sc_l.green(), sc_l.blue(), 58))
+                fade.setColorAt(1.0, QColor(sc_l.red(), sc_l.green(), sc_l.blue(), 22))
             else:
-                fade.setColorAt(0.0, QColor(244, 247, 255, 236))
-                fade.setColorAt(0.44, QColor(244, 247, 255, 170))
-                fade.setColorAt(1.0, QColor(244, 247, 255, 36))
+                fade.setColorAt(0.0, QColor(sc_l.red(), sc_l.green(), sc_l.blue(), 238))
+                fade.setColorAt(0.48, QColor(sc_l.red(), sc_l.green(), sc_l.blue(), 175))
+                fade.setColorAt(1.0, QColor(sc_l.red(), sc_l.green(), sc_l.blue(), 40))
             p.fillRect(r, QBrush(fade))
 
         p.restore()
-        draw_glass_bevel_rim(p, r, rad, is_dark=dark, width=1.25, alpha_mul=0.68, tint=tc)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(_with_alpha(tok["outline_variant"], 115), 1.15))
+        p.drawRoundedRect(r, rad, rad)
 
 
 class HomePage(SmoothWheelMixin, QScrollArea):
@@ -10890,10 +11394,10 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         top_row.addWidget(self.btn_hero_status)
         v.addLayout(top_row)
 
-        # ---- Single Clean Liquid Glass Search Bar (all source/format options tucked neatly inside) ----
-        self.toolbar_card = LiquidGlassCapsuleFrame(radius=24.0, veil=0.45)
+        # ---- Single Clean Pixel Material 3 Search Bar (all source/format options tucked neatly inside) ----
+        self.toolbar_card = LiquidGlassCapsuleFrame(radius=25.0, veil=0.52)
         self.toolbar_card.setObjectName("discoverToolbar")
-        self.toolbar_card.setFixedHeight(48)
+        self.toolbar_card.setFixedHeight(50)
         tb = QHBoxLayout(self.toolbar_card)
         tb.setContentsMargins(16, 4, 8, 4)
         tb.setSpacing(8)
@@ -11633,22 +12137,36 @@ class HomePage(SmoothWheelMixin, QScrollArea):
         self.top_card.update()
         self.hero_banner.restyle()
         dark = bool(SETTINGS.get("dark", True))
+        tok = m3_tokens(dark)
+        on_surf = tok["on_surface"].name()
+        if hasattr(self, "greeting"):
+            self.greeting.setStyleSheet(
+                f"color: {on_surf}; font-size: 22pt; font-weight: 900; letter-spacing: -0.6px; background: transparent;"
+            )
+        for lbl_attr in ("lbl_quick", "lbl_mixes", "lbl_artists", "lbl_singers", "lbl_genres", "lbl_languages", "lbl_songs"):
+            lbl_w = getattr(self, lbl_attr, None)
+            if lbl_w is not None:
+                lbl_w.setStyleSheet(
+                    f"color: {on_surf}; font-size: 13.5pt; font-weight: 900; letter-spacing: -0.3px; margin-top: 10px; background: transparent;"
+                )
         if hasattr(self, "search_icon"):
             self.search_icon.is_dark = dark
             self.search_icon.update()
         if hasattr(self.toolbar_card, "update"):
             self.toolbar_card.update()
-        sb_fg = "#f8fafc" if dark else "#111622"
+        sb_fg = on_surf
         self.search_edit.setStyleSheet(
             f"QLineEdit {{ background: transparent; border: none; border-radius: 0px; "
             f"padding: 4px 4px; color: {sb_fg}; font-size: 10pt; font-weight: 800; }} "
             f"QLineEdit:focus {{ background: transparent; border: none; }}"
         )
-        bg = "rgba(255, 255, 255, 0.12)" if dark else "rgba(246, 249, 255, 0.74)"
-        bd = "rgba(255, 255, 255, 0.28)" if dark else "rgba(20, 28, 48, 0.20)"
-        fg = "rgba(235, 240, 252, 0.92)" if dark else "#111622"
+        sc_hi = tok["surface_container_high"]
+        bd_col = tok["outline_variant"]
         self.count_pill.setStyleSheet(
-            f"font-size: 8.5pt; font-weight: 800; color: {fg}; background: {bg}; border: 1.4px solid {bd}; border-radius: 14px; padding: 4px 13px;"
+            f"font-size: 8.5pt; font-weight: 800; color: {on_surf}; "
+            f"background: rgba({sc_hi.red()}, {sc_hi.green()}, {sc_hi.blue()}, {sc_hi.alpha()}); "
+            f"border: 1.2px solid rgba({bd_col.red()}, {bd_col.green()}, {bd_col.blue()}, 120); "
+            f"border-radius: 14px; padding: 4px 13px;"
         )
         for btn in (self.btn_hero_status, getattr(self, "btn_hero_update", None),
                     self.btn_search_clear, self.btn_search_opts, self.btn_search_back,
@@ -11985,23 +12503,22 @@ class SearchSongDelegate(QStyledItemDelegate):
         if press_t > 0.01:
             r = r.adjusted(2.5 * press_t, 1.5 * press_t, -2.5 * press_t, -1.5 * press_t)
 
+        tok = m3_tokens(dark)
         if is_sel or playing:
-            bg = QColor(accent().red(), accent().green(), accent().blue(), 42 if dark else 34)
-            painter.setBrush(bg)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRoundedRect(r, 22.0, 22.0)
+            painter.setBrush(tok["primary_container"])
+            painter.setPen(QPen(_with_alpha(tok["primary"], 150), 1.25))
+            painter.drawRoundedRect(r, 20.0, 20.0)
             fx = glass_fx_for(lst.viewport() if hasattr(lst, "viewport") else lst) if (hov or is_sel) else None
             if hov:
-                draw_liquid_glass_lens_fx(painter, r, 22.0, is_dark=dark, fx=fx, hover=1.0, tint=accent_light())
-            draw_glass_bevel_rim(painter, r, 22.0, is_dark=dark, width=1.55, tint=accent_light(), fx=fx)
+                draw_liquid_glass_lens_fx(painter, r, 20.0, is_dark=dark, fx=fx, hover=1.0, tint=tok["primary"])
         else:
-            painter.setBrush(QColor(255, 255, 255, 24 if hov else 13) if dark else QColor(255, 255, 255, 190 if hov else 148))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRoundedRect(r, 22.0, 22.0)
+            sc_use = tok["surface_container_high"] if hov else tok["surface_container"]
+            painter.setBrush(_with_alpha(sc_use, (195 if hov else 135) if dark else (225 if hov else 185)))
+            painter.setPen(QPen(_with_alpha(tok["outline_variant"], 135 if hov else 75), 1.0))
+            painter.drawRoundedRect(r, 20.0, 20.0)
             fx = glass_fx_for(lst.viewport() if hasattr(lst, "viewport") else lst) if hov else None
             if hov:
-                draw_liquid_glass_lens_fx(painter, r, 22.0, is_dark=dark, fx=fx, hover=1.0)
-            draw_glass_bevel_rim(painter, r, 22.0, is_dark=dark, width=1.25 if hov else 1.1, alpha_mul=0.72 if hov else 0.35, fx=fx)
+                draw_liquid_glass_lens_fx(painter, r, 20.0, is_dark=dark, fx=fx, hover=0.85)
 
         # 54x54 Song Artwork Thumbnail
         art_r = QRectF(r.left() + 10.0, r.center().y() - 27.0, 54.0, 54.0)
@@ -13572,66 +14089,39 @@ class ChipBar(QWidget):
         n = max(1, len(self.items))
         dark = bool(SETTINGS.get("dark", True))
 
-        # Outer recessed Liquid Glass capsule track
+        # Outer Pixel Material 3 tonal segmented bar track
+        tok = m3_tokens(dark)
         outer = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
         orad = outer.height() * 0.5
-        ow_grad = QLinearGradient(outer.topLeft(), outer.bottomLeft())
-        if dark:
-            ow_grad.setColorAt(0.0, QColor(255, 255, 255, 20))
-            ow_grad.setColorAt(1.0, QColor(255, 255, 255, 8))
-        else:
-            ow_grad.setColorAt(0.0, QColor(255, 255, 255, 118))
-            ow_grad.setColorAt(1.0, QColor(228, 236, 250, 96))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(ow_grad))
+        painter.setPen(QPen(tok["outline_variant"], 1.0))
+        painter.setBrush(_with_alpha(tok["surface_container"], 175 if dark else 215))
         painter.drawRoundedRect(outer, orad, orad)
         fx = glass_fx_for(self)
-        draw_glass_bevel_rim(painter, outer, orad, is_dark=dark, width=1.0, alpha_mul=0.42, fx=fx, chromatic=0.5)
 
         pad = 3.0
         seg_w = (w - 2.0 * pad) / n
         pill_h = h - 2.0 * pad
         prad = pill_h * 0.5
 
-        # Hover tint on inactive segment with optical lens shimmer
         if 0 <= self._hover_idx < n and self._hover_idx != self._index_of(self.current):
             hr = QRectF(pad + self._hover_idx * seg_w, pad, seg_w, pill_h)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(255, 255, 255, 24) if dark else QColor(255, 255, 255, 92))
+            painter.setBrush(_with_alpha(tok["surface_container_highest"], 145 if dark else 190))
             painter.drawRoundedRect(hr, prad, prad)
-            draw_liquid_glass_lens_fx(painter, hr, prad, is_dark=dark, fx=fx, hover=0.9)
 
-        # Floating luminous iOS 27 crystal selection capsule
+        # Expressive Material 3 primaryContainer active selection pill
         px = pad + self._pill_pos * seg_w
         pr = QRectF(px, pad, seg_w, pill_h)
-        if dark:
-            g = QLinearGradient(pr.topLeft(), pr.bottomLeft())
-            g.setColorAt(0.0, QColor(255, 255, 255, 86))
-            g.setColorAt(0.5, QColor(235, 242, 255, 52))
-            g.setColorAt(1.0, QColor(215, 225, 245, 34))
-            painter.setBrush(QBrush(g))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRoundedRect(pr, prad, prad)
-        else:
-            painter.setBrush(QColor(18, 24, 38, 16))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRoundedRect(pr.translated(0, 1.2), prad, prad)
-            g = QLinearGradient(pr.topLeft(), pr.bottomLeft())
-            g.setColorAt(0.0, QColor(255, 255, 255, 250))
-            g.setColorAt(1.0, QColor(236, 242, 255, 232))
-            painter.setBrush(QBrush(g))
-            painter.drawRoundedRect(pr, prad, prad)
-        draw_liquid_glass_lens_fx(painter, pr, prad, is_dark=dark, fx=fx, hover=1.0)
-        draw_glass_bevel_rim(painter, pr, prad, is_dark=dark, width=1.15, alpha_mul=0.68, fx=fx, chromatic=0.65)
+        painter.setBrush(tok["primary_container"])
+        painter.setPen(QPen(_with_alpha(tok["primary"], 155 if dark else 135), 1.1))
+        painter.drawRoundedRect(pr, prad, prad)
+        draw_liquid_glass_lens_fx(painter, pr, prad, is_dark=dark, fx=fx, hover=0.72, tint=tok["primary"])
 
         # Segment labels (smoothly switch to crisp icons below 42px per pill so nothing overlaps or truncates awkwardly)
         if seg_w < 42.0:
             for i, (_label, key) in enumerate(self.items):
                 active = (key == self.current)
-                if dark:
-                    col = QColor(255, 255, 255, 245 if active else 170)
-                else:
-                    col = QColor(20, 22, 28, 240 if active else 155)
+                col = tok["on_primary_container"] if active else tok["on_surface_variant"]
                 sr = QRectF(pad + i * seg_w, pad, seg_w, pill_h)
                 draw_sf_icon(painter, key, sr.center(), min(14.5, seg_w * 0.52), col)
         else:
@@ -13648,11 +14138,7 @@ class ChipBar(QWidget):
                 active = (key == self.current)
                 f.setWeight(QFont.Weight.Black if active else QFont.Weight.Bold)
                 painter.setFont(f)
-                if dark:
-                    col = QColor(255, 255, 255, 245 if active else 160)
-                else:
-                    col = QColor(20, 22, 28, 240 if active else 155)
-                painter.setPen(col)
+                painter.setPen(tok["on_primary_container"] if active else tok["on_surface_variant"])
                 sr = QRectF(pad + i * seg_w, pad, seg_w, pill_h)
                 text_r = sr.adjusted(4.0, 0.0, -4.0, 0.0)
                 elided = QFontMetrics(f).elidedText(label, Qt.TextElideMode.ElideRight, max(4, int(text_r.width())))
@@ -13774,12 +14260,13 @@ class NavDelegate(QStyledItemDelegate):
             draw_glass_bevel_rim(painter, r, 18.0, is_dark=dark, width=1.6, alpha_mul=t * 0.88, fx=fx)
 
         compact = getattr(self.parent(), "compact", False)
-        if dark:
-            fg = QColor(255, 255, 255) if selected else QColor(218, 224, 236, int(186 + 60 * t))
-            icon_c = (accent_light() if selected else QColor(196, 204, 218, int(185 + 65 * t)))
+        tok = m3_tokens(dark)
+        if selected:
+            fg = tok["on_primary_container"]
+            icon_c = tok["primary"] if dark else tok["on_primary_container"]
         else:
-            fg = accent() if selected else QColor(29, 29, 31, int(190 + 60 * t))
-            icon_c = accent() if selected else QColor(60, 64, 74, int(185 + 65 * t))
+            fg = _with_alpha(tok["on_surface"], int(205 + 50 * t))
+            icon_c = _with_alpha(tok["on_surface_variant"], int(195 + 55 * t))
 
         if compact:
             draw_sf_icon(painter, key, r.center(), 18.0, icon_c, filled=(selected and key == "home"))
@@ -13857,24 +14344,17 @@ class NavList(HoverFadeMixin, QListWidget):
             painter = QPainter(self.viewport())
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             dark = bool(SETTINGS.get("dark", True))
-            rad = 18.0
+            tok = m3_tokens(dark)
+            rad = 20.0
             if dark:
-                ac = accent_light() if SETTINGS.get("dynamic_color", True) else accent()
-                g = QLinearGradient(pill.topLeft(), pill.bottomRight())
-                g.setColorAt(0.0, QColor(ac.red(), ac.green(), ac.blue(), 66))
-                g.setColorAt(0.55, QColor(255, 255, 255, 22))
-                g.setColorAt(1.0, QColor(ac.red(), ac.green(), ac.blue(), 34))
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QBrush(g))
+                painter.setBrush(tok["primary_container"])
+                painter.setPen(QPen(_with_alpha(tok["primary"], 150), 1.15))
                 painter.drawRoundedRect(pill, rad, rad)
             else:
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(0, 0, 0, 14))
-                painter.drawRoundedRect(pill.translated(0, 1.5), rad, rad)
-                painter.setBrush(QColor(255, 255, 255, 236))
+                painter.setBrush(tok["primary_container"])
+                painter.setPen(QPen(_with_alpha(tok["primary"], 130), 1.1))
                 painter.drawRoundedRect(pill, rad, rad)
-            draw_liquid_glass_lens_fx(painter, pill, rad, is_dark=dark, fx=glass_fx_for(self.viewport()), hover=0.72, tint=accent_light() if dark else None)
-            draw_glass_bevel_rim(painter, pill, rad, is_dark=dark, width=1.15, alpha_mul=0.72, tint=accent_light() if dark else None, fx=glass_fx_for(self.viewport()), chromatic=0.55)
+            draw_liquid_glass_lens_fx(painter, pill, rad, is_dark=dark, fx=glass_fx_for(self.viewport()), hover=0.65, tint=tok["primary"])
             painter.end()
         super().paintEvent(event)
 
@@ -13895,23 +14375,17 @@ class OfflineTrackDelegate(QStyledItemDelegate):
 
         vp = self.parent().viewport() if (self.parent() is not None and hasattr(self.parent(), "viewport")) else self.parent()
         fx = glass_fx_for(vp) if (selected or t > 0.01) else None
+        tok = m3_tokens(dark)
         if selected:
-            ac = accent_light() if dark else accent()
-            g = QLinearGradient(r.topLeft(), r.bottomRight())
-            g.setColorAt(0.0, QColor(255, 255, 255, 34) if dark else accent(200))
-            g.setColorAt(0.65, QColor(ac.red(), ac.green(), ac.blue(), 30) if dark else accent_dark(185))
-            g.setColorAt(1.0, QColor(255, 255, 255, 18) if dark else accent_dark(190))
-            painter.setBrush(QBrush(g))
-            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(tok["primary_container"])
+            painter.setPen(QPen(_with_alpha(tok["primary"], 145), 1.1))
             painter.drawRoundedRect(r, rad, rad)
-            draw_liquid_glass_lens_fx(painter, r, rad, is_dark=dark, fx=fx, hover=max(t, 0.35), tint=ac)
-            draw_glass_bevel_rim(painter, r, rad, is_dark=dark, width=1.05, alpha_mul=0.68, tint=ac, fx=fx, chromatic=0.5)
+            draw_liquid_glass_lens_fx(painter, r, rad, is_dark=dark, fx=fx, hover=max(t, 0.35), tint=tok["primary"])
         elif t > 0.01:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(255, 255, 255, int(20 * t)) if dark else QColor(255, 255, 255, int(152 * t)))
+            painter.setPen(QPen(_with_alpha(tok["outline_variant"], int(95 * t)), 1.0))
+            painter.setBrush(_with_alpha(tok["surface_container_high"], int(165 * t) if dark else int(195 * t)))
             painter.drawRoundedRect(r, rad, rad)
-            draw_liquid_glass_lens_fx(painter, r, rad, is_dark=dark, fx=fx, hover=t)
-            draw_glass_bevel_rim(painter, r, rad, is_dark=dark, width=0.95, alpha_mul=t * 0.55, fx=fx, chromatic=0.45)
+            draw_liquid_glass_lens_fx(painter, r, rad, is_dark=dark, fx=fx, hover=t * 0.8)
 
         icon_col = (accent_light() if dark else QColor(255, 255, 255)) if selected else (accent_light() if liked else (QColor(185, 192, 205) if dark else QColor(110, 115, 125)))
         compact = getattr(self.parent(), "compact", False) or (r.width() < 92)
@@ -16645,36 +17119,35 @@ class OxygenMusic(QMainWindow):
         cw_layout.addWidget(self.main_panel, 1)
         content_layout.addWidget(center_wrapper, 1)
 
-        # right-hand play queue drawer (floating iOS 27 Liquid Glass panel matching the left sidebar)
+        # right-hand play queue drawer (Pixel Material 3 Expressive surface drawer)
         self.queue_wrap = QWidget()
         qw_layout = QVBoxLayout(self.queue_wrap)
         qw_layout.setContentsMargins(0, 8, 8, 8)
         qw_layout.setSpacing(0)
-        self.queue_frame = FrostedGlassFrame(radius=30.0, is_dark=self.is_dark_mode)
+        self.queue_frame = FrostedGlassFrame(radius=28.0, is_dark=self.is_dark_mode)
         qw_layout.addWidget(self.queue_frame)
         ql = QVBoxLayout(self.queue_frame)
-        ql.setContentsMargins(16, 18, 16, 14)
+        ql.setContentsMargins(14, 16, 14, 12)
         ql.setSpacing(10)
         qh = QHBoxLayout()
-        qtitle = QLabel("Play queue")
-        qtitle.setStyleSheet("font-size: 12pt; font-weight: 700;")
+        qh.setSpacing(8)
+        qtitle = QLabel("Up Next")
+        qtitle.setStyleSheet("font-size: 13pt; font-weight: 900; letter-spacing: -0.3px; background: transparent;")
+        self._queue_title_lbl = qtitle
         self.queue_count = QLabel("")
-        self.queue_count.setStyleSheet("font-size: 8.5pt; color: rgba(150, 156, 168, 0.95);")
-        btn_clear_queue = LiquidGlassButton("Clear", variant="pill", compact=True)
+        self.queue_count.hide()
+        btn_clear_queue = LiquidGlassButton("Clear", variant="pill", compact=True, subtle=True)
         btn_clear_queue.clicked.connect(self.clear_queue)
         qh.addWidget(qtitle)
         qh.addWidget(self.queue_count)
         qh.addStretch(1)
         qh.addWidget(btn_clear_queue)
         ql.addLayout(qh)
-        self.queue_list = SmoothList()
-        self.queue_list.setFrameShape(QFrame.Shape.NoFrame)
-        self.queue_list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
-        self.queue_list.setDefaultDropAction(Qt.DropAction.MoveAction)
-        self.queue_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.queue_list = QueueList(request_cover=self.request_cover)
         self.queue_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.queue_list.customContextMenuRequested.connect(self.queue_context_menu)
         self.queue_list.itemDoubleClicked.connect(lambda it: self.play_queue_index(self.queue_list.row(it)))
+        self.queue_list.play_index_requested.connect(self.play_queue_index)
         self.queue_list.model().rowsMoved.connect(lambda *a: QTimer.singleShot(0, self.sync_queue_from_view))
         ql.addWidget(self.queue_list, 1)
         self.style_nav()
@@ -16847,13 +17320,19 @@ class OxygenMusic(QMainWindow):
             cov_max_h = max(115, min(avail_h - 245, 250))
         if self.np_left_col.width() != left_w:
             self.np_left_col.setFixedWidth(left_w)
+            if self.np_left_col.layout():
+                self.np_left_col.layout().invalidate()
 
         show_cov = bool(SETTINGS.get("show_center_cover", True))
         if self.np_cover_label.isVisible() != show_cov:
             self.np_cover_label.setVisible(show_cov)
         new_cov_sz = min(cov_max_w, cov_max_h)
         step_thresh = 14 if GLASS_LOW_DETAIL[0] else 2
-        if show_cov and abs(new_cov_sz - getattr(self, "_np_cover_size", 0)) >= step_thresh:
+        if show_cov and (
+            abs(new_cov_sz - getattr(self, "_np_cover_size", 0)) >= step_thresh
+            or abs(cov_max_w - getattr(self, "_np_cov_max_w", 0)) >= step_thresh
+            or abs(cov_max_h - getattr(self, "_np_cov_max_h", 0)) >= step_thresh
+        ):
             self._np_cov_max_w = cov_max_w
             self._np_cov_max_h = cov_max_h
             self._np_cover_size = new_cov_sz
@@ -18269,10 +18748,14 @@ class OxygenMusic(QMainWindow):
             self._toast_timer.setSingleShot(True)
             self._toast_timer.timeout.connect(self._toast_out)
         dark = self.is_dark_mode
+        tok = m3_tokens(dark)
+        sc = tok["surface_container_highest"]
+        pr = tok["primary"]
         self._toast.setStyleSheet(
-            f"background: {'rgba(24, 28, 42, 0.92)' if dark else 'rgba(255, 255, 255, 0.94)'};"
-            f" color: {'#f1f5f9' if dark else '#1d1d1f'}; border: 2px solid {accent_rgba(0.68)};"
-            f" border-radius: 22px; padding: 10px 20px; font-size: 10pt; font-weight: 800;")
+            f"background: rgba({sc.red()}, {sc.green()}, {sc.blue()}, 244);"
+            f" color: {tok['on_surface'].name()};"
+            f" border: 1.2px solid rgba({pr.red()}, {pr.green()}, {pr.blue()}, 115);"
+            f" border-radius: 20px; padding: 9px 20px; font-size: 9.8pt; font-weight: 800;")
         w, h = self.backdrop.width(), self.backdrop.height()
         self._toast.setMaximumWidth(max(200, w - 60))
         self._toast.setText(text)
@@ -18679,14 +19162,20 @@ class OxygenMusic(QMainWindow):
             self.nav.viewport().update()
         if hasattr(self, "queue_list"):
             dark = self.is_dark_mode
-            hover = "rgba(255, 255, 255, 0.06)" if dark else "rgba(0, 0, 0, 0.05)"
-            pill_bg = "rgba(255, 255, 255, 0.14)" if dark else "rgba(255, 255, 255, 0.90)"
-            self.queue_list.setStyleSheet(f"""
-                QListWidget {{ background: transparent; border: none; outline: none; font-size: 10pt; font-weight: 800; }}
-                QListWidget::item {{ padding: 4px 10px; border-radius: 16px; margin: 2px 0; border: none; }}
-                QListWidget::item:hover {{ background: {hover}; }}
-                QListWidget::item:selected {{ background: {pill_bg}; color: {'#ffffff' if dark else '#1d1d1f'}; border: 1.5px solid rgba(255, 255, 255, 0.28); }}
-            """)
+            tok = m3_tokens(dark)
+            if hasattr(self, "_queue_title_lbl"):
+                self._queue_title_lbl.setStyleSheet(
+                    f"font-size: 13pt; font-weight: 900; letter-spacing: -0.3px; color: {tok['on_surface'].name()}; background: transparent;"
+                )
+            if hasattr(self, "queue_count"):
+                pc = tok["secondary_container"]
+                oc = tok["on_secondary_container"]
+                self.queue_count.setStyleSheet(
+                    f"font-size: 7.9pt; font-weight: 800; color: {oc.name()}; "
+                    f"background: rgba({pc.red()}, {pc.green()}, {pc.blue()}, {pc.alpha()}); "
+                    f"border-radius: 10px; padding: 2px 9px;"
+                )
+            self.queue_list.viewport().update()
 
     def select_nav_row(self, key):
         self.nav.blockSignals(True)
@@ -19193,6 +19682,9 @@ class OxygenMusic(QMainWindow):
                 "cover": cov or info.get("cover") or "",
                 "source": it.get("source") or info.get("source") or "official",
             })
+        tracks = dedupe_tracks(tracks)[0]
+        for idx, tr in enumerate(tracks, 1):
+            tr["track"] = idx
         merged = dict(info)
         if not merged.get("cover") and tracks and tracks[0].get("thumb"):
             merged["cover"] = tracks[0]["thumb"]
@@ -19405,13 +19897,8 @@ class OxygenMusic(QMainWindow):
 
     def _merge_search_online(self, online_src: str, extra_tracks: list):
         pg = self.page_home
-        merged = list(getattr(self, "_search_srv_songs", []) or [])
-        seen = {(str(s.get("title", "")).lower().strip(), str(s.get("artist", "")).lower().strip()) for s in merged}
-        for tr in (extra_tracks or []):
-            key = (str(tr.get("title", "")).lower().strip(), str(tr.get("artist", "")).lower().strip())
-            if key not in seen:
-                seen.add(key)
-                merged.append(tr)
+        raw_srv = list(getattr(self, "_search_srv_songs", []) or [])
+        merged = dedupe_tracks(raw_srv + list(extra_tracks or []))[0]
         lbl = {
             "official": "Songs | Official Studio & Art Tracks",
             "youtube": "Songs | Official Studio & Art Tracks",
@@ -19854,17 +20341,27 @@ class OxygenMusic(QMainWindow):
         return self.queue[i]["id"] if i >= 0 else None
 
     def play_songs(self, songs, start=0):
-        valid = [s for s in (songs or []) if s]
+        if isinstance(songs, (dict, str)):
+            songs = [songs]
+        valid = [self._local_song_dict(s) if isinstance(s, str) else s for s in (songs or []) if s]
         if not valid:
             return
-        self.queue = [self.new_queue_entry(s) for s in valid]
-        self.play_queue_index(max(0, min(int(start), len(self.queue) - 1)))
+        idx = max(0, min(int(start), len(valid) - 1))
+        unique, mapped = dedupe_tracks(valid, preserve_idx=idx)
+        self.queue = [self.new_queue_entry(s) for s in unique]
+        self.play_queue_index(mapped)
 
     def add_to_queue(self, songs, next_up=False):
-        songs = [s for s in (songs or []) if s]
+        if isinstance(songs, (dict, str)):
+            songs = [songs]
+        songs = [self._local_song_dict(s) if isinstance(s, str) else s for s in (songs or []) if s]
         if not songs:
             return
-        entries = [self.new_queue_entry(s) for s in songs]
+        unique = dedupe_tracks(songs, existing=self.queue)[0]
+        if not unique:
+            self.toast("Already in queue", 1500)
+            return
+        entries = [self.new_queue_entry(s) for s in unique]
         idle = self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState
         if not self.queue:
             self.queue = entries
@@ -20130,6 +20627,9 @@ class OxygenMusic(QMainWindow):
     def _animate_cover_fade(self):
         if not hasattr(self, "np_cover_label") or SETTINGS.get("glass_fx", "full") == "off":
             return
+        if self.pages.currentIndex() != 0:
+            self.np_cover_label.setGraphicsEffect(None)
+            return
         try:
             old = getattr(self, "_cov_fade_anim", None)
             if old is not None:
@@ -20137,31 +20637,19 @@ class OxygenMusic(QMainWindow):
             eff = QGraphicsOpacityEffect(self.np_cover_label)
             eff.setOpacity(0.18)
             self.np_cover_label.setGraphicsEffect(eff)
-            end_pt = self.np_cover_label.pos()
-            start_pt = QPoint(end_pt.x() + 24, end_pt.y())
-
-            from PyQt6.QtCore import QParallelAnimationGroup
-            grp = QParallelAnimationGroup(self)
-            a_op = QPropertyAnimation(eff, b"opacity", grp)
-            a_op.setDuration(320)
+            a_op = QPropertyAnimation(eff, b"opacity", self)
+            a_op.setDuration(280)
             a_op.setStartValue(0.18)
             a_op.setEndValue(1.0)
             a_op.setEasingCurve(QEasingCurve.Type.OutCubic)
-            a_mv = QPropertyAnimation(self.np_cover_label, b"pos", grp)
-            a_mv.setDuration(360)
-            a_mv.setStartValue(start_pt)
-            a_mv.setEndValue(end_pt)
-            a_mv.setEasingCurve(QEasingCurve.Type.OutQuart)
-            grp.addAnimation(a_op)
-            grp.addAnimation(a_mv)
             def done():
                 try:
                     self.np_cover_label.setGraphicsEffect(None)
                 except RuntimeError:
                     pass
-            grp.finished.connect(done)
-            self._cov_fade_anim = grp
-            grp.start()
+            a_op.finished.connect(done)
+            self._cov_fade_anim = a_op
+            a_op.start()
         except Exception:
             pass
 
@@ -20205,23 +20693,16 @@ class OxygenMusic(QMainWindow):
         if not hasattr(self, "queue_list"):
             return
         ql = self.queue_list
-        ql.blockSignals(True)
-        ql.clear()
-        for e in self.queue:
-            playing = e["qid"] == self.queue_current
-            it = QListWidgetItem(f"{'▶  ' if playing else ''}{e['title']}\n{e.get('artist', '')}  |  {fmt_duration(e.get('duration'))}")
-            it.setData(Qt.ItemDataRole.UserRole, e)
-            it.setSizeHint(QSize(0, 54))
-            if playing:
-                f = it.font()
-                f.setBold(True)
-                it.setFont(f)
-                it.setForeground(accent_light())
-            ql.addItem(it)
-        ql.blockSignals(False)
-        self.queue_count.setText(f"{len(self.queue)} songs" if self.queue else "")
+        ql.set_queue_items(self.queue, playing_qid=self.queue_current)
+        if self.queue:
+            self.queue_count.setText(f"{len(self.queue)}")
+            self.queue_count.show()
+        else:
+            self.queue_count.setText("")
+            self.queue_count.hide()
+        self.style_nav()
         cur = self.queue_index()
-        if cur >= 0:
+        if cur >= 0 and cur < ql.count():
             ql.scrollToItem(ql.item(cur))
 
     def sync_queue_from_view(self):
