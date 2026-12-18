@@ -144,7 +144,7 @@ UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "3.0.11"
+APP_VERSION = "3.0.12"
 GITHUB_REPO = "GODDark10251/OxygenMusic"
 
 
@@ -5229,11 +5229,9 @@ class PureVisualizerStage(QWidget):
             sat = min(0.08, max(0.0, asat * 0.55))
             val = min(1.0, (0.78 + 0.22 * min(1.0, intensity + 0.40 * self._beat_pulse)) if self.is_dark else (0.36 + 0.24 * min(1.0, intensity + 0.30 * self._beat_pulse)))
             return QColor.fromHsvF(0.60, sat, val, a / 255.0)
-        hue_shift = (
-            -0.016 * self._e_bass
-            + 0.032 * (self._e_centroid - 0.35)
-            + 0.012 * math.sin(self._music_hue_phase)
-            + norm_f * (0.032 + 0.018 * self._e_high)
+        hue_shift = max(
+            -0.012,
+            min(0.012, 0.008 * math.sin(self._music_hue_phase) + (norm_f - 0.5) * 0.012),
         )
         hue = (ah + hue_shift) % 1.0
         sat = max(0.24 if self.is_dark else 0.34, min(0.92, asat * 0.96 + 0.10 * self._beat_pulse))
@@ -8504,9 +8502,9 @@ class CustomizeDialog(LiquidGlassDialog):
 
         self.combo_sync_mode = GlassComboBox()
         for label, key in (
-            ("Auto (Cover Colour + Audio Tone)", "auto"),
+            ("Auto (Locked Cover Colour / Audio Fallback)", "auto"),
             ("Cover Colour Only", "color"),
-            ("Audio Spectral Tone Only", "tone"),
+            ("Audio Spectral Tone (Locked Once)", "tone"),
         ):
             self.combo_sync_mode.addItem(label, key)
         self.combo_sync_mode.setCurrentIndex(max(0, self.combo_sync_mode.findData(SETTINGS.get("tone_sync_mode", "auto"))))
@@ -13729,29 +13727,22 @@ def tone_color_from_spectrum(spec) -> QColor | None:
         return None
 
 
-def blend_song_and_music(cov: QColor, aud: QColor, music_weight: float = 0.16) -> QColor:
-    """Harmonize song artwork hue with live music spectral tone along a bounded circular arc."""
-    cc = QColor(cov)
-    ac = QColor(aud)
-    if not cc.isValid() or cc.hsvSaturationF() < 0.14:
-        return ac
-    if not ac.isValid() or ac.hsvSaturationF() < 0.14:
-        return cc
-    ch, cs, cv, _ = cc.getHsvF()
-    ah, asat, av, _ = ac.getHsvF()
-    dh = (ah - ch + 0.5) % 1.0 - 0.5
-    w = max(0.0, min(0.30, float(music_weight)))
-    shift = max(-0.045, min(0.045, dh * w))
-    h = (ch + shift) % 1.0
-    s = max(cs, min(0.92, cs * (1.0 - 0.22 * w) + asat * (0.22 * w)))
-    v = max(0.55, min(0.95, cv * (1.0 - 0.18 * w) + av * (0.18 * w)))
-    return QColor.fromHsvF(h, s, v)
+_COVER_DOMINANT_CACHE: dict[int, QColor] = {}
+
 
 def dominant_color(pm):
-    """Vibrant average colour of a QPixmap - tints the backdrop and headers like Spotify / Apple Music."""
+    """Extract and cache the single dominant colour of a QPixmap once per cover."""
     if pm is None or pm.isNull():
         return None
-    return dominant_color_from_image(pm.toImage())
+    ckey = int(pm.cacheKey())
+    if ckey and ckey in _COVER_DOMINANT_CACHE:
+        return QColor(_COVER_DOMINANT_CACHE[ckey])
+    col = dominant_color_from_image(pm.toImage())
+    if col is not None and ckey:
+        if len(_COVER_DOMINANT_CACHE) >= 256:
+            _COVER_DOMINANT_CACHE.clear()
+        _COVER_DOMINANT_CACHE[ckey] = QColor(col)
+    return col
 
 def _boost_vivid_color(c: QColor, min_sat: float = 0.56, min_val: float = 0.52, max_val: float = 0.94) -> QColor:
     """Lift muted/dark sampled pixels into jewel-toned luminous aurora colors (preserving monochrome covers cleanly)."""
@@ -17333,24 +17324,20 @@ class OxygenMusic(QMainWindow):
         pos_fallback = float(self.player.position()) if hasattr(self, "player") else 0.0
         for frame_ms, bands_48, rms in analyzer.process(buf, pos_fallback):
             stage.push_live_spectrum(frame_ms, bands_48, rms)
-            if hasattr(self, "_live_tone_accum"):
-                self._live_tone_accum.append(bands_48)
-                if len(self._live_tone_accum) > 48:
-                    self._live_tone_accum = self._live_tone_accum[-36:]
-                now_m = time.monotonic()
-                first_tone = self._current_audio_tone is None
-                need_win = 20 if first_tone else 30
-                cooldown = 0.0 if first_tone else 2.4
-                if len(self._live_tone_accum) >= need_win and (now_m - getattr(self, "_last_live_tone_ts", 0.0)) >= cooldown:
-                    tone = tone_color_from_spectrum(self._live_tone_accum[-36:])
-                    if tone is not None:
-                        prev_t = self._current_audio_tone
-                        hue_diff = 1.0 if prev_t is None else abs(((tone.hueF() - prev_t.hueF() + 0.5) % 1.0) - 0.5)
-                        sat_diff = 1.0 if prev_t is None else abs(tone.hsvSaturationF() - prev_t.hsvSaturationF())
-                        if prev_t is None or hue_diff >= 0.045 or sat_diff >= 0.14:
-                            self._last_live_tone_ts = now_m
+            if self._current_audio_tone is None and hasattr(self, "_live_tone_accum"):
+                mode = str(SETTINGS.get("tone_sync_mode", "auto") or "auto")
+                cov = getattr(self, "_current_cover_tint", None)
+                cov_locked = cov is not None and QColor(cov).isValid() and QColor(cov).hsvSaturationF() >= 0.14
+                if mode == "tone" or (mode == "auto" and not cov_locked):
+                    self._live_tone_accum.append(bands_48)
+                    if len(self._live_tone_accum) >= 24:
+                        tone = tone_color_from_spectrum(self._live_tone_accum[-24:])
+                        if tone is not None:
                             self._current_audio_tone = tone
+                            self._live_tone_accum.clear()
                             self._apply_effective_song_sync()
+                        elif len(self._live_tone_accum) >= 48:
+                            self._live_tone_accum = self._live_tone_accum[-12:]
         sr = int(getattr(analyzer, "last_sr", 0) or 0)
         if sr > 0 and sr != getattr(self, "_live_sr", 0):
             self._live_sr = sr
@@ -20550,8 +20537,7 @@ class OxygenMusic(QMainWindow):
             return aud if aud_valid else (cov if cov_valid else None)
         if mode == "color":
             return cov if cov_valid else None
-        if cov_valid and aud_valid:
-            return blend_song_and_music(cov, aud, 0.16)
+        # Lock deterministically to static album cover colour when chromatic; fall back once to audio tone if monochrome/missing
         return cov if cov_valid else (aud if aud_valid else None)
 
     def _apply_effective_song_sync(self):
@@ -21414,10 +21400,15 @@ class OxygenMusic(QMainWindow):
             return
         self.stage.set_spectrum(spec)
         self.current_spectrum = spec
-        tone = tone_color_from_spectrum(spec)
-        if tone is not None:
-            self._current_audio_tone = tone
-            self._apply_effective_song_sync()
+        if self._current_audio_tone is None:
+            tone = tone_color_from_spectrum(spec)
+            if tone is not None:
+                self._current_audio_tone = tone
+                mode = str(SETTINGS.get("tone_sync_mode", "auto") or "auto")
+                cov = getattr(self, "_current_cover_tint", None)
+                cov_locked = cov is not None and QColor(cov).isValid() and QColor(cov).hsvSaturationF() >= 0.14
+                if mode == "tone" or (mode == "auto" and not cov_locked):
+                    self._apply_effective_song_sync()
         self._maybe_auto_silence_offset()
 
     def toggle_playback(self):
