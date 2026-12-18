@@ -144,7 +144,7 @@ UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "3.0.10"
+APP_VERSION = "3.0.11"
 GITHUB_REPO = "GODDark10251/OxygenMusic"
 
 
@@ -183,7 +183,7 @@ DEFAULT_SETTINGS = {
     "font": "",                    # "" = default
     "animated_backdrop": True,     # legacy (replaced by glass_fx)
     "glass_fx": "full",            # full (60 fps) / balanced (30 fps) / off
-    "settings_version": 8,
+    "settings_version": 9,
     "bg_video": False,             # disabled: song-synced backdrop replaces background video
     "bg_video_file": "",
     "bg_dim": 62,
@@ -277,6 +277,14 @@ def load_settings():
                 SETTINGS["accent"] = "#f2b872"
             SETTINGS["settings_version"] = 8
             migrated = True
+        if ver < 9:
+            SETTINGS["dynamic_color"] = True
+            SETTINGS["tone_sync_mode"] = "auto"
+            SETTINGS["viz_color"] = "sync"
+            if str(SETTINGS.get("accent", "")).lower() in ("#eb0029", "#007aff", "#e11d48"):
+                SETTINGS["accent"] = "#f2b872"
+            SETTINGS["settings_version"] = 9
+            migrated = True
     if SETTINGS.get("tone_sync_mode") not in ("auto", "color", "tone"):
         SETTINGS["tone_sync_mode"] = "auto"
     SETTINGS["bg_video"] = False
@@ -303,7 +311,7 @@ def load_settings():
         SETTINGS["atmos_elevation"] = 0.60
     SETTINGS["atmos_bass"] = bool(SETTINGS.get("atmos_bass", True))
     SETTINGS["atmos_on"] = bool(SETTINGS.get("atmos_on", False))
-    SETTINGS["settings_version"] = 8
+    SETTINGS["settings_version"] = 9
     if migrated:
         save_settings()
 
@@ -13720,6 +13728,25 @@ def tone_color_from_spectrum(spec) -> QColor | None:
     except Exception:
         return None
 
+
+def blend_song_and_music(cov: QColor, aud: QColor, music_weight: float = 0.16) -> QColor:
+    """Harmonize song artwork hue with live music spectral tone along a bounded circular arc."""
+    cc = QColor(cov)
+    ac = QColor(aud)
+    if not cc.isValid() or cc.hsvSaturationF() < 0.14:
+        return ac
+    if not ac.isValid() or ac.hsvSaturationF() < 0.14:
+        return cc
+    ch, cs, cv, _ = cc.getHsvF()
+    ah, asat, av, _ = ac.getHsvF()
+    dh = (ah - ch + 0.5) % 1.0 - 0.5
+    w = max(0.0, min(0.30, float(music_weight)))
+    shift = max(-0.045, min(0.045, dh * w))
+    h = (ch + shift) % 1.0
+    s = max(cs, min(0.92, cs * (1.0 - 0.22 * w) + asat * (0.22 * w)))
+    v = max(0.55, min(0.95, cv * (1.0 - 0.18 * w) + av * (0.18 * w)))
+    return QColor.fromHsvF(h, s, v)
+
 def dominant_color(pm):
     """Vibrant average colour of a QPixmap - tints the backdrop and headers like Spotify / Apple Music."""
     if pm is None or pm.isNull():
@@ -16488,6 +16515,7 @@ class OxygenMusic(QMainWindow):
         self._current_cover_tint = None
         self._current_audio_tone = None
         self._live_tone_accum = []
+        self._last_live_tone_ts = 0.0
         self._shown_bpm = 0
         self._last_audio_badge_txt = ""
         self._vibe_speed = 1.0
@@ -17305,15 +17333,24 @@ class OxygenMusic(QMainWindow):
         pos_fallback = float(self.player.position()) if hasattr(self, "player") else 0.0
         for frame_ms, bands_48, rms in analyzer.process(buf, pos_fallback):
             stage.push_live_spectrum(frame_ms, bands_48, rms)
-            if self._current_audio_tone is None and hasattr(self, "_live_tone_accum"):
+            if hasattr(self, "_live_tone_accum"):
                 self._live_tone_accum.append(bands_48)
-                if len(self._live_tone_accum) >= 24:
-                    tone = tone_color_from_spectrum(self._live_tone_accum)
+                if len(self._live_tone_accum) > 48:
+                    self._live_tone_accum = self._live_tone_accum[-36:]
+                now_m = time.monotonic()
+                first_tone = self._current_audio_tone is None
+                need_win = 20 if first_tone else 30
+                cooldown = 0.0 if first_tone else 2.4
+                if len(self._live_tone_accum) >= need_win and (now_m - getattr(self, "_last_live_tone_ts", 0.0)) >= cooldown:
+                    tone = tone_color_from_spectrum(self._live_tone_accum[-36:])
                     if tone is not None:
-                        self._current_audio_tone = tone
-                        self._apply_effective_song_sync()
-                    elif len(self._live_tone_accum) >= 48:
-                        self._live_tone_accum = self._live_tone_accum[-12:]
+                        prev_t = self._current_audio_tone
+                        hue_diff = 1.0 if prev_t is None else abs(((tone.hueF() - prev_t.hueF() + 0.5) % 1.0) - 0.5)
+                        sat_diff = 1.0 if prev_t is None else abs(tone.hsvSaturationF() - prev_t.hsvSaturationF())
+                        if prev_t is None or hue_diff >= 0.045 or sat_diff >= 0.14:
+                            self._last_live_tone_ts = now_m
+                            self._current_audio_tone = tone
+                            self._apply_effective_song_sync()
         sr = int(getattr(analyzer, "last_sr", 0) or 0)
         if sr > 0 and sr != getattr(self, "_live_sr", 0):
             self._live_sr = sr
@@ -17336,6 +17373,7 @@ class OxygenMusic(QMainWindow):
         self._current_cover_tint = None
         self._current_audio_tone = None
         self._live_tone_accum = []
+        self._last_live_tone_ts = 0.0
         self._shown_bpm = 0
         self.stage.clear_live_spectrum(reset_bpm=True)
         if getattr(self, "_live_analyzer", None) is not None:
@@ -17812,7 +17850,8 @@ class OxygenMusic(QMainWindow):
         self.backdrop.update()
 
     def apply_everything(self):
-        apply_global_style_settings()
+        cur_tint = self._resolve_song_tint() if (self.current_title and self.current_title != "No track loaded") else None
+        apply_global_style_settings(cur_tint if SETTINGS.get("dynamic_color", True) else None)
         self.is_dark_mode = bool(SETTINGS["dark"])
         self.restyle_all()
         self.apply_visualizer_settings()
@@ -18274,6 +18313,7 @@ class OxygenMusic(QMainWindow):
         """A new song just started playing from `source` (original file or stream URL)."""
         self.current_source = source
         self._current_audio_tone = None
+        self._last_live_tone_ts = 0.0
         if hasattr(self, "_live_tone_accum"):
             self._live_tone_accum.clear()
         self._live_codec = self._detect_audio_codec(source)
@@ -20505,11 +20545,13 @@ class OxygenMusic(QMainWindow):
         cov = getattr(self, "_current_cover_tint", None)
         cov_valid = cov is not None and QColor(cov).isValid() and QColor(cov).hsvSaturationF() >= 0.14
         aud = getattr(self, "_current_audio_tone", None)
-        aud_valid = aud is not None and QColor(aud).isValid()
+        aud_valid = aud is not None and QColor(aud).isValid() and QColor(aud).hsvSaturationF() >= 0.14
         if mode == "tone":
             return aud if aud_valid else (cov if cov_valid else None)
         if mode == "color":
             return cov if cov_valid else None
+        if cov_valid and aud_valid:
+            return blend_song_and_music(cov, aud, 0.16)
         return cov if cov_valid else (aud if aud_valid else None)
 
     def _apply_effective_song_sync(self):
@@ -20520,6 +20562,8 @@ class OxygenMusic(QMainWindow):
         if hasattr(self, "np_card"):
             self.np_card.set_tint(tint)
         self.stage.tint = tint
+        if hasattr(self.stage, "_wake_anim"):
+            self.stage._wake_anim()
         self.stage.update()
         self.sync_app_accent(tint)
 
