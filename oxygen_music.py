@@ -144,7 +144,7 @@ UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "3.0.12"
+APP_VERSION = "3.0.13"
 GITHUB_REPO = "GODDark10251/OxygenMusic"
 
 
@@ -5160,7 +5160,7 @@ class PureVisualizerStage(QWidget):
             dg = goal_tint.green() - self._bg_tint.green()
             db = goal_tint.blue() - self._bg_tint.blue()
             if abs(dr) + abs(dg) + abs(db) > 2:
-                ck = 1.0 - math.exp(-dt * 4.2)
+                ck = 1.0 - math.exp(-dt * 6.8)
                 self._bg_tint = QColor(
                     int(round(self._bg_tint.red() + dr * ck)),
                     int(round(self._bg_tint.green() + dg * ck)),
@@ -5199,8 +5199,6 @@ class PureVisualizerStage(QWidget):
     def _active_tint(self) -> QColor:
         if self.tint is not None and SETTINGS.get("dynamic_color", True):
             return QColor(self.tint)
-        if self._video_tint is not None and SETTINGS.get("dynamic_color", True):
-            return QColor(self._video_tint)
         return accent()
 
     def _sync_band_color(self, norm_f: float, intensity: float = 0.5, alpha: int = 230) -> QColor:
@@ -5222,21 +5220,15 @@ class PureVisualizerStage(QWidget):
                 c = c.lighter(int(100 + 25 * (intensity - 0.6)))
             c.setAlpha(a)
             return c
-        # Default "sync": authentic atmospheric song-sync colors aligned smoothly with the album art
+        # Default "sync": lock visualizer strictly to the static song hue (zero hue-rotate/beat hue drift)
         ah, asat, aval, _ = base.getHsvF()
         if ah < 0.0 or asat < 0.14:
             # Monochrome / grayscale / black-and-white cover art: keep clean silver-slate sync, never fake hue
             sat = min(0.08, max(0.0, asat * 0.55))
-            val = min(1.0, (0.78 + 0.22 * min(1.0, intensity + 0.40 * self._beat_pulse)) if self.is_dark else (0.36 + 0.24 * min(1.0, intensity + 0.30 * self._beat_pulse)))
+            val = min(1.0, (0.78 + 0.22 * intensity) if self.is_dark else (0.36 + 0.24 * intensity))
             return QColor.fromHsvF(0.60, sat, val, a / 255.0)
-        hue_shift = max(
-            -0.012,
-            min(0.012, 0.008 * math.sin(self._music_hue_phase) + (norm_f - 0.5) * 0.012),
-        )
-        hue = (ah + hue_shift) % 1.0
-        sat = max(0.24 if self.is_dark else 0.34, min(0.92, asat * 0.96 + 0.10 * self._beat_pulse))
-        val = min(1.0, (0.78 + 0.22 * min(1.0, intensity + 0.40 * self._beat_pulse)) if self.is_dark else (0.58 + 0.24 * min(1.0, intensity + 0.3 * self._beat_pulse)))
-        return QColor.fromHsvF(hue, sat, val, a / 255.0)
+        val = min(1.0, (0.78 + 0.22 * intensity) if self.is_dark else (0.58 + 0.24 * intensity))
+        return QColor.fromHsvF(ah, max(0.24 if self.is_dark else 0.34, min(0.92, asat)), val, a / 255.0)
 
     def set_cover(self, pm):
         if pm is not None and pm is not self.cover_pm:
@@ -8498,13 +8490,13 @@ class CustomizeDialog(LiquidGlassDialog):
 
         self.sw_dyn = LiquidToggleSwitch(SETTINGS["dynamic_color"])
         self.sw_dyn.toggled.connect(lambda c: (self.set_setting("dynamic_color", bool(c)), self.win.refresh_dynamic_color(), self._sync_backdrop()))
-        fx_card.add_row("Song Tone & Colour Sync", "Adapt the entire app palette to each song's cover art & audio tone", self.sw_dyn)
+        fx_card.add_row("Song Colour Sync", "Lock app palette once per song from album thumbnail", self.sw_dyn)
 
         self.combo_sync_mode = GlassComboBox()
         for label, key in (
-            ("Auto (Locked Cover Colour / Audio Fallback)", "auto"),
-            ("Cover Colour Only", "color"),
-            ("Audio Spectral Tone (Locked Once)", "tone"),
+            ("Locked Cover Thumbnail (Recommended)", "auto"),
+            ("Cover Thumbnail Only", "color"),
+            ("Locked Song Audio Tone", "tone"),
         ):
             self.combo_sync_mode.addItem(label, key)
         self.combo_sync_mode.setCurrentIndex(max(0, self.combo_sync_mode.findData(SETTINGS.get("tone_sync_mode", "auto"))))
@@ -13728,6 +13720,7 @@ def tone_color_from_spectrum(spec) -> QColor | None:
 
 
 _COVER_DOMINANT_CACHE: dict[int, QColor] = {}
+_TRACK_PALETTE_CACHE: dict[str, QColor] = {}
 
 
 def dominant_color(pm):
@@ -14833,8 +14826,8 @@ class AmbientBackdrop(QWidget):
         self._cache_pm = None
         self._cache_key = None
         self._tint_anim = QVariantAnimation(self)
-        self._tint_anim.setDuration(700)
-        self._tint_anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._tint_anim.setDuration(400)
+        self._tint_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._tint_anim.setStartValue(0.0)
         self._tint_anim.setEndValue(1.0)
         self._tint_anim.valueChanged.connect(self._tint_step)
@@ -14856,10 +14849,14 @@ class AmbientBackdrop(QWidget):
         self.update()
 
     def set_tint(self, color):
-        """Fade the backdrop colour towards `color` (None = back to default aurora)."""
+        """Transition backdrop tint cleanly over 400ms only when target color changes."""
+        target = accent() if color is None else QColor(color)
+        rev = color is None
+        if self._revert == rev and self._tint_to.isValid() and self._tint_to == target and (self.tint_now is not None or rev):
+            return
         self._tint_from = QColor(self.tint_now) if self.tint_now is not None else accent()
-        self._revert = color is None
-        self._tint_to = accent() if color is None else QColor(color)
+        self._revert = rev
+        self._tint_to = target
         self._tint_anim.stop()
         self._tint_anim.start()
 
@@ -16756,7 +16753,6 @@ class OxygenMusic(QMainWindow):
 
         self.center_stack = QStackedWidget(center_wrapper)
         self.stage = PureVisualizerStage(is_dark=self.is_dark_mode)
-        self.stage.video_tint_changed.connect(self._on_video_tint)
         self.stage.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.stage.customContextMenuRequested.connect(
             lambda pt: self.show_stage_menu(self.stage.mapToGlobal(pt)))
@@ -17324,20 +17320,6 @@ class OxygenMusic(QMainWindow):
         pos_fallback = float(self.player.position()) if hasattr(self, "player") else 0.0
         for frame_ms, bands_48, rms in analyzer.process(buf, pos_fallback):
             stage.push_live_spectrum(frame_ms, bands_48, rms)
-            if self._current_audio_tone is None and hasattr(self, "_live_tone_accum"):
-                mode = str(SETTINGS.get("tone_sync_mode", "auto") or "auto")
-                cov = getattr(self, "_current_cover_tint", None)
-                cov_locked = cov is not None and QColor(cov).isValid() and QColor(cov).hsvSaturationF() >= 0.14
-                if mode == "tone" or (mode == "auto" and not cov_locked):
-                    self._live_tone_accum.append(bands_48)
-                    if len(self._live_tone_accum) >= 24:
-                        tone = tone_color_from_spectrum(self._live_tone_accum[-24:])
-                        if tone is not None:
-                            self._current_audio_tone = tone
-                            self._live_tone_accum.clear()
-                            self._apply_effective_song_sync()
-                        elif len(self._live_tone_accum) >= 48:
-                            self._live_tone_accum = self._live_tone_accum[-12:]
         sr = int(getattr(analyzer, "last_sr", 0) or 0)
         if sr > 0 and sr != getattr(self, "_live_sr", 0):
             self._live_sr = sr
@@ -20525,20 +20507,32 @@ class OxygenMusic(QMainWindow):
         except Exception:
             pass
 
+    def _active_track_palette_key(self) -> str:
+        cur_id = self.current_song_id() if hasattr(self, "current_song_id") else None
+        idx = self.queue_index() if getattr(self, "playback_mode", "") == "queue" else -1
+        cov = ""
+        if 0 <= idx < len(getattr(self, "queue", [])):
+            cov = str(self.queue[idx].get("cover") or self.queue[idx].get("local_cover") or "")
+        src = str(getattr(self, "current_source", "") or "")
+        if cur_id:
+            return f"id:{cur_id}|cov:{cov}"
+        if cov:
+            return f"cov:{cov}"
+        if src:
+            return f"src:{src}"
+        return f"t:{getattr(self, 'current_title', '')}|{getattr(self, 'current_sub', '')}"
+
     def _resolve_song_tint(self) -> QColor | None:
         if not SETTINGS.get("dynamic_color", True):
             return None
         mode = str(SETTINGS.get("tone_sync_mode", "auto") or "auto")
         cov = getattr(self, "_current_cover_tint", None)
         cov_valid = cov is not None and QColor(cov).isValid() and QColor(cov).hsvSaturationF() >= 0.14
+        if mode in ("auto", "color"):
+            return cov if cov_valid else None
         aud = getattr(self, "_current_audio_tone", None)
         aud_valid = aud is not None and QColor(aud).isValid() and QColor(aud).hsvSaturationF() >= 0.14
-        if mode == "tone":
-            return aud if aud_valid else (cov if cov_valid else None)
-        if mode == "color":
-            return cov if cov_valid else None
-        # Lock deterministically to static album cover colour when chromatic; fall back once to audio tone if monochrome/missing
-        return cov if cov_valid else (aud if aud_valid else None)
+        return aud if aud_valid else (cov if cov_valid else None)
 
     def _apply_effective_song_sync(self):
         tint = self._resolve_song_tint()
@@ -20554,14 +20548,28 @@ class OxygenMusic(QMainWindow):
         self.sync_app_accent(tint)
 
     def set_now_cover(self, pm):
-        """Cover of the playing song: trim bars, update playbar, card, backdrop, whole app accent & cursor."""
+        """Extract and cache the track's Material 3 palette strictly ONCE per track/cover."""
         clean_pm = trim_cover_bars(pm) if (pm is not None and not pm.isNull()) else pm
         had_cov = self.now_cover_pm is not None
         self.now_cover_pm = clean_pm
         self.refresh_cover_label()
         if clean_pm is not None and (not had_cov or SETTINGS.get("glass_fx", "full") != "off"):
             self._animate_cover_fade()
-        self._current_cover_tint = dominant_color(clean_pm) if clean_pm is not None else None
+        tkey = self._active_track_palette_key()
+        if clean_pm is not None:
+            if tkey and tkey in _TRACK_PALETTE_CACHE:
+                self._current_cover_tint = QColor(_TRACK_PALETTE_CACHE[tkey])
+            else:
+                col = dominant_color(clean_pm)
+                self._current_cover_tint = QColor(col) if col is not None else None
+                if tkey and self._current_cover_tint is not None:
+                    if len(_TRACK_PALETTE_CACHE) >= 512:
+                        _TRACK_PALETTE_CACHE.clear()
+                    _TRACK_PALETTE_CACHE[tkey] = QColor(self._current_cover_tint)
+        elif tkey and tkey in _TRACK_PALETTE_CACHE:
+            self._current_cover_tint = QColor(_TRACK_PALETTE_CACHE[tkey])
+        else:
+            self._current_cover_tint = None
         self.backdrop.set_cover(clean_pm)
         if hasattr(self, "np_card"):
             self.np_card.set_cover(clean_pm)
@@ -20572,9 +20580,7 @@ class OxygenMusic(QMainWindow):
         self._save_mpris_cover(clean_pm)
 
     def _on_video_tint(self, col):
-        if self.now_cover_pm is None and SETTINGS.get("dynamic_color", True):
-            self._current_audio_tone = QColor(col) if col is not None else None
-            self._apply_effective_song_sync()
+        return
 
     def refresh_dynamic_color(self):
         if self.now_cover_pm is not None:
@@ -21400,15 +21406,11 @@ class OxygenMusic(QMainWindow):
             return
         self.stage.set_spectrum(spec)
         self.current_spectrum = spec
-        if self._current_audio_tone is None:
+        if str(SETTINGS.get("tone_sync_mode", "auto") or "auto") == "tone" and self._current_audio_tone is None:
             tone = tone_color_from_spectrum(spec)
             if tone is not None:
                 self._current_audio_tone = tone
-                mode = str(SETTINGS.get("tone_sync_mode", "auto") or "auto")
-                cov = getattr(self, "_current_cover_tint", None)
-                cov_locked = cov is not None and QColor(cov).isValid() and QColor(cov).hsvSaturationF() >= 0.14
-                if mode == "tone" or (mode == "auto" and not cov_locked):
-                    self._apply_effective_song_sync()
+                self._apply_effective_song_sync()
         self._maybe_auto_silence_offset()
 
     def toggle_playback(self):
