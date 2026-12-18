@@ -144,7 +144,7 @@ UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "3.0.9"
+APP_VERSION = "3.0.10"
 GITHUB_REPO = "GODDark10251/OxygenMusic"
 
 
@@ -216,7 +216,8 @@ DEFAULT_SETTINGS = {
     "show_title": True,
     "show_volume": True,
     "show_queue": False,
-    "dynamic_color": True,         # tint backdrop / headers from the album art
+    "dynamic_color": True,         # tint app palette from active song's cover color & audio tone
+    "tone_sync_mode": "auto",      # auto (cover colour + audio tone fallback) / color / tone
     "play_white": True,            # Spotify-style white play button (off = accent colored)
     "shuffle": False,
     "repeat": "off",               # off / all / one
@@ -276,6 +277,8 @@ def load_settings():
                 SETTINGS["accent"] = "#f2b872"
             SETTINGS["settings_version"] = 8
             migrated = True
+    if SETTINGS.get("tone_sync_mode") not in ("auto", "color", "tone"):
+        SETTINGS["tone_sync_mode"] = "auto"
     SETTINGS["bg_video"] = False
     if SETTINGS.get("ai_profile") not in ("studio", "vocal", "bass", "hires"):
         SETTINGS["ai_profile"] = "studio"
@@ -362,14 +365,15 @@ _M3_TOKENS_CACHE: dict[tuple[int, bool], dict[str, QColor]] = {}
 def m3_tokens(dark: bool | None = None) -> dict[str, QColor]:
     """100% Opaque Pixel Material 3 / Material You Expressive tonal surface hierarchy."""
     d = bool(SETTINGS.get("dark", True)) if dark is None else bool(dark)
-    key = (int(ACCENT.rgb()), d)
+    synced = _SONG_SYNC_ACCENT is not None and bool(SETTINGS.get("dynamic_color", True))
+    key = (int(ACCENT.rgb()), d, synced)
     if key in _M3_TOKENS_CACHE:
         return _M3_TOKENS_CACHE[key]
     h, s, _v, _ = ACCENT.getHsvF()
     h = 0.09 if h < 0.0 else h
-    sat = max(0.08, min(0.88, s))
-    # Default warm Pixel Peach / Amber hue range reproduces exact #141210 / #201C19 / #2B2520 / #362E28 / #F2B872 palette
-    is_warm_default = (abs(h - 0.09) <= 0.055 and sat >= 0.35)
+    sat = max(0.08, min(0.92, s))
+    # Use static reference constants only when NOT actively overridden by song sync and on default Peach/Amber hue
+    is_warm_default = (not synced) and (abs(h - 0.09) <= 0.055 and sat >= 0.35)
 
     def _hsv(hf: float, sf: float, vf: float) -> QColor:
         return QColor.fromHsvF(hf % 1.0, max(0.0, min(1.0, sf)), max(0.0, min(1.0, vf)))
@@ -397,25 +401,28 @@ def m3_tokens(dark: bool | None = None) -> dict[str, QColor]:
                 "ready_fg": QColor("#8ED8A4"),
             }
         else:
-            sat_n = 0.16 if sat >= 0.14 else 0.05
-            prim = _hsv(h, min(0.56, max(0.14, sat * 0.66)) if sat >= 0.14 else 0.08, 0.94)
+            sat_n = min(0.32, max(0.16, sat * 0.34)) if (synced and sat >= 0.14) else (0.16 if sat >= 0.14 else 0.05)
+            prim_sat = min(0.80, max(0.38, sat * 0.86)) if (synced and sat >= 0.14) else (min(0.62, max(0.20, sat * 0.72)) if sat >= 0.14 else 0.08)
+            prim = _hsv(h, prim_sat, 0.95)
+            on_surf = _hsv(h, min(0.08, sat * 0.10), 0.96) if synced else QColor("#F4EDE6")
+            on_var = _hsv(h, min(0.20, max(0.08, sat * 0.24)), 0.79) if synced else QColor("#C7B8A8")
             toks = {
-                "surface": _hsv(h, sat_n, 0.08),
-                "surface_container_low": _hsv(h, sat_n * 1.05, 0.108),
-                "surface_container": _hsv(h, sat_n * 1.15, 0.125),
-                "surface_container_high": _hsv(h, sat_n * 1.25, 0.17),
-                "surface_container_highest": _hsv(h, min(0.26, sat_n * 1.40), 0.215),
+                "surface": _hsv(h, sat_n * 0.90, 0.075),
+                "surface_container_low": _hsv(h, sat_n * 0.96, 0.105),
+                "surface_container": _hsv(h, min(0.38, sat_n * 1.06), 0.130),
+                "surface_container_high": _hsv(h, min(0.42, sat_n * 1.16), 0.178),
+                "surface_container_highest": _hsv(h, min(0.46, sat_n * 1.28), 0.228),
                 "primary": prim,
                 "primary_ink": prim,
                 "on_primary": _contrast_on(prim, 255),
-                "primary_container": _hsv(h, min(0.62, max(0.24, sat * 0.68)), 0.30),
-                "on_primary_container": _hsv(h, min(0.30, sat * 0.34), 0.98),
-                "secondary_container": _hsv(h, sat_n * 1.25, 0.215),
-                "on_secondary_container": QColor("#F4EDE6"),
-                "tertiary_container": _hsv((h + 0.14) % 1.0, min(0.36, sat * 0.42), 0.22),
-                "outline_variant": _hsv(h, sat_n * 1.35, 0.30),
-                "on_surface": QColor("#F4EDE6"),
-                "on_surface_variant": QColor("#C7B8A8"),
+                "primary_container": _hsv(h, min(0.68, max(0.28, sat * 0.72)), 0.31),
+                "on_primary_container": _hsv(h, min(0.32, sat * 0.34), 0.98),
+                "secondary_container": _hsv(h, min(0.40, sat_n * 1.16), 0.225),
+                "on_secondary_container": on_surf,
+                "tertiary_container": _hsv((h + 0.12) % 1.0, min(0.40, sat * 0.44), 0.22),
+                "outline_variant": _hsv(h, min(0.36, sat_n * 1.12), 0.31),
+                "on_surface": on_surf,
+                "on_surface_variant": on_var,
                 "ready_bg": QColor("#1E3526"),
                 "ready_fg": QColor("#8ED8A4"),
             }
@@ -442,25 +449,28 @@ def m3_tokens(dark: bool | None = None) -> dict[str, QColor]:
                 "ready_fg": QColor("#18522E"),
             }
         else:
-            sat_n = 0.08 if sat >= 0.14 else 0.025
-            prim = _hsv(h, min(0.64, max(0.32, sat * 0.72)), 0.86)
+            sat_n = min(0.16, max(0.07, sat * 0.18)) if (synced and sat >= 0.14) else (0.08 if sat >= 0.14 else 0.025)
+            prim_sat = min(0.76, max(0.42, sat * 0.84)) if (synced and sat >= 0.14) else (min(0.64, max(0.32, sat * 0.72)) if sat >= 0.14 else 0.10)
+            prim = _hsv(h, prim_sat, 0.85)
+            on_surf = _hsv(h, min(0.24, sat * 0.26), 0.12) if synced else QColor("#1F1A17")
+            on_var = _hsv(h, min(0.24, sat * 0.26), 0.38) if synced else QColor("#63564B")
             toks = {
-                "surface": _hsv(h, sat_n * 0.70, 0.962),
-                "surface_container_low": _hsv(h, sat_n * 0.40, 0.986),
-                "surface_container": _hsv(h, sat_n * 0.85, 0.948),
-                "surface_container_high": _hsv(h, sat_n * 1.08, 0.910),
-                "surface_container_highest": _hsv(h, sat_n * 1.25, 0.872),
+                "surface": _hsv(h, sat_n * 0.85, 0.955),
+                "surface_container_low": _hsv(h, sat_n * 0.50, 0.985),
+                "surface_container": _hsv(h, sat_n * 1.00, 0.942),
+                "surface_container_high": _hsv(h, min(0.24, sat_n * 1.24), 0.902),
+                "surface_container_highest": _hsv(h, min(0.28, sat_n * 1.42), 0.862),
                 "primary": prim,
-                "primary_ink": prim.darker(165),
+                "primary_ink": _hsv(h, min(0.86, max(0.48, sat * 0.92)), 0.44),
                 "on_primary": _contrast_on(prim, 255),
-                "primary_container": _hsv(h, min(0.42, max(0.18, sat * 0.46)), 0.92),
-                "on_primary_container": QColor("#1F1A17"),
-                "secondary_container": _hsv(h, sat_n * 1.1, 0.89),
-                "on_secondary_container": QColor("#1F1A17"),
-                "tertiary_container": _hsv((h + 0.14) % 1.0, sat_n * 1.1, 0.90),
-                "outline_variant": _hsv(h, sat_n * 1.25, 0.83),
-                "on_surface": QColor("#1F1A17"),
-                "on_surface_variant": QColor("#63564B"),
+                "primary_container": _hsv(h, min(0.44, max(0.22, sat * 0.48)), 0.92),
+                "on_primary_container": on_surf,
+                "secondary_container": _hsv(h, min(0.24, sat_n * 1.25), 0.89),
+                "on_secondary_container": on_surf,
+                "tertiary_container": _hsv((h + 0.12) % 1.0, min(0.22, sat_n * 1.2), 0.90),
+                "outline_variant": _hsv(h, min(0.24, sat_n * 1.32), 0.82),
+                "on_surface": on_surf,
+                "on_surface_variant": on_var,
                 "ready_bg": QColor("#D8EFE0"),
                 "ready_fg": QColor("#18522E"),
             }
@@ -8206,7 +8216,7 @@ class CustomizeDialog(LiquidGlassDialog):
             )
         for b in self._nav_buttons.values():
             b.update()
-        for cmb_name in ("font_box", "combo_fx", "combo_viz", "combo_vcol", "combo_preset", "combo_atmos_profile", "combo_ai_profile", "combo_dl_fmt"):
+        for cmb_name in ("font_box", "combo_sync_mode", "combo_fx", "combo_viz", "combo_vcol", "combo_preset", "combo_atmos_profile", "combo_ai_profile", "combo_dl_fmt"):
             cmb = getattr(self, cmb_name, None)
             if cmb is not None and hasattr(cmb, "restyle"):
                 cmb.restyle()
@@ -8482,7 +8492,20 @@ class CustomizeDialog(LiquidGlassDialog):
 
         self.sw_dyn = LiquidToggleSwitch(SETTINGS["dynamic_color"])
         self.sw_dyn.toggled.connect(lambda c: (self.set_setting("dynamic_color", bool(c)), self.win.refresh_dynamic_color(), self._sync_backdrop()))
-        fx_card.add_row("Album Art Ambient Glow", "Extract live artwork tint across Liquid Glass", self.sw_dyn)
+        fx_card.add_row("Song Tone & Colour Sync", "Adapt the entire app palette to each song's cover art & audio tone", self.sw_dyn)
+
+        self.combo_sync_mode = GlassComboBox()
+        for label, key in (
+            ("Auto (Cover Colour + Audio Tone)", "auto"),
+            ("Cover Colour Only", "color"),
+            ("Audio Spectral Tone Only", "tone"),
+        ):
+            self.combo_sync_mode.addItem(label, key)
+        self.combo_sync_mode.setCurrentIndex(max(0, self.combo_sync_mode.findData(SETTINGS.get("tone_sync_mode", "auto"))))
+        self.combo_sync_mode.currentIndexChanged.connect(
+            lambda _: (self.set_setting("tone_sync_mode", self.combo_sync_mode.currentData()), self.win.refresh_dynamic_color(), self._sync_backdrop())
+        )
+        fx_card.add_row("Sync Source Priority", "Choose cover artwork hue, audio tone spectrum, or smart auto", self.combo_sync_mode)
 
         self.sw_white = LiquidToggleSwitch(SETTINGS["play_white"])
         self.sw_white.toggled.connect(lambda c: (
@@ -13606,35 +13629,96 @@ class ServerDialog(LiquidGlassDialog):
         self.accept()
 
 def dominant_color_from_image(img):
-    """Vibrant average colour of a QImage - syncs edges, backdrop and headers to music art/video."""
+    """Chromatic 12-bin cluster dominant colour of a QImage (prevents opposing hues cancelling into mud)."""
     if img is None or img.isNull():
         return None
     if img.width() > 96 or img.height() > 96:
         img = img.scaled(64, 36, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.FastTransformation)
     small = img.scaled(20, 20, Qt.AspectRatioMode.IgnoreAspectRatio,
                        Qt.TransformationMode.SmoothTransformation).convertToFormat(QImage.Format.Format_RGB32)
-    tr = tg = tb = tw = 0.0
+    samples = []
+    bins = [0.0] * 12
+    total_w = 0.0
+    chrom_w = 0.0
     for y in range(20):
         for x in range(20):
             c = QColor(small.pixel(x, y))
-            s, v = c.hsvSaturationF(), c.valueF()
-            if v < 0.08 or (v > 0.985 and s < 0.10):
+            h, s, v, _ = c.getHsvF()
+            if v < 0.08 or (v > 0.98 and s < 0.10):
                 continue
-            wgt = 0.22 + (s * 0.78) * (v ** 1.05)
-            tr += c.red() * wgt
-            tg += c.green() * wgt
-            tb += c.blue() * wgt
-            tw += wgt
-    if tw <= 0.0:
+            wgt = (0.14 + (s * 1.86)) * (v ** 0.92)
+            total_w += wgt
+            if h >= 0.0 and s >= 0.16:
+                b = int((h % 1.0) * 12.0) % 12
+                bins[b] += wgt
+                chrom_w += wgt
+            samples.append((h, s, v, c.red(), c.green(), c.blue(), wgt))
+    if total_w <= 0.0:
         return QColor("#b8c0cc")
-    col = QColor(int(tr / tw), int(tg / tw), int(tb / tw))
+    if chrom_w < total_w * 0.07:
+        return QColor("#b8c0cc")
+    # Pick dominant 3-bin hue neighborhood so vibrant artwork regions never cancel each other out
+    best_b = max(range(12), key=lambda b: bins[b] + 0.55 * bins[(b - 1) % 12] + 0.55 * bins[(b + 1) % 12])
+    win_h = (best_b + 0.5) / 12.0
+    tr = tg = tb = cw = 0.0
+    for h, s, v, rr, gg, bb, wgt in samples:
+        if h < 0.0 or s < 0.14:
+            continue
+        dh = abs(((h - win_h + 0.5) % 1.0) - 0.5)
+        if dh <= 0.14:
+            tr += rr * wgt
+            tg += gg * wgt
+            tb += bb * wgt
+            cw += wgt
+    if cw <= 0.0:
+        return QColor("#b8c0cc")
+    col = QColor(int(tr / cw), int(tg / cw), int(tb / cw))
     h, s, v, _ = col.getHsvF()
-    h = max(h, 0.0)
-    if s > 0.16:
-        s = max(s * 0.92, 0.28)
+    return QColor.fromHsvF(max(0.0, h), max(0.32, min(0.94, s * 1.05)), min(max(v, 0.54), 0.94))
+
+
+def tone_color_from_features(bass: float, mid: float, high: float, centroid: float, energy: float = 0.5) -> QColor:
+    """Derive a vivid Material You tone colour from song spectral energy (warm bass, vocal mid, bright treble)."""
+    tot = max(1e-4, float(bass) + float(mid) + float(high))
+    nb, nm, nh = float(bass) / tot, float(mid) / tot, float(high) / tot
+    cen = max(0.0, min(1.0, float(centroid)))
+    if cen < 0.34 or nb >= 0.44:
+        # Deep Warm Bass / Sub Punch -> Warm Coral / Terracotta Amber
+        hue = 0.03 + 0.05 * max(0.0, min(1.0, (0.48 - nb) * 2.5 + cen * 0.4))
+    elif cen >= 0.54 or nh >= 0.36:
+        # Crisp Bright Treble / High-Energy Pop & Synth -> Sapphire Blue to Electric Violet
+        hue = 0.57 + 0.16 * max(0.0, min(1.0, (cen - 0.50) * 2.2))
+    elif nm >= nb:
+        # Lush Vocal / Acoustic Midrange -> Rose Magenta if warmer or Ocean Teal if crisp
+        hue = 0.93 if nb > nh * 1.15 else 0.47
     else:
-        s = min(s, 0.10)
-    return QColor.fromHsvF(h, min(s, 0.92), min(max(v, 0.52), 0.92))
+        hue = 0.50
+    sat = min(0.84, max(0.58, 0.62 + 0.22 * min(1.0, float(energy))))
+    val = 0.92
+    return QColor.fromHsvF(hue % 1.0, sat, val)
+
+
+def tone_color_from_spectrum(spec) -> QColor | None:
+    """Compute a song's musical audio tone accent from an (N, 48) FFT spectrogram array."""
+    try:
+        arr = np.asarray(spec, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] < 8:
+            return None
+        mean_bins = np.mean(arr, axis=0)
+        n = len(mean_bins)
+        b_end = max(1, n // 4)
+        m_end = max(b_end + 1, (n * 5) // 8)
+        bass = float(np.mean(mean_bins[:b_end]))
+        mid = float(np.mean(mean_bins[b_end:m_end]))
+        high = float(np.mean(mean_bins[m_end:]))
+        wsum = float(np.sum(mean_bins))
+        if wsum <= 1e-5:
+            return None
+        cen = float(np.sum(np.arange(n, dtype=np.float32) * mean_bins) / (wsum * max(1, n - 1)))
+        energy = float(np.percentile(arr, 85))
+        return tone_color_from_features(bass, mid, high, cen, energy)
+    except Exception:
+        return None
 
 def dominant_color(pm):
     """Vibrant average colour of a QPixmap - tints the backdrop and headers like Spotify / Apple Music."""
@@ -16401,6 +16485,9 @@ class OxygenMusic(QMainWindow):
         self._current_dur_ms = 0
         self._live_sr = 0
         self._live_codec = ""
+        self._current_cover_tint = None
+        self._current_audio_tone = None
+        self._live_tone_accum = []
         self._shown_bpm = 0
         self._last_audio_badge_txt = ""
         self._vibe_speed = 1.0
@@ -17218,6 +17305,15 @@ class OxygenMusic(QMainWindow):
         pos_fallback = float(self.player.position()) if hasattr(self, "player") else 0.0
         for frame_ms, bands_48, rms in analyzer.process(buf, pos_fallback):
             stage.push_live_spectrum(frame_ms, bands_48, rms)
+            if self._current_audio_tone is None and hasattr(self, "_live_tone_accum"):
+                self._live_tone_accum.append(bands_48)
+                if len(self._live_tone_accum) >= 24:
+                    tone = tone_color_from_spectrum(self._live_tone_accum)
+                    if tone is not None:
+                        self._current_audio_tone = tone
+                        self._apply_effective_song_sync()
+                    elif len(self._live_tone_accum) >= 48:
+                        self._live_tone_accum = self._live_tone_accum[-12:]
         sr = int(getattr(analyzer, "last_sr", 0) or 0)
         if sr > 0 and sr != getattr(self, "_live_sr", 0):
             self._live_sr = sr
@@ -17237,6 +17333,9 @@ class OxygenMusic(QMainWindow):
         self._current_dur_ms = 0
         self._live_sr = 0
         self._live_codec = ""
+        self._current_cover_tint = None
+        self._current_audio_tone = None
+        self._live_tone_accum = []
         self._shown_bpm = 0
         self.stage.clear_live_spectrum(reset_bpm=True)
         if getattr(self, "_live_analyzer", None) is not None:
@@ -17578,6 +17677,7 @@ class OxygenMusic(QMainWindow):
 
     def restyle_all(self):
         """Re-apply theme, accent color and font everywhere."""
+        self.is_dark_mode = bool(SETTINGS.get("dark", True))
         self.update_main_stylesheet()
         for frame in (self.rail_panel, self.nav_panel, self.sidebar, self.main_panel, self.playbar, self.queue_frame, self.np_card, self.np_playbar):
             frame.is_dark = self.is_dark_mode
@@ -17602,13 +17702,18 @@ class OxygenMusic(QMainWindow):
                 f"font-size: 17pt; font-weight: 900; letter-spacing: -0.5px; color: {tok_np['on_surface'].name()}; background: transparent;"
             )
         if hasattr(self, "np_artist_lbl"):
+            art_col = tok_np["primary_ink"].name() if _SONG_SYNC_ACCENT is not None else tok_np["on_surface_variant"].name()
             self.np_artist_lbl.setStyleSheet(
-                f"font-size: 10.8pt; font-weight: 800; color: {tok_np['on_surface_variant'].name()}; background: transparent;"
+                f"font-size: 10.8pt; font-weight: 800; color: {art_col}; background: transparent;"
             )
-        for _tl in (getattr(self, "np_lbl_curr", None), getattr(self, "np_lbl_total", None)):
+        tm_hex = tok_np["on_surface_variant"].name()
+        for _tl, _sz in ((getattr(self, "np_lbl_curr", None), 8.4),
+                         (getattr(self, "np_lbl_total", None), 8.4),
+                         (getattr(self, "lbl_time_curr", None), 8.6),
+                         (getattr(self, "lbl_time_total", None), 8.6)):
             if _tl is not None:
                 _tl.setStyleSheet(
-                    f"color: {tok_np['on_surface_variant'].name()}; font-size: 8.4pt; font-weight: 800; background: transparent;"
+                    f"color: {tm_hex}; font-size: {_sz}pt; font-weight: 800; background: transparent;"
                 )
         self.attached_search.is_dark = self.is_dark_mode
         self.attached_search.outer_frame.is_dark = self.is_dark_mode
@@ -17626,19 +17731,9 @@ class OxygenMusic(QMainWindow):
         self.lib_chips.restyle()
         self.refresh_queue_view()
         self.logo_label.update()
-        ttl_c = "#ffffff" if self.is_dark_mode else "#111622"
-        self.np_title_lbl.setStyleSheet(f"font-size: 17pt; font-weight: 900; letter-spacing: -0.5px; color: {ttl_c}; background: transparent;")
-        sub_c = accent_light().name() if (self.is_dark_mode and _SONG_SYNC_ACCENT is not None) else ("rgba(222, 230, 245, 0.86)" if self.is_dark_mode else (accent().name() if _SONG_SYNC_ACCENT is not None else "rgba(32, 40, 58, 0.90)"))
-        self.np_artist_lbl.setStyleSheet(f"font-size: 10.6pt; font-weight: 800; color: {sub_c}; background: transparent;")
         if hasattr(self, "np_audio_badge"):
             self._style_audio_badge()
         self._style_ai_pill()
-        tm_c = "rgba(218, 224, 238, 0.72)" if self.is_dark_mode else "rgba(24, 30, 44, 0.78)"
-        pb_tm = "rgba(195, 204, 222, 0.90)" if self.is_dark_mode else "rgba(32, 40, 58, 0.90)"
-        self.lbl_time_curr.setStyleSheet(f"color: {pb_tm}; font-size: 8.6pt; font-weight: 800; background: transparent;")
-        self.lbl_time_total.setStyleSheet(f"color: {pb_tm}; font-size: 8.6pt; font-weight: 800; background: transparent;")
-        self.np_lbl_curr.setStyleSheet(f"color: {tm_c}; font-size: 8.6pt; font-weight: 800; background: transparent;")
-        self.np_lbl_total.setStyleSheet(f"color: {tm_c}; font-size: 8.6pt; font-weight: 800; background: transparent;")
         for wdg in (self.btn_play, self.btn_prev, self.btn_next,
                     self.slider_progress, self.vol_icon, self.vol_slider, self.sidebar_handle, self.btn_gear,
                     getattr(self, "btn_account", None), getattr(self, "btn_back", None), self.stage, self.backdrop,
@@ -17657,9 +17752,10 @@ class OxygenMusic(QMainWindow):
 
     def sync_app_accent(self, tint_color=None):
         """Sync app-wide accent color and Liquid Glass mouse cursor to the active song tint."""
-        prev_rgb = ACCENT.rgb()
+        prev_state = (ACCENT.rgb(), _SONG_SYNC_ACCENT is not None)
         apply_global_style_settings(tint_color if SETTINGS.get("dynamic_color", True) else None)
-        if ACCENT.rgb() != prev_rgb:
+        cur_state = (ACCENT.rgb(), _SONG_SYNC_ACCENT is not None)
+        if cur_state != prev_state:
             _DOT_CURSORS.clear()
             _DOT_CURSOR_PM.clear()
             self.update_dot_cursor(force=True)
@@ -18177,6 +18273,9 @@ class OxygenMusic(QMainWindow):
     def on_new_source(self, source: str):
         """A new song just started playing from `source` (original file or stream URL)."""
         self.current_source = source
+        self._current_audio_tone = None
+        if hasattr(self, "_live_tone_accum"):
+            self._live_tone_accum.clear()
         self._live_codec = self._detect_audio_codec(source)
         self._update_audio_badge()
         self.eq_active_file = ""
@@ -20399,6 +20498,31 @@ class OxygenMusic(QMainWindow):
         except Exception:
             pass
 
+    def _resolve_song_tint(self) -> QColor | None:
+        if not SETTINGS.get("dynamic_color", True):
+            return None
+        mode = str(SETTINGS.get("tone_sync_mode", "auto") or "auto")
+        cov = getattr(self, "_current_cover_tint", None)
+        cov_valid = cov is not None and QColor(cov).isValid() and QColor(cov).hsvSaturationF() >= 0.14
+        aud = getattr(self, "_current_audio_tone", None)
+        aud_valid = aud is not None and QColor(aud).isValid()
+        if mode == "tone":
+            return aud if aud_valid else (cov if cov_valid else None)
+        if mode == "color":
+            return cov if cov_valid else None
+        return cov if cov_valid else (aud if aud_valid else None)
+
+    def _apply_effective_song_sync(self):
+        tint = self._resolve_song_tint()
+        if self.current_title in ("", "No track loaded"):
+            tint = None
+        self.backdrop.set_tint(tint)
+        if hasattr(self, "np_card"):
+            self.np_card.set_tint(tint)
+        self.stage.tint = tint
+        self.stage.update()
+        self.sync_app_accent(tint)
+
     def set_now_cover(self, pm):
         """Cover of the playing song: trim bars, update playbar, card, backdrop, whole app accent & cursor."""
         clean_pm = trim_cover_bars(pm) if (pm is not None and not pm.isNull()) else pm
@@ -20407,32 +20531,27 @@ class OxygenMusic(QMainWindow):
         self.refresh_cover_label()
         if clean_pm is not None and (not had_cov or SETTINGS.get("glass_fx", "full") != "off"):
             self._animate_cover_fade()
-        tint = dominant_color(clean_pm) if (clean_pm is not None and SETTINGS.get("dynamic_color", True)) else None
-        backdrop_tint = tint
+        self._current_cover_tint = dominant_color(clean_pm) if clean_pm is not None else None
         self.backdrop.set_cover(clean_pm)
-        self.backdrop.set_tint(backdrop_tint)
         if hasattr(self, "np_card"):
-            self.np_card.set_tint(backdrop_tint)
             self.np_card.set_cover(clean_pm)
-        self.stage.tint = tint
         self.stage.set_cover(clean_pm)
-        if clean_pm is not None and SETTINGS.get("dynamic_color", True):
-            self.sync_app_accent(tint)
-        elif not SETTINGS.get("dynamic_color", True) or self.current_title in ("", "No track loaded"):
-            self.sync_app_accent(None)
+        self._apply_effective_song_sync()
         if hasattr(self, "page_home") and hasattr(self.page_home, "refresh_hero"):
             self.page_home.refresh_hero()
         self._save_mpris_cover(clean_pm)
 
     def _on_video_tint(self, col):
         if self.now_cover_pm is None and SETTINGS.get("dynamic_color", True):
-            self.backdrop.set_tint(col)
-            self.sync_app_accent(col)
+            self._current_audio_tone = QColor(col) if col is not None else None
+            self._apply_effective_song_sync()
 
     def refresh_dynamic_color(self):
-        self.set_now_cover(self.now_cover_pm)
-        if not SETTINGS.get("dynamic_color", True):
-            self.sync_app_accent(None)
+        if self.now_cover_pm is not None:
+            self._current_cover_tint = dominant_color(self.now_cover_pm)
+        else:
+            self._current_cover_tint = None
+        self._apply_effective_song_sync()
         self.page_detail.update()
 
     def refresh_queue_view(self):
@@ -20801,7 +20920,8 @@ class OxygenMusic(QMainWindow):
         w = max(90, lbl.width() if lbl.width() > 30 else 135)
         body = f"<div style='font-weight:800; font-size:10.0pt;'>{html.escape(fm.elidedText(text, Qt.TextElideMode.ElideRight, w))}</div>"
         if sub:
-            body += f"<div style='font-size:8.4pt; font-weight:700; color:#a2aab8;'>{html.escape(fm.elidedText(sub, Qt.TextElideMode.ElideRight, w))}</div>"
+            sub_col = m3_tokens(self.is_dark_mode)["on_surface_variant"].name()
+            body += f"<div style='font-size:8.4pt; font-weight:700; color:{sub_col};'>{html.escape(fm.elidedText(sub, Qt.TextElideMode.ElideRight, w))}</div>"
         lbl.setTextFormat(Qt.TextFormat.RichText)
         lbl.setText(body)
         if hasattr(self, "np_title_lbl"):
@@ -21250,6 +21370,10 @@ class OxygenMusic(QMainWindow):
             return
         self.stage.set_spectrum(spec)
         self.current_spectrum = spec
+        tone = tone_color_from_spectrum(spec)
+        if tone is not None:
+            self._current_audio_tone = tone
+            self._apply_effective_song_sync()
         self._maybe_auto_silence_offset()
 
     def toggle_playback(self):
