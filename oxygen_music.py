@@ -144,7 +144,7 @@ UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "3.0.15"
+APP_VERSION = "3.0.16"
 GITHUB_REPO = "GODDark10251/OxygenMusic"
 
 
@@ -2465,6 +2465,57 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
         return _DOT_CURSORS[key]
     pm, hs = render_m3_cursor_pixmap(kind, hover_q, press_q, speed_q, angle_q)
     cur = QCursor(pm, int(hs.x()), int(hs.y()))
+    _DOT_CURSORS[key] = cur
+    return cur
+
+
+def dot_cursor_morph(from_state: str, to_state: str, step_q: int, angle_q: int = 0, steps: int = 5) -> QCursor:
+    """Cached hardware-composited crossfade morph cursor frame (used on Wayland for silky zero-lag transforms)."""
+    step_q = max(0, min(steps, int(step_q)))
+    if from_state == to_state or step_q >= steps:
+        hq = 4 if to_state == "hover" else 0
+        return dot_cursor(to_state, hover_q=hq, press_q=0, angle_q=angle_q)
+    if step_q <= 0:
+        hq = 4 if from_state == "hover" else 0
+        return dot_cursor(from_state, hover_q=hq, press_q=0, angle_q=angle_q)
+    dark = bool(SETTINGS.get("dark", True))
+    ang_q = int(angle_q) % 24 if (to_state == "sync" or from_state == "sync") else 0
+    key = ("morph", str(from_state), str(to_state), step_q, ang_q, dark, int(ACCENT.rgb()))
+    if key in _DOT_CURSORS:
+        return _DOT_CURSORS[key]
+    t = step_q / float(steps)
+    e = 1.0 - (1.0 - t) ** 4
+    pm0, hs0 = render_m3_cursor_pixmap(from_state, hover_q=(4 if from_state == "hover" else 0), press_q=0, angle_q=ang_q)
+    pm1, hs1 = render_m3_cursor_pixmap(to_state, hover_q=(4 if to_state == "hover" else 0), press_q=0, angle_q=ang_q)
+    dpr = 2.0
+    logical = 48
+    pm = QPixmap(int(logical * dpr), int(logical * dpr))
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    cx = logical * 0.5
+    cy = logical * 0.5
+    for sub_pm, sub_hs, alpha, sc in (
+        (pm0, hs0, (1.0 - e) ** 1.15, 1.0 - 0.22 * e),
+        (pm1, hs1, e, 0.78 + 0.22 * e),
+    ):
+        if alpha <= 0.02:
+            continue
+        p.save()
+        p.setOpacity(max(0.0, min(1.0, alpha)))
+        p.translate(cx, cy)
+        p.scale(sc, sc)
+        p.translate(-sub_hs.x(), -sub_hs.y())
+        p.drawPixmap(QPointF(0.0, 0.0), sub_pm)
+        p.restore()
+    p.end()
+    hx = hs0.x() + (hs1.x() - hs0.x()) * e
+    hy = hs0.y() + (hs1.y() - hs0.y()) * e
+    cur = QCursor(pm, int(round(hx)), int(round(hy)))
+    if len(_DOT_CURSORS) >= 320:
+        _DOT_CURSORS.clear()
     _DOT_CURSORS[key] = cur
     return cur
 
@@ -5295,68 +5346,108 @@ class PureVisualizerStage(QWidget):
             p_arr = np.convolve(np.pad(p_arr, 1, mode='edge'), k_sm, mode='valid')
 
         if style in ("wave", "aurora"):
-            # Full-stage, non-mirrored organic atmospheric mist clouds matching recording_2026-12-19_18.00.23.mp4.
-            # Keeps full original stage size (0..w, 0..h) with zero half-mirroring/duplication,
-            # zero stick bars, zero white dots, zero sharp ridge contours, locked strictly to the song palette.
+            # Unmistakably visible, full-width NON-MIRRORED feathered atmospheric mist waves
+            # (left -> right real spectrum, zero stick bars, zero white dots, zero hard outlines, zero half-mirroring).
             wf, hf = float(w), float(h)
             dim = max(wf, hf)
-            raw_h = np.clip(self.current_heights * max(0.70, float(self.viz_gain) * 0.48 + 0.34), 0.0, 1.15)
+            raw_h = np.clip(self.current_heights * max(0.88, float(self.viz_gain) * 0.56 + 0.42), 0.0, 1.25)
             nb = max(1, len(raw_h))
-            # Distinct non-mirrored frequency bands across the real spectrum (left -> right, never duplicated in half)
-            s_sub = float(np.mean(raw_h[:max(1, nb // 6)]))
-            s_bass = float(np.mean(raw_h[max(1, nb // 6):max(2, nb // 3)]))
-            s_lowm = float(np.mean(raw_h[max(2, nb // 3):max(3, nb // 2)]))
-            s_mid = float(np.mean(raw_h[max(3, nb // 2):max(4, (nb * 3) // 4)]))
-            s_high = float(np.mean(raw_h[max(4, (nb * 3) // 4):]))
-            e_all = float(min(1.0, self._e_energy * 1.15 + self._beat_pulse * 0.22))
-            p_drive = (0.34 + 0.66 * e_all) if self.playing else 0.24
+            n_w = 48
+            u_w = np.linspace(0.0, 1.0, n_w, dtype=np.float32)
+            xp_full = np.linspace(0.0, 1.0, nb, dtype=np.float32)
+            # True asymmetric left->right spectrum (NEVER abs(2*u - 1) half-duplicated!)
+            h_lin = np.interp(u_w, xp_full, raw_h).astype(np.float32)
+            for _ in range(5):
+                hl = np.empty_like(h_lin); hl[0] = h_lin[0]; hl[1:] = h_lin[:-1]
+                hr = np.empty_like(h_lin); hr[-1] = h_lin[-1]; hr[:-1] = h_lin[1:]
+                h_lin = 0.25 * hl + 0.50 * h_lin + 0.25 * hr
+
+            s_bass = float(np.mean(raw_h[:max(1, nb // 3)]))
+            s_mid = float(np.mean(raw_h[max(1, nb // 3):max(2, (nb * 2) // 3)]))
+            s_high = float(np.mean(raw_h[max(2, (nb * 2) // 3):]))
+            e_all = float(min(1.0, self._e_energy * 1.25 + self._beat_pulse * 0.28))
+            p_drive = (0.36 + 0.64 * e_all) if self.playing else 0.14
+            edge_env = (0.28 + 0.72 * (np.sin(u_w * math.pi) ** 0.42)).astype(np.float32)
 
             tok_m = m3_tokens(dark_mode)
             base_col = tok_m["primary"] if (SETTINGS.get("dynamic_color", True) and self.tint is not None) else (self._bg_tint if self._bg_tint is not None else self._active_tint())
-            # Keep exact locked hue; deepen luminance slightly so atmospheric mist stays rich behind crisp lyrics
             mh_col = QColor(base_col)
             ch_h, ch_s, ch_v, _ = mh_col.getHsvF()
             if dark_mode and ch_h >= 0.0 and ch_s >= 0.14:
-                mist_deep = QColor.fromHsvF(ch_h, min(0.84, max(0.42, ch_s * 0.92)), min(0.72, max(0.38, ch_v * 0.68)))
-                mist_soft = QColor.fromHsvF(ch_h, min(0.68, max(0.28, ch_s * 0.72)), min(0.82, max(0.46, ch_v * 0.80)))
+                mist_deep = QColor.fromHsvF(ch_h, min(0.88, max(0.48, ch_s * 0.96)), min(0.76, max(0.46, ch_v * 0.76)))
+                mist_hi = QColor.fromHsvF(ch_h, min(0.78, max(0.38, ch_s * 0.84)), min(0.92, max(0.58, ch_v * 0.94)))
             else:
                 mist_deep = QColor(mh_col)
-                mist_soft = QColor(mh_col)
+                mist_hi = QColor(mh_col)
 
             ph = float(self.spatial_phase)
-            # 5 full-size asymmetric drifting radial mist plumes across the entire stage (native resolution, zero blur lag, zero seam)
-            plumes = (
-                # (cx_frac, cy_frac, rad_frac, col, base_a, energy_val, drift_x, drift_y, speed, phase_off)
-                (0.20, 0.40, 0.56, mist_deep, 68 if dark_mode else 36, s_sub * 0.6 + e_all * 0.4,  0.040, 0.045, 0.34, 0.00),
-                (0.72, 0.78, 0.54, mist_deep, 88 if dark_mode else 44, s_bass * 0.7 + e_all * 0.3, 0.065, 0.055, 0.44, 1.40),
-                (0.80, 0.22, 0.46, mist_soft, 56 if dark_mode else 30, s_high * 0.7 + s_mid * 0.3, 0.058, 0.050, 0.38, 2.75),
-                (0.56, 0.46, 0.42, mist_deep, 54 if dark_mode else 28, s_mid * 0.65 + s_lowm * 0.35, 0.055, 0.058, 0.48, 4.10),
-                (0.90, 0.58, 0.40, mist_soft, 62 if dark_mode else 32, s_lowm * 0.6 + s_bass * 0.4, 0.045, 0.052, 0.40, 5.20),
-            )
             painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.setPen(Qt.PenStyle.NoPen)
-            for cx_f, cy_f, rad_f, pcol, ba, ev, dx, dy, spd, poff in plumes:
-                cx_p = (cx_f + dx * math.sin(ph * spd + poff)) * wf
-                cy_p = (cy_f + dy * math.cos(ph * spd * 0.85 + poff * 1.3)) * hf
-                r_p = dim * rad_f * (0.88 + 0.20 * (ev if self.playing else 0.0))
-                alpha_p = int(max(0, min(255, ba * (0.55 + 0.85 * ev if self.playing else 0.40) * (0.65 + 0.35 * p_drive))))
+
+            # 1) Subtle asymmetric ambient upper glow clouds (keeps dark shadow pockets for contrast!)
+            for cx_f, cy_f, rad_f, ev, base_a, poff in (
+                (0.20, 0.38, 0.42, s_bass, 44 if dark_mode else 24, 0.0),
+                (0.82, 0.24, 0.38, s_high * 0.6 + s_mid * 0.4, 38 if dark_mode else 20, 2.3),
+            ):
+                cx_p = (cx_f + 0.03 * math.sin(ph * 0.32 + poff)) * wf
+                cy_p = (cy_f + 0.03 * math.cos(ph * 0.28 + poff)) * hf
+                r_p = dim * rad_f * (0.90 + 0.16 * (ev if self.playing else 0.0))
+                ap = int(base_a * (0.55 + 0.65 * ev if self.playing else 0.42))
                 rg = QRadialGradient(QPointF(cx_p, cy_p), r_p)
-                c_in = QColor(pcol); c_in.setAlpha(alpha_p)
-                c_mid = QColor(pcol); c_mid.setAlpha(int(alpha_p * 0.42))
-                c_out = QColor(pcol); c_out.setAlpha(0)
-                rg.setColorAt(0.0, c_in)
-                rg.setColorAt(0.46, c_mid)
-                rg.setColorAt(1.0, c_out)
+                rg.setColorAt(0.0, QColor(mist_hi.red(), mist_hi.green(), mist_hi.blue(), ap))
+                rg.setColorAt(0.55, QColor(mist_deep.red(), mist_deep.green(), mist_deep.blue(), int(ap * 0.35)))
+                rg.setColorAt(1.0, QColor(mist_deep.red(), mist_deep.green(), mist_deep.blue(), 0))
                 painter.setBrush(QBrush(rg))
                 painter.drawRect(QRectF(0.0, 0.0, wf, hf))
 
-            # Seamless full-width bottom atmospheric rise (no polygon seam, no mirroring)
-            floor_g = QLinearGradient(0.0, hf * 0.48, 0.0, hf)
-            fa = int((42 if dark_mode else 24) * (0.42 + 0.58 * p_drive) * (0.65 + 0.35 * float(np.mean(raw_h))))
-            floor_g.setColorAt(0.0, QColor(mist_deep.red(), mist_deep.green(), mist_deep.blue(), 0))
-            floor_g.setColorAt(1.0, QColor(mist_deep.red(), mist_deep.green(), mist_deep.blue(), fa))
-            painter.setBrush(QBrush(floor_g))
-            painter.drawRect(QRectF(0.0, hf * 0.48, wf, hf * 0.52))
+            # 2) 3 unmistakable, richly layered feathered non-mirrored silk wave silhouettes (full width 0..w!)
+            # Each layer renders 3 soft feathered vertical passes (outer halo, mid mist, core body) -> zero sharp line seam, zero bars, zero dots.
+            wave_specs = (
+                # (max_h_frac, freq_k, spd_k, ph_off, shift_idx, peak_a_dark, peak_a_light, col_use, idle_h)
+                (0.42, 2.3, -0.45, 0.0,  0,  96,  62, mist_deep, 0.065),
+                (0.32, 3.1,  0.58, 1.9,  7, 134,  86, mist_hi,   0.048),
+                (0.22, 2.6, -0.68, 3.7, 15, 162, 106, mist_hi,   0.034),
+            )
+            for max_hf, freq_k, spd_k, ph_off, sh_i, pa_d, pa_l, wcol, idle_h in wave_specs:
+                # Non-mirrored circular offset keeps all 3 layers organically distinct using full spectrum
+                h_src = np.roll(h_lin, sh_i)
+                if self.playing:
+                    sway = 0.68 + 0.32 * np.sin(u_w * math.pi * freq_k + ph * spd_k + ph_off)
+                    swell = (0.14 * p_drive + 0.86 * h_src) * max_hf * sway * edge_env
+                else:
+                    sway = 0.62 + 0.38 * np.sin(u_w * math.pi * freq_k + ph * 0.22 + ph_off)
+                    swell = idle_h * sway * edge_env
+
+                base_pts = [
+                    QPointF(float(u_w[ki]) * wf, hf - min(hf * 0.46, max(6.0, float(swell[ki]) * hf)))
+                    for ki in range(n_w)
+                ]
+                pa_base = pa_d if dark_mode else pa_l
+                min_y = min(pt.y() for pt in base_pts)
+                # 3 soft feather passes create lush silk mist edge with ZERO crisp polygon seam
+                for dy_feath, a_mult in ((-22.0, 0.24), (-10.0, 0.42), (0.0, 0.88)):
+                    fp = QPainterPath()
+                    fp.moveTo(0.0, hf)
+                    fp.lineTo(base_pts[0].x(), base_pts[0].y() + dy_feath)
+                    for k in range(1, n_w):
+                        p0 = base_pts[k - 1]
+                        p1 = base_pts[k]
+                        mid_x = (p0.x() + p1.x()) * 0.5
+                        mid_y = (p0.y() + p1.y()) * 0.5 + dy_feath
+                        fp.quadTo(p0.x(), p0.y() + dy_feath, mid_x, mid_y)
+                    fp.lineTo(base_pts[-1].x(), base_pts[-1].y() + dy_feath)
+                    fp.lineTo(wf, hf)
+                    fp.closeSubpath()
+                    a_top = int(pa_base * a_mult * (0.78 + 0.22 * p_drive if self.playing else 0.55))
+                    lg = QLinearGradient(0.0, max(0.0, min_y + dy_feath), 0.0, hf)
+                    lg.setColorAt(0.0, QColor(wcol.red(), wcol.green(), wcol.blue(), 0))
+                    lg.setColorAt(0.26, QColor(wcol.red(), wcol.green(), wcol.blue(), a_top))
+                    lg.setColorAt(0.72, QColor(mist_deep.red(), mist_deep.green(), mist_deep.blue(), int(a_top * 0.58)))
+                    lg.setColorAt(1.0, QColor(mist_deep.red(), mist_deep.green(), mist_deep.blue(), int(a_top * 0.24)))
+                    painter.setBrush(QBrush(lg))
+                    painter.drawPath(fp)
+
             painter.restore()
             return
 
@@ -20595,12 +20686,20 @@ class OxygenMusic(QMainWindow):
         self._dot_last_pos = None
         self._dot_last_btn = None
         self._dot_last_goal = 0.0
+        plat = QApplication.platformName().lower() if QApplication.instance() is not None else ""
+        self._is_wayland = plat.startswith("wayland")
+        self._dot_morph_from = "normal"
+        self._dot_morph_to = "normal"
+        self._dot_morph_step = 5
+        self._dot_morph_timer = QTimer(self)
+        self._dot_morph_timer.setInterval(16)
+        self._dot_morph_timer.timeout.connect(self._tick_wayland_cursor_morph)
         self.cursor_overlay = M3CursorOverlay(self)
         # Pre-warm base cursor pixmaps so first hover/scrub/drag/scrollbar transform never stutters
         for _k, _hq in (("normal", 0), ("hover", 4), ("scrub", 0), ("drag", 0),
                         ("text", 0), ("scrollbar_v", 0), ("scrollbar_h", 0)):
             try:
-                render_m3_cursor_pixmap(_k, hover_q=_hq, press_q=0, angle_q=0)
+                dot_cursor(_k, hover_q=_hq, press_q=0, angle_q=0)
             except Exception:
                 pass
         app = QApplication.instance()
@@ -20611,39 +20710,75 @@ class OxygenMusic(QMainWindow):
         self.dot_timer.start(33)
         self.update_dot_cursor(force=True)
 
+    def _apply_native_cursor_morph(self, disp_kind: str, ang_q: int = 0, force: bool = False):
+        if disp_kind != self._dot_morph_to or force:
+            if disp_kind != self._dot_morph_to:
+                self._dot_morph_from = self._dot_morph_to
+                self._dot_morph_to = disp_kind
+                self._dot_morph_step = 1
+            else:
+                self._dot_morph_step = 5
+            cur = dot_cursor_morph(self._dot_morph_from, self._dot_morph_to, self._dot_morph_step, angle_q=ang_q)
+            if self._dot_active:
+                QApplication.changeOverrideCursor(cur)
+            else:
+                QApplication.setOverrideCursor(cur)
+                self._dot_active = True
+            self._dot_blank = False
+            self._dot_key = ("wl", self._dot_morph_from, self._dot_morph_to, self._dot_morph_step, ang_q)
+            if self._dot_morph_step < 5 and not self._dot_morph_timer.isActive():
+                self._dot_morph_timer.start()
+
+    def _tick_wayland_cursor_morph(self):
+        if not SETTINGS.get("dot_cursor", True):
+            self._dot_morph_timer.stop()
+            return
+        ang_q = int((time.monotonic() * 26.0) % 24) if self._dot_morph_to == "sync" else 0
+        if self._dot_morph_step < 5:
+            self._dot_morph_step += 1
+        cur = dot_cursor_morph(self._dot_morph_from, self._dot_morph_to, self._dot_morph_step, angle_q=ang_q)
+        if self._dot_active:
+            QApplication.changeOverrideCursor(cur)
+        else:
+            QApplication.setOverrideCursor(cur)
+            self._dot_active = True
+        self._dot_key = ("wl", self._dot_morph_from, self._dot_morph_to, self._dot_morph_step, ang_q)
+        if self._dot_morph_step >= 5 and self._dot_morph_to != "sync":
+            self._dot_morph_timer.stop()
+
     def eventFilter(self, obj, event):
         try:
             et = event.type()
             if et in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
                       QEvent.Type.Wheel, QEvent.Type.HoverMove, QEvent.Type.Enter):
                 if SETTINGS.get("dot_cursor", True) and hasattr(self, "cursor_overlay") and isinstance(obj, QWidget):
-                    gpos = event.globalPosition().toPoint() if hasattr(event, "globalPosition") else QCursor.pos()
                     pressed = bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
-                    extra, hover_goal = self._detect_cursor_intent(obj, pressed, gpos)
+                    # On Wayland, event.position() + obj.mapTo(...) is always exact; QCursor.pos()/globalPosition() is unreliable!
+                    ev_pos = event.position().toPoint() if hasattr(event, "position") else obj.rect().center()
+                    local_pt = obj.mapTo(self, ev_pos) if obj.window() is self else ev_pos
+                    gpos = obj.mapToGlobal(ev_pos)
+                    extra, hover_goal = self._detect_cursor_intent(obj, pressed, ev_pos)
                     self._dot_last_pos = gpos
                     self._dot_last_btn = pressed
                     self._dot_last_extra = extra
                     self._dot_last_goal = hover_goal
                     disp_kind = extra if extra != "normal" else ("hover" if hover_goal > 0.5 else "normal")
-                    lpos = QPointF(self.mapFromGlobal(gpos))
-                    win_ok = (
-                        os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+                    ang_q = int((time.monotonic() * 26.0) % 24) if disp_kind == "sync" else 0
+                    # Use native hardware cursor morph on Wayland and inside modal/popup dialogs; floating overlay on X11 main window
+                    use_overlay = (
+                        not getattr(self, "_is_wayland", False)
+                        and os.environ.get("QT_QPA_PLATFORM") != "offscreen"
                         and self.isVisible()
-                        and self.rect().contains(lpos.toPoint())
+                        and self.rect().contains(local_pt)
                         and QApplication.activePopupWidget() is None
                         and QApplication.activeModalWidget() is None
                         and obj.window() is self
                     )
-                    if win_ok:
+                    if use_overlay:
                         if not self.cursor_overlay.isVisible():
                             self.cursor_overlay.show()
-                            self.cursor_overlay.raise_()
-                        self.cursor_overlay.set_pointer_state(
-                            disp_kind,
-                            pressed=pressed,
-                            local_pos=lpos,
-                            ang_q=self.cursor_overlay._ang_q,
-                        )
+                        self.cursor_overlay.raise_()
+                        self.cursor_overlay.set_pointer_state(disp_kind, pressed=pressed, local_pos=QPointF(local_pt), ang_q=ang_q)
                         if not self._dot_blank or not self._dot_active:
                             blank = QCursor(Qt.CursorShape.BlankCursor)
                             if self._dot_active:
@@ -20653,13 +20788,19 @@ class OxygenMusic(QMainWindow):
                                 self._dot_active = True
                             self._dot_blank = True
                         self._dot_key = ("overlay", disp_kind)
+                    else:
+                        if self.cursor_overlay.isVisible():
+                            self.cursor_overlay.hide()
+                        self._apply_native_cursor_morph(disp_kind, ang_q=ang_q)
             elif et in (QEvent.Type.Leave, QEvent.Type.WindowDeactivate) and obj is self:
                 if hasattr(self, "cursor_overlay") and self.cursor_overlay.isVisible():
                     self.cursor_overlay.hide()
-                    if self._dot_blank and self._dot_active:
-                        QApplication.restoreOverrideCursor()
-                        self._dot_active = False
-                        self._dot_blank = False
+                if self._dot_morph_timer.isActive():
+                    self._dot_morph_timer.stop()
+                if self._dot_active:
+                    QApplication.restoreOverrideCursor()
+                    self._dot_active = False
+                    self._dot_blank = False
         except RuntimeError:
             pass
         return super().eventFilter(obj, event)
@@ -20732,7 +20873,9 @@ class OxygenMusic(QMainWindow):
                     break
                 if isinstance(cur, QAbstractItemView) and gpos is not None:
                     try:
-                        vp_pt = cur.viewport().mapFromGlobal(gpos)
+                        # `gpos` may be widget-local (Wayland safe) when w is viewport/child, or global fallback
+                        vp = cur.viewport()
+                        vp_pt = gpos if (w is vp) else (vp.mapFrom(w, gpos) if (w is not None and w.window() is cur.window()) else vp.mapFromGlobal(gpos))
                         if cur.indexAt(vp_pt).isValid():
                             found_hover = True
                             break
@@ -20749,16 +20892,26 @@ class OxygenMusic(QMainWindow):
         return "normal", 0.0
 
     def update_dot_cursor(self, force=False):
-        cur_pos = QCursor.pos()
         if not SETTINGS.get("dot_cursor", True):
             if hasattr(self, "cursor_overlay"):
                 self.cursor_overlay.hide()
+            if hasattr(self, "_dot_morph_timer") and self._dot_morph_timer.isActive():
+                self._dot_morph_timer.stop()
             if self._dot_active:
                 QApplication.restoreOverrideCursor()
                 self._dot_active = False
                 self._dot_blank = False
                 self._dot_kind = self._dot_key = None
             return
+        # On Wayland, QCursor.pos() returns (0,0) and breaks cursor state; eventFilter + _tick_wayland_cursor_morph drive everything!
+        if getattr(self, "_is_wayland", False):
+            if force:
+                disp = self._dot_last_extra if self._dot_last_extra != "normal" else ("hover" if self._dot_last_goal > 0.5 else "normal")
+                self._apply_native_cursor_morph(disp, ang_q=0, force=True)
+            elif getattr(self, "_dot_morph_to", "normal") == "sync" and not self._dot_morph_timer.isActive():
+                self._dot_morph_timer.start()
+            return
+        cur_pos = QCursor.pos()
         pressed = bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
         prev_pos = self._dot_last_pos
         moved = (cur_pos != prev_pos) or (pressed != self._dot_last_btn)
@@ -20780,7 +20933,8 @@ class OxygenMusic(QMainWindow):
         if moved or force or was_sync or (use_overlay != self._dot_blank):
             self._dot_last_pos = cur_pos
             self._dot_last_btn = pressed
-            extra, hover_goal = self._detect_cursor_intent(w, pressed, cur_pos)
+            local_for_w = w.mapFromGlobal(cur_pos) if w is not None else cur_pos
+            extra, hover_goal = self._detect_cursor_intent(w, pressed, local_for_w)
             self._dot_last_extra = extra
             self._dot_last_goal = hover_goal
         else:
