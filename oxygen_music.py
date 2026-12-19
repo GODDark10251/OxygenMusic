@@ -144,7 +144,7 @@ UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "3.0.17"
+APP_VERSION = "3.0.18"
 GITHUB_REPO = "GODDark10251/OxygenMusic"
 
 
@@ -1618,7 +1618,6 @@ class LiquidGlassCapsuleFrame(QFrame):
         self.radius = float(radius)
         self.veil = float(veil)
         self.setMouseTracking(True)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -2469,7 +2468,7 @@ def dot_cursor(kind: str = "normal", hover_q: int = 0, press_q: int = 0, speed_q
     return cur
 
 
-def dot_cursor_morph(from_state: str, to_state: str, step_q: int, angle_q: int = 0, steps: int = 5) -> QCursor:
+def dot_cursor_morph(from_state: str, to_state: str, step_q: int, angle_q: int = 0, steps: int = 8) -> QCursor:
     """Cached hardware-composited crossfade morph cursor frame with locked hotspot alignment."""
     step_q = max(0, min(steps, int(step_q)))
     if from_state == to_state or step_q >= steps:
@@ -2513,22 +2512,20 @@ def dot_cursor_morph(from_state: str, to_state: str, step_q: int, angle_q: int =
         p.restore()
     p.end()
     cur = QCursor(pm, int(round(cx)), int(round(cy)))
-    if len(_DOT_CURSORS) >= 320:
+    if len(_DOT_CURSORS) >= 640:
         _DOT_CURSORS.clear()
     _DOT_CURSORS[key] = cur
     return cur
 
 
 class M3CursorOverlay(QWidget):
-    """Floating hardware-composited Material 3 Pixel cursor overlay with smooth 200ms spring morph transitions."""
+    """Preview card widget for Material 3 Pixel cursor system specimens in Customize dialog."""
     LOGICAL_W = 80
     HALF = 40.0
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setFixedSize(self.LOGICAL_W, self.LOGICAL_W)
         self._state = "normal"
@@ -4952,6 +4949,8 @@ class PureVisualizerStage(QWidget):
         self.bg_dim = 62
         self.show_cover = True
         self.playing = False
+        self._play_blend = 0.0
+        self._on_resize = None
         self._last_tick = time.monotonic()
 
         # music-sync color & beat telemetry
@@ -5113,6 +5112,12 @@ class PureVisualizerStage(QWidget):
             wave = (0.14 + 0.12 * np.sin(x - ph) + 0.08 * np.cos(x * 1.7 + ph * 1.3)) * pulse_env + bass_env
             self.target_heights = np.clip(wave, 0.06, 0.48).astype(np.float32)
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        cb = getattr(self, "_on_resize", None)
+        if callable(cb):
+            cb()
+
     def physics_tick(self):
         if not self.isVisible():
             self.anim_timer.stop()
@@ -5120,6 +5125,11 @@ class PureVisualizerStage(QWidget):
         now = time.monotonic()
         dt = max(0.001, min(0.05, now - self._last_tick))
         self._last_tick = now
+        pb_goal = 1.0 if self.playing else 0.0
+        if abs(pb_goal - self._play_blend) > 0.003:
+            self._play_blend += (pb_goal - self._play_blend) * (1.0 - math.exp(-dt * 7.5))
+        else:
+            self._play_blend = pb_goal
         if self.playing:
             self.spatial_phase += dt * (0.28 + 1.85 * self._e_energy + 2.60 * self._beat_pulse)
         else:
@@ -5240,7 +5250,7 @@ class PureVisualizerStage(QWidget):
                 except Exception:
                     pass
         if (not self.playing and not bg_settling and self.cover_in >= 1.0
-                and self._beat_pulse < 1e-3
+                and self._beat_pulse < 1e-3 and self._play_blend <= 0.004
                 and float(self.current_heights.max()) == 0.0
                 and float(self.peak_heights.max()) == 0.0):
             self.anim_timer.stop()
@@ -5373,7 +5383,8 @@ class PureVisualizerStage(QWidget):
             s_mid = float(np.mean(raw_h[max(1, nb // 3):max(2, (nb * 2) // 3)]))
             s_high = float(np.mean(raw_h[max(2, (nb * 2) // 3):]))
             e_all = float(min(1.0, self._e_energy * 1.45 + self._beat_pulse * 0.35))
-            p_drive = (0.45 + 0.55 * e_all) if self.playing else 0.22
+            play_b = max(0.0, min(1.0, float(getattr(self, "_play_blend", 1.0 if self.playing else 0.0))))
+            p_drive = 0.22 + play_b * (0.23 + 0.55 * e_all)
 
             tok_m = m3_tokens(dark_mode)
             base_col = tok_m["primary"] if (SETTINGS.get("dynamic_color", True) and self.tint is not None) else (self._bg_tint if self._bg_tint is not None else self._active_tint())
@@ -5399,8 +5410,8 @@ class PureVisualizerStage(QWidget):
             ):
                 cx_p = (cx_f + 0.03 * math.sin(ph * 0.34 + poff)) * wf
                 cy_p = (cy_f + 0.03 * math.cos(ph * 0.28 + poff)) * hf
-                r_p = dim * rad_f * (0.90 + 0.16 * (ev if self.playing else 0.0))
-                ap = int(base_a * (0.58 + 0.68 * ev if self.playing else 0.42))
+                r_p = dim * rad_f * (0.90 + 0.16 * ev * play_b)
+                ap = int(base_a * (0.42 + play_b * (0.16 + 0.68 * ev)))
                 rg = QRadialGradient(QPointF(cx_p, cy_p), r_p)
                 rg.setColorAt(0.0, QColor(mist_hi.red(), mist_hi.green(), mist_hi.blue(), ap))
                 rg.setColorAt(0.55, QColor(mist_deep.red(), mist_deep.green(), mist_deep.blue(), int(ap * 0.36)))
@@ -5426,12 +5437,11 @@ class PureVisualizerStage(QWidget):
             hr, hg, hb = mist_hi.red() / 255.0, mist_hi.green() / 255.0, mist_hi.blue() / 255.0
 
             for h_src, max_r, fl_r, freq_k, spd_k, ph_off, feath_v, weight, is_hi, idle_r in wave_specs:
-                if self.playing:
-                    sway = 0.72 + 0.28 * np.sin(u_w * math.pi * freq_k + ph * spd_k + ph_off)
-                    swell = np.clip((fl_r * p_drive + (max_r - fl_r) * h_src) * sway, 0.04, 0.88)
-                else:
-                    sway = 0.68 + 0.32 * np.sin(u_w * math.pi * freq_k + ph * 0.20 + ph_off)
-                    swell = np.clip(idle_r * sway, 0.04, 0.45)
+                sway_act = 0.72 + 0.28 * np.sin(u_w * math.pi * freq_k + ph * spd_k + ph_off)
+                swell_act = np.clip((fl_r * p_drive + (max_r - fl_r) * h_src) * sway_act, 0.04, 0.88)
+                sway_idle = 0.68 + 0.32 * np.sin(u_w * math.pi * freq_k + ph * 0.20 + ph_off)
+                swell_idle = np.clip(idle_r * sway_idle, 0.04, 0.45)
+                swell = swell_idle + (swell_act - swell_idle) * play_b
 
                 crest_y = (1.0 - swell)[None, :]
                 sd = v_y - crest_y
@@ -7321,7 +7331,6 @@ class SettingsGlassCard(QFrame):
     """Curved translucent iOS 27 Liquid Glass group card with structured setting rows."""
     def __init__(self, title: str = "", parent=None):
         super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self._title = title
         self._rows = 0
         self._vbox = QVBoxLayout(self)
@@ -7829,7 +7838,6 @@ class AuthDialog(LiquidGlassDialog):
         scroll.setStyleSheet(scroll_area_qss())
         scroll.viewport().setStyleSheet("background: transparent;")
         form_wrap = QWidget()
-        form_wrap.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         fw_lay = QVBoxLayout(form_wrap)
         fw_lay.setContentsMargins(0, 0, 2, 0)
         fw_lay.setSpacing(10)
@@ -8174,7 +8182,6 @@ class CustomizeDialog(LiquidGlassDialog):
         dv.addLayout(hdr)
 
         self.stack = QStackedWidget()
-        self.stack.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self._section_index = {}
         builders = {
             "account": self._tab_account,
@@ -8208,7 +8215,6 @@ class CustomizeDialog(LiquidGlassDialog):
     # ---------- Helpers & Re-theming ----------
     def _scroll_page(self):
         page = QWidget()
-        page.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         v = QVBoxLayout(page)
         v.setContentsMargins(2, 2, 8, 8)
         v.setSpacing(12)
@@ -10338,7 +10344,7 @@ class QueueButton(QAbstractButton):
         painter.drawPath(tri)
 
 class FadeStack(QStackedWidget):
-    """Page stack with silky iOS-style slide + fade glass transitions."""
+    """Page stack with clean hardware-safe slide transitions (zero QGraphicsOpacityEffect tearing)."""
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self._anim_grp = None
@@ -10347,7 +10353,8 @@ class FadeStack(QStackedWidget):
     def _finish_anim(self):
         if self._anim_w is not None:
             try:
-                self._anim_w.setGraphicsEffect(None)
+                if self._anim_w.graphicsEffect() is not None:
+                    self._anim_w.setGraphicsEffect(None)
                 self._anim_w.move(0, 0)
             except RuntimeError:
                 pass
@@ -10362,42 +10369,31 @@ class FadeStack(QStackedWidget):
     def _slide_fade_in(self, direction: int = 1):
         self._finish_anim()
         w = self.currentWidget()
-        if w is None or SETTINGS.get("glass_fx", "full") == "off":
+        if w is None or SETTINGS.get("glass_fx", "full") == "off" or GLASS_LOW_DETAIL[0]:
+            if w is not None:
+                w.move(0, 0)
+                w.update()
             return
-        eff = QGraphicsOpacityEffect(w)
-        eff.setOpacity(0.0)
-        w.setGraphicsEffect(eff)
-
-        from PyQt6.QtCore import QParallelAnimationGroup
-        grp = QParallelAnimationGroup(self)
-        fade = QPropertyAnimation(eff, b"opacity", grp)
-        fade.setDuration(300)
-        fade.setStartValue(0.0)
-        fade.setEndValue(1.0)
-        fade.setEasingCurve(QEasingCurve.Type.OutQuart)
-        grp.addAnimation(fade)
-
-        slide = QPropertyAnimation(w, b"pos", grp)
-        slide.setDuration(320)
-        dx = 26 * (1 if direction >= 0 else -1)
+        slide = QPropertyAnimation(w, b"pos", self)
+        slide.setDuration(200)
+        dx = 16 * (1 if direction >= 0 else -1)
         slide.setStartValue(QPoint(dx, 0))
         slide.setEndValue(QPoint(0, 0))
-        slide.setEasingCurve(QEasingCurve.Type.OutQuart)
-        grp.addAnimation(slide)
+        slide.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         def done(w=w):
             try:
-                w.setGraphicsEffect(None)
                 w.move(0, 0)
+                w.update()
             except RuntimeError:
                 pass
             if self._anim_w is w:
                 self._anim_w = None
                 self._anim_grp = None
 
-        grp.finished.connect(done)
-        self._anim_grp, self._anim_w = grp, w
-        grp.start()
+        slide.finished.connect(done)
+        self._anim_grp, self._anim_w = slide, w
+        slide.start()
 
     def setCurrentIndex(self, i):
         old_i = self.currentIndex()
@@ -10481,7 +10477,6 @@ class HomeHeroCard(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.radius = 28.0
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -10533,7 +10528,6 @@ class LiquidGlassToolbar(QFrame):
         self.radius = float(radius)
         self._glass_cache = None
         self._glass_key = None
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
     def restyle(self):
         self._glass_key = None
@@ -11150,8 +11144,9 @@ class DreamResumeBanner(QFrame):
         self.tint = None
         self._req_token = 0
         self.setFixedHeight(172)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(26, 16, 26, 16)
@@ -15621,7 +15616,6 @@ class LyricsPanel(QWidget):
         self._last_tick = time.monotonic()
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.ArrowCursor)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._anim = QTimer(self)
         self._anim.timeout.connect(self._tick)
 
@@ -16141,7 +16135,6 @@ class NowPlayingPlayBar(QFrame):
         self.is_dark = is_dark
         self.radius = 24.0
         self._stage_ref = None
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
     def paintEvent(self, event):
         return
@@ -16156,7 +16149,6 @@ class NowPlayingGlassCard(QFrame):
         self.cover_blurred = QPixmap()
         self._palette = extract_cover_palette(None)
         self.radius = 30.0
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
     def set_tint(self, col):
         self.tint = QColor(col) if col is not None else None
@@ -16814,9 +16806,13 @@ class OxygenMusic(QMainWindow):
             lambda pt: self.show_stage_menu(self.stage.mapToGlobal(pt)))
         self.center_stack.addWidget(self.stage)
 
-        overlay_container = QWidget()
+        overlay_container = QWidget(self.stage)
         self._overlay_container = overlay_container
-        overlay_container.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        stage_lay = QVBoxLayout(self.stage)
+        stage_lay.setContentsMargins(0, 0, 0, 0)
+        stage_lay.setSpacing(0)
+        stage_lay.addWidget(overlay_container)
+        self.stage._on_resize = self._layout_overlay
 
         self.attached_search = AttachedSearchWidget(is_dark=self.is_dark_mode, parent=overlay_container)
         self.attached_search.search_input.returnPressed.connect(self.start_online_search)
@@ -16955,12 +16951,12 @@ class OxygenMusic(QMainWindow):
         npg_l.setSpacing(10)
         self.np_lbl_curr = QLabel("0:00")
         self.np_lbl_total = QLabel("0:00")
-        self.np_lbl_curr.setFixedWidth(40)
-        self.np_lbl_total.setFixedWidth(44)
+        self.np_lbl_curr.setFixedWidth(44)
+        self.np_lbl_total.setFixedWidth(48)
         self.np_lbl_curr.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.np_lbl_total.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        self.np_lbl_curr.setStyleSheet("color: rgba(220, 226, 240, 0.72); font-size: 8.6pt; font-weight: 800; background: transparent;")
-        self.np_lbl_total.setStyleSheet("color: rgba(220, 226, 240, 0.72); font-size: 8.6pt; font-weight: 800; background: transparent;")
+        self.np_lbl_curr.setStyleSheet("color: rgba(220, 226, 240, 0.72); font-size: 8.6pt; font-weight: 800; font-variant-numeric: tabular-nums; background: transparent;")
+        self.np_lbl_total.setStyleSheet("color: rgba(220, 226, 240, 0.72); font-size: 8.6pt; font-weight: 800; font-variant-numeric: tabular-nums; background: transparent;")
         self.np_slider_progress = WavyProgressBar(capsule=True)
         npg_l.addWidget(self.np_lbl_curr)
         npg_l.addWidget(self.np_slider_progress, 1)
@@ -17023,18 +17019,10 @@ class OxygenMusic(QMainWindow):
 
         self.attached_search.raise_()
 
-        overlay_container.setParent(self.center_stack)
-        overlay_container.setGeometry(self.center_stack.rect())
-        overlay_container.raise_()
         overlay_container.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         overlay_container.customContextMenuRequested.connect(
             lambda pt: self.show_stage_menu(overlay_container.mapToGlobal(pt)))
-
-        def on_stack_resize(ev):
-            overlay_container.resize(ev.size())
-            overlay_container.raise_()
-            self._layout_overlay()
-        self.center_stack.resizeEvent = on_stack_resize
+        QTimer.singleShot(0, self._layout_overlay)
 
         self.pages = FadeStack()
         self.pages.addWidget(self.center_stack)                       # now playing (visualizer)
@@ -17292,7 +17280,6 @@ class OxygenMusic(QMainWindow):
             self.set_display_title(self.current_title, self.current_sub)
         if search_vis:
             self.attached_search.raise_()
-        self._overlay_container.raise_()
 
     def _shortcut_search(self):
         cur = self.current_nav[0] if self.current_nav else "now"
@@ -20500,72 +20487,30 @@ class OxygenMusic(QMainWindow):
             self.np_cover_label.setPixmap(fit_pm)
 
     def _animate_now_entrance(self):
-        if not hasattr(self, "np_card") or SETTINGS.get("glass_fx", "full") == "off":
+        if not hasattr(self, "np_card") or SETTINGS.get("glass_fx", "full") == "off" or GLASS_LOW_DETAIL[0]:
             return
         try:
+            if self.np_card.graphicsEffect() is not None:
+                self.np_card.setGraphicsEffect(None)
             old_grp = getattr(self, "_np_enter_grp", None)
             if old_grp is not None:
                 old_grp.stop()
-            eff = QGraphicsOpacityEffect(self.np_card)
-            eff.setOpacity(0.18)
-            self.np_card.setGraphicsEffect(eff)
             end_pt = self.np_card.pos()
-            start_pt = QPoint(end_pt.x(), end_pt.y() + 18)
-
-            from PyQt6.QtCore import QParallelAnimationGroup
-            grp = QParallelAnimationGroup(self)
-            a_op = QPropertyAnimation(eff, b"opacity", grp)
-            a_op.setDuration(300)
-            a_op.setStartValue(0.18)
-            a_op.setEndValue(1.0)
-            a_op.setEasingCurve(QEasingCurve.Type.OutQuart)
-            a_mv = QPropertyAnimation(self.np_card, b"pos", grp)
-            a_mv.setDuration(320)
+            start_pt = QPoint(end_pt.x(), end_pt.y() + 12)
+            a_mv = QPropertyAnimation(self.np_card, b"pos", self)
+            a_mv.setDuration(240)
             a_mv.setStartValue(start_pt)
             a_mv.setEndValue(end_pt)
-            a_mv.setEasingCurve(QEasingCurve.Type.OutQuart)
-            grp.addAnimation(a_op)
-            grp.addAnimation(a_mv)
-
-            def done():
-                try:
-                    self.np_card.setGraphicsEffect(None)
-                except RuntimeError:
-                    pass
-            grp.finished.connect(done)
-            self._np_enter_grp = grp
-            grp.start()
+            a_mv.setEasingCurve(QEasingCurve.Type.OutCubic)
+            a_mv.finished.connect(lambda: self._layout_overlay())
+            self._np_enter_grp = a_mv
+            a_mv.start()
         except Exception:
             pass
 
     def _animate_cover_fade(self):
-        if not hasattr(self, "np_cover_label") or SETTINGS.get("glass_fx", "full") == "off":
-            return
-        if self.pages.currentIndex() != 0:
+        if hasattr(self, "np_cover_label") and self.np_cover_label.graphicsEffect() is not None:
             self.np_cover_label.setGraphicsEffect(None)
-            return
-        try:
-            old = getattr(self, "_cov_fade_anim", None)
-            if old is not None:
-                old.stop()
-            eff = QGraphicsOpacityEffect(self.np_cover_label)
-            eff.setOpacity(0.18)
-            self.np_cover_label.setGraphicsEffect(eff)
-            a_op = QPropertyAnimation(eff, b"opacity", self)
-            a_op.setDuration(280)
-            a_op.setStartValue(0.18)
-            a_op.setEndValue(1.0)
-            a_op.setEasingCurve(QEasingCurve.Type.OutCubic)
-            def done():
-                try:
-                    self.np_cover_label.setGraphicsEffect(None)
-                except RuntimeError:
-                    pass
-            a_op.finished.connect(done)
-            self._cov_fade_anim = a_op
-            a_op.start()
-        except Exception:
-            pass
 
     def _active_track_palette_key(self) -> str:
         cur_id = self.current_song_id() if hasattr(self, "current_song_id") else None
@@ -20741,11 +20686,13 @@ class OxygenMusic(QMainWindow):
         self._is_wayland = plat.startswith("wayland")
         self._dot_morph_from = "normal"
         self._dot_morph_to = "normal"
-        self._dot_morph_step = 5
+        self._dot_morph_steps = 8
+        self._dot_morph_step = 8
         self._dot_morph_timer = QTimer(self)
         self._dot_morph_timer.setInterval(16)
         self._dot_morph_timer.timeout.connect(self._tick_wayland_cursor_morph)
         self.cursor_overlay = M3CursorOverlay(self)
+        self.cursor_overlay.hide()
         # Pre-warm base cursor pixmaps so first hover/scrub/drag/scrollbar transform never stutters
         for _k, _hq in (("normal", 0), ("hover", 4), ("scrub", 0), ("drag", 0),
                         ("text", 0), ("scrollbar_v", 0), ("scrollbar_h", 0)):
@@ -20762,39 +20709,41 @@ class OxygenMusic(QMainWindow):
         self.update_dot_cursor(force=True)
 
     def _apply_native_cursor_morph(self, disp_kind: str, ang_q: int = 0, force: bool = False):
-        if disp_kind != self._dot_morph_to or force:
+        steps = int(getattr(self, "_dot_morph_steps", 8))
+        if disp_kind != self._dot_morph_to or force or not self._dot_active:
             if disp_kind != self._dot_morph_to:
                 self._dot_morph_from = self._dot_morph_to
                 self._dot_morph_to = disp_kind
                 self._dot_morph_step = 1
             else:
-                self._dot_morph_step = 5
-            cur = dot_cursor_morph(self._dot_morph_from, self._dot_morph_to, self._dot_morph_step, angle_q=ang_q)
+                self._dot_morph_step = steps
+            cur = dot_cursor_morph(self._dot_morph_from, self._dot_morph_to, self._dot_morph_step, angle_q=ang_q, steps=steps)
             if self._dot_active:
                 QApplication.changeOverrideCursor(cur)
             else:
                 QApplication.setOverrideCursor(cur)
                 self._dot_active = True
             self._dot_blank = False
-            self._dot_key = ("wl", self._dot_morph_from, self._dot_morph_to, self._dot_morph_step, ang_q)
-            if self._dot_morph_step < 5 and not self._dot_morph_timer.isActive():
+            self._dot_key = ("hw", self._dot_morph_from, self._dot_morph_to, self._dot_morph_step, ang_q)
+            if (self._dot_morph_step < steps or disp_kind == "sync") and not self._dot_morph_timer.isActive():
                 self._dot_morph_timer.start()
 
     def _tick_wayland_cursor_morph(self):
         if not SETTINGS.get("dot_cursor", True):
             self._dot_morph_timer.stop()
             return
+        steps = int(getattr(self, "_dot_morph_steps", 8))
         ang_q = int((time.monotonic() * 26.0) % 24) if self._dot_morph_to == "sync" else 0
-        if self._dot_morph_step < 5:
+        if self._dot_morph_step < steps:
             self._dot_morph_step += 1
-        cur = dot_cursor_morph(self._dot_morph_from, self._dot_morph_to, self._dot_morph_step, angle_q=ang_q)
+        cur = dot_cursor_morph(self._dot_morph_from, self._dot_morph_to, self._dot_morph_step, angle_q=ang_q, steps=steps)
         if self._dot_active:
             QApplication.changeOverrideCursor(cur)
         else:
             QApplication.setOverrideCursor(cur)
             self._dot_active = True
-        self._dot_key = ("wl", self._dot_morph_from, self._dot_morph_to, self._dot_morph_step, ang_q)
-        if self._dot_morph_step >= 5 and self._dot_morph_to != "sync":
+        self._dot_key = ("hw", self._dot_morph_from, self._dot_morph_to, self._dot_morph_step, ang_q)
+        if self._dot_morph_step >= steps and self._dot_morph_to != "sync":
             self._dot_morph_timer.stop()
 
     def eventFilter(self, obj, event):
@@ -20802,7 +20751,7 @@ class OxygenMusic(QMainWindow):
             et = event.type()
             if et in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
                       QEvent.Type.Wheel, QEvent.Type.HoverMove, QEvent.Type.HoverEnter, QEvent.Type.Enter):
-                if SETTINGS.get("dot_cursor", True) and hasattr(self, "cursor_overlay"):
+                if SETTINGS.get("dot_cursor", True):
                     is_win_handle = (obj is self.windowHandle())
                     is_child_widget = isinstance(obj, QWidget)
                     if not (is_win_handle or is_child_widget):
@@ -20816,7 +20765,6 @@ class OxygenMusic(QMainWindow):
                     elif obj.window() is self:
                         local_pt = obj.mapTo(self, ev_pos)
                         target_w = (obj if obj is not self else None) or self.childAt(local_pt) or self
-                        # Refine container hits (labels inside buttons/cards/scrollbars) via childAt
                         deep = self.childAt(local_pt)
                         if deep is not None:
                             target_w = deep
@@ -20831,39 +20779,10 @@ class OxygenMusic(QMainWindow):
                     self._dot_last_goal = hover_goal
                     disp_kind = extra if extra != "normal" else ("hover" if hover_goal > 0.5 else "normal")
                     ang_q = int((time.monotonic() * 26.0) % 24) if disp_kind == "sync" else 0
-                    # Use BlankCursor + GPU-smooth 60 Hz M3CursorOverlay inside main window on BOTH Wayland & X11
-                    # (local_pt from HoverMove/Enter works seamlessly on Hyprland Wayland without QCursor.pos()!).
-                    use_overlay = (
-                        os.environ.get("QT_QPA_PLATFORM") != "offscreen"
-                        and self.isVisible()
-                        and self.rect().contains(local_pt)
-                        and QApplication.activePopupWidget() is None
-                        and QApplication.activeModalWidget() is None
-                        and (is_win_handle or (is_child_widget and obj.window() is self))
-                    )
-                    if use_overlay:
-                        if self._dot_morph_timer.isActive():
-                            self._dot_morph_timer.stop()
-                        if not self.cursor_overlay.isVisible():
-                            self.cursor_overlay.show()
-                        self.cursor_overlay.raise_()
-                        self.cursor_overlay.set_pointer_state(disp_kind, pressed=pressed, local_pos=QPointF(local_pt), ang_q=ang_q)
-                        if not self._dot_blank or not self._dot_active:
-                            blank = QCursor(Qt.CursorShape.BlankCursor)
-                            if self._dot_active:
-                                QApplication.changeOverrideCursor(blank)
-                            else:
-                                QApplication.setOverrideCursor(blank)
-                                self._dot_active = True
-                            self._dot_blank = True
-                        self._dot_key = ("overlay", disp_kind)
-                    else:
-                        if self.cursor_overlay.isVisible():
-                            self.cursor_overlay.hide()
-                        self._apply_native_cursor_morph(disp_kind, ang_q=ang_q)
+                    # Drive hardware compositor cursor plane smoothly on both Wayland & X11
+                    # (zero floating software child widget invalidations over cards/labels/progress bar).
+                    self._apply_native_cursor_morph(disp_kind, ang_q=ang_q)
             elif et in (QEvent.Type.Leave, QEvent.Type.HoverLeave, QEvent.Type.WindowDeactivate) and (obj is self or obj is self.windowHandle()):
-                if hasattr(self, "cursor_overlay") and self.cursor_overlay.isVisible():
-                    self.cursor_overlay.hide()
                 if self._dot_morph_timer.isActive():
                     self._dot_morph_timer.stop()
                 if self._dot_active:
@@ -20934,12 +20853,24 @@ class OxygenMusic(QMainWindow):
             # 02 · Hover · Material Pill Halo (buttons, combos, cards, lyrics lines, list/table rows)
             if cur.isEnabled():
                 if (shape == Qt.CursorShape.PointingHandCursor
-                        or isinstance(cur, (QAbstractButton, QComboBox, MixCard, ArtistSpotCard, HomeHeroCard, TopResultCard))):
+                        or isinstance(cur, (QAbstractButton, QComboBox, MixCard, ArtistSpotCard,
+                                            HomeHeroCard, TopResultCard, DreamResumeBanner, QuickTile,
+                                            ChipBar, ServerStatusPill, DetailOrbButton))):
                     found_hover = True
                     break
-                if isinstance(cur, LyricsPanel) and getattr(cur, "hover_idx", -1) >= 0:
-                    found_hover = True
-                    break
+                if isinstance(cur, LyricsPanel):
+                    hi = getattr(cur, "hover_idx", -1)
+                    if hi < 0 and getattr(cur, "synced", False) and getattr(cur, "_block_rects", None) and gpos is not None:
+                        try:
+                            lpt = gpos if (w is cur) else (cur.mapFrom(w, gpos) if (w is not None and w.window() is cur.window()) else cur.mapFromGlobal(gpos))
+                            y_sc = QPointF(lpt) + QPointF(0.0, float(cur.scroll_y))
+                            if any(ts >= 0 and r.adjusted(0, -8, 0, 8).contains(y_sc) for r, ts, _t in cur._block_rects):
+                                hi = 0
+                        except Exception:
+                            pass
+                    if hi >= 0:
+                        found_hover = True
+                        break
                 if isinstance(cur, QAbstractItemView) and gpos is not None:
                     try:
                         # `gpos` may be widget-local (Wayland safe) when w is viewport/child, or global fallback
@@ -20987,19 +20918,9 @@ class OxygenMusic(QMainWindow):
         was_sync = (getattr(self, "_dot_last_extra", "normal") == "sync")
 
         w = QApplication.widgetAt(cur_pos)
-        local_pt = self.mapFromGlobal(cur_pos)
-        use_overlay = (
-            os.environ.get("QT_QPA_PLATFORM") != "offscreen"
-            and self.isVisible()
-            and self.rect().contains(local_pt)
-            and QApplication.activePopupWidget() is None
-            and QApplication.activeModalWidget() is None
-            and (w is None or w.window() is self)
-        )
-
-        if not force and not moved and not was_sync and self._dot_hover == self._dot_last_goal and self._dot_press in (0.0, 1.0) and use_overlay == self._dot_blank:
+        if not force and not moved and not was_sync and self._dot_hover == self._dot_last_goal:
             return
-        if moved or force or was_sync or (use_overlay != self._dot_blank):
+        if moved or force or was_sync:
             self._dot_last_pos = cur_pos
             self._dot_last_btn = pressed
             local_for_w = w.mapFromGlobal(cur_pos) if w is not None else cur_pos
@@ -21023,36 +20944,7 @@ class OxygenMusic(QMainWindow):
         ang_q = int((time.monotonic() * 26.0) % 24) if extra == "sync" else 0
         disp_kind = extra if extra != "normal" else ("hover" if self._dot_hover > 0.05 else "normal")
         self._dot_kind = "press" if pressed else disp_kind
-
-        if use_overlay and hasattr(self, "cursor_overlay"):
-            self.cursor_overlay.set_pointer_state(disp_kind, pressed=pressed, local_pos=QPointF(local_pt), ang_q=ang_q)
-            if not self.cursor_overlay.isVisible():
-                self.cursor_overlay.show()
-            self.cursor_overlay.raise_()
-            if not self._dot_blank or not self._dot_active:
-                blank = QCursor(Qt.CursorShape.BlankCursor)
-                if self._dot_active:
-                    QApplication.changeOverrideCursor(blank)
-                else:
-                    QApplication.setOverrideCursor(blank)
-                    self._dot_active = True
-                self._dot_blank = True
-            self._dot_key = ("overlay", disp_kind)
-            return
-
-        if hasattr(self, "cursor_overlay") and self.cursor_overlay.isVisible():
-            self.cursor_overlay.hide()
-        self._dot_blank = False
-        key = (extra, round(self._dot_hover * 4), round(self._dot_press * 4), 0, ang_q)
-        if key == self._dot_key and self._dot_active and not force:
-            return
-        self._dot_key = key
-        cur = dot_cursor(*key)
-        if self._dot_active:
-            QApplication.changeOverrideCursor(cur)
-        else:
-            QApplication.setOverrideCursor(cur)
-            self._dot_active = True
+        self._apply_native_cursor_morph(disp_kind, ang_q=ang_q, force=bool(force))
 
     def init_mpris(self):
         self.mpris_bridge = None
@@ -21161,7 +21053,7 @@ class OxygenMusic(QMainWindow):
             self.np_title_lbl.update()
             self.np_title_box.update()
             if hasattr(self, "stage") and self.stage.isVisible():
-                self.stage.repaint()
+                self.stage.update()
             if sub:
                 sfm = QFontMetrics(self.np_artist_lbl.font())
                 self.np_artist_lbl.setText(sfm.elidedText(sub, Qt.TextElideMode.ElideRight, nw))
