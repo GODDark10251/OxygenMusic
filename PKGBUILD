@@ -1,6 +1,6 @@
 # Maintainer: Chetham Gladwin <chethamgladwin@gmail.com>
 pkgname=oxygen-music
-pkgver=3.0.13
+pkgver=3.0.14
 pkgrel=1
 pkgdesc="Native Linux music player with ColorOS 17 Liquid Glass UI, built-in OxygenCloud server, synced lyrics, spatial visualizers, and HD MP3/FLAC streaming"
 arch=("any")
