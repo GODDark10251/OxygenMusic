@@ -144,7 +144,7 @@ UPDATE_CACHE_DIR = APP_DIR / "updates"
 MPRIS_ART_DIR = APP_DIR / "mpris_art"
 MPRIS_ART_DIR.mkdir(parents=True, exist_ok=True)
 
-APP_VERSION = "3.0.14"
+APP_VERSION = "3.0.15"
 GITHUB_REPO = "GODDark10251/OxygenMusic"
 
 
@@ -5295,105 +5295,68 @@ class PureVisualizerStage(QWidget):
             p_arr = np.convolve(np.pad(p_arr, 1, mode='edge'), k_sm, mode='valid')
 
         if style in ("wave", "aurora"):
-            # Deep, moody organic atmospheric mist wave silhouettes rising across lower ~35% behind lyrics.
-            # Zero stick bars, zero white dots, zero sharp bright outlines; low-res feathered QPixmap upscale for silky blur.
-            n_w = 40
-            u_w = np.linspace(0.0, 1.0, n_w, dtype=np.float32)
-            # Smooth sub-bass / bass / low-mid fluid contour driven heavily by temporal lerp damping
-            raw_spec = np.clip(self.current_heights * max(0.75, float(self.viz_gain) * 0.52 + 0.36), 0.0, 1.15)
-            nf_a = np.clip(np.abs(2.0 * u_w - 1.0), 0.0, 1.0)
-            grid_x = np.linspace(0.0, 1.0, len(raw_spec), dtype=np.float32)
-            h_base = np.interp(nf_a, grid_x, raw_spec).astype(np.float32)
-            for _ in range(7):
-                hl = np.empty_like(h_base); hl[0] = h_base[0]; hl[1:] = h_base[:-1]
-                hr = np.empty_like(h_base); hr[-1] = h_base[-1]; hr[:-1] = h_base[1:]
-                h_base = 0.25 * hl + 0.50 * h_base + 0.25 * hr
+            # Full-stage, non-mirrored organic atmospheric mist clouds matching recording_2026-12-19_18.00.23.mp4.
+            # Keeps full original stage size (0..w, 0..h) with zero half-mirroring/duplication,
+            # zero stick bars, zero white dots, zero sharp ridge contours, locked strictly to the song palette.
+            wf, hf = float(w), float(h)
+            dim = max(wf, hf)
+            raw_h = np.clip(self.current_heights * max(0.70, float(self.viz_gain) * 0.48 + 0.34), 0.0, 1.15)
+            nb = max(1, len(raw_h))
+            # Distinct non-mirrored frequency bands across the real spectrum (left -> right, never duplicated in half)
+            s_sub = float(np.mean(raw_h[:max(1, nb // 6)]))
+            s_bass = float(np.mean(raw_h[max(1, nb // 6):max(2, nb // 3)]))
+            s_lowm = float(np.mean(raw_h[max(2, nb // 3):max(3, nb // 2)]))
+            s_mid = float(np.mean(raw_h[max(3, nb // 2):max(4, (nb * 3) // 4)]))
+            s_high = float(np.mean(raw_h[max(4, (nb * 3) // 4):]))
+            e_all = float(min(1.0, self._e_energy * 1.15 + self._beat_pulse * 0.22))
+            p_drive = (0.34 + 0.66 * e_all) if self.playing else 0.24
 
-            bass_drv = float(min(1.0, self._e_bass * 1.15 + self._beat_pulse * 0.24))
-            mid_drv = float(min(1.0, self._e_mid * 1.05 + self._e_energy * 0.35))
-            active_env = (0.30 + 0.70 * bass_drv) if self.playing else 0.14
-            edge_env = (0.32 + 0.68 * (np.sin(u_w * math.pi) ** 0.55)).astype(np.float32)
-
-            ph = float(self.spatial_phase)
-            # 4 distinct, calm overlapping atmospheric silk hills (back -> front)
-            layers_def = (
-                (0.36, 0.24, 0.09, 0.02, 2.2, -0.35, 0.0,  0.11 if dark_mode else 0.08, 0.62),
-                (0.30, 0.20, 0.11, 0.03, 2.7,  0.42, 1.35, 0.15 if dark_mode else 0.11, 0.74),
-                (0.24, 0.15, 0.13, 0.04, 3.2, -0.52, 2.60, 0.19 if dark_mode else 0.14, 0.88),
-                (0.17, 0.10, 0.14, 0.04, 2.4,  0.30, 4.10, 0.22 if dark_mode else 0.17, 1.00),
-            )
             tok_m = m3_tokens(dark_mode)
-            mist_col = tok_m["primary"] if (SETTINGS.get("dynamic_color", True) and self.tint is not None) else (self._bg_tint if self._bg_tint is not None else self._active_tint())
-            # Deepen crimson/warm mist slightly so dark-mode lyrics remain effortlessly crisp
-            mh_col = QColor(mist_col)
+            base_col = tok_m["primary"] if (SETTINGS.get("dynamic_color", True) and self.tint is not None) else (self._bg_tint if self._bg_tint is not None else self._active_tint())
+            # Keep exact locked hue; deepen luminance slightly so atmospheric mist stays rich behind crisp lyrics
+            mh_col = QColor(base_col)
             ch_h, ch_s, ch_v, _ = mh_col.getHsvF()
             if dark_mode and ch_h >= 0.0 and ch_s >= 0.14:
-                mh_col = QColor.fromHsvF(ch_h, min(0.86, max(0.45, ch_s * 0.96)), min(0.76, max(0.42, ch_v * 0.72)))
+                mist_deep = QColor.fromHsvF(ch_h, min(0.84, max(0.42, ch_s * 0.92)), min(0.72, max(0.38, ch_v * 0.68)))
+                mist_soft = QColor.fromHsvF(ch_h, min(0.68, max(0.28, ch_s * 0.72)), min(0.82, max(0.46, ch_v * 0.80)))
+            else:
+                mist_deep = QColor(mh_col)
+                mist_soft = QColor(mh_col)
 
-            # Render soft silk silhouettes at ~28% resolution for natural volumetric feathering at tiny CPU cost
-            band_h = max(84, int(round(float(h) * 0.42)))
-            mw = max(120, min(360, int(round(float(w) * 0.28))))
-            mh = max(64, min(180, int(round(float(band_h) * 0.34))))
-            mist_pm = QPixmap(mw, mh)
-            mist_pm.fill(Qt.GlobalColor.transparent)
-            mp = QPainter(mist_pm)
-            mp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            mp.setPen(Qt.PenStyle.NoPen)
-
-            # Soft deep ambient horizon pool at the very bottom
-            pool = QLinearGradient(0.0, 0.0, 0.0, float(mh))
-            p_top = QColor(mh_col); p_top.setAlpha(0)
-            p_bot = QColor(mh_col); p_bot.setAlpha(int((52 if dark_mode else 34) * (0.55 + 0.45 * active_env)))
-            pool.setColorAt(0.0, p_top)
-            pool.setColorAt(0.55, QColor(mh_col.red(), mh_col.green(), mh_col.blue(), int((14 if dark_mode else 10) * active_env)))
-            pool.setColorAt(1.0, p_bot)
-            mp.fillRect(0, 0, mw, mh, QBrush(pool))
-
-            mw_f = float(mw)
-            mh_f = float(mh)
-            for max_frac, base_frac, wave_a, idle_a, freq_k, spd_k, ph_off, alpha_f, bass_w in layers_def:
-                amp_lvl = (base_frac * active_env + wave_a * (bass_drv * bass_w + mid_drv * (1.0 - bass_w))) if self.playing else idle_a
-                sway = (0.72 + 0.28 * np.sin(u_w * math.pi * freq_k + ph * spd_k + ph_off))
-                crest = (amp_lvl * 0.58 + h_base * (max_frac * 0.85) * bass_w * (0.65 + 0.35 * active_env)) * sway * edge_env
-                if not self.playing:
-                    crest = (idle_a * (0.65 + 0.35 * np.sin(u_w * math.pi * freq_k + ph * 0.25 + ph_off))) * edge_env
-                pts = [
-                    QPointF(
-                        float(u_w[ki]) * mw_f,
-                        mh_f - min(mh_f * 0.90, max(3.0, float(crest[ki]) * (mh_f / max(0.32, 0.42)))),
-                    )
-                    for ki in range(n_w)
-                ]
-                fill = QPainterPath()
-                fill.moveTo(0.0, mh_f)
-                fill.lineTo(pts[0])
-                for k in range(1, len(pts)):
-                    mid_pt = QPointF((pts[k - 1].x() + pts[k].x()) * 0.5, (pts[k - 1].y() + pts[k].y()) * 0.5)
-                    fill.quadTo(pts[k - 1], mid_pt)
-                fill.lineTo(pts[-1])
-                fill.lineTo(mw_f, mh_f)
-                fill.closeSubpath()
-
-                # Soft upward fading gradient (0% at top crest -> layered volumetric mist near baseline)
-                peak_y = min(pt.y() for pt in pts)
-                lg = QLinearGradient(0.0, peak_y, 0.0, mh_f)
-                a_peak = int(255 * alpha_f * (0.85 if self.playing else 0.55))
-                a_mid = int(a_peak * 0.68)
-                a_low = int(a_peak * 0.16)
-                c0 = QColor(mh_col); c0.setAlpha(a_peak)
-                c1 = QColor(mh_col); c1.setAlpha(a_mid)
-                c2 = QColor(mh_col); c2.setAlpha(a_low)
-                lg.setColorAt(0.0, QColor(mh_col.red(), mh_col.green(), mh_col.blue(), 0))
-                lg.setColorAt(0.18, c0)
-                lg.setColorAt(0.62, c1)
-                lg.setColorAt(1.0, c2)
-                mp.setBrush(QBrush(lg))
-                mp.drawPath(fill)
-            mp.end()
-
+            ph = float(self.spatial_phase)
+            # 5 full-size asymmetric drifting radial mist plumes across the entire stage (native resolution, zero blur lag, zero seam)
+            plumes = (
+                # (cx_frac, cy_frac, rad_frac, col, base_a, energy_val, drift_x, drift_y, speed, phase_off)
+                (0.20, 0.40, 0.56, mist_deep, 68 if dark_mode else 36, s_sub * 0.6 + e_all * 0.4,  0.040, 0.045, 0.34, 0.00),
+                (0.72, 0.78, 0.54, mist_deep, 88 if dark_mode else 44, s_bass * 0.7 + e_all * 0.3, 0.065, 0.055, 0.44, 1.40),
+                (0.80, 0.22, 0.46, mist_soft, 56 if dark_mode else 30, s_high * 0.7 + s_mid * 0.3, 0.058, 0.050, 0.38, 2.75),
+                (0.56, 0.46, 0.42, mist_deep, 54 if dark_mode else 28, s_mid * 0.65 + s_lowm * 0.35, 0.055, 0.058, 0.48, 4.10),
+                (0.90, 0.58, 0.40, mist_soft, 62 if dark_mode else 32, s_lowm * 0.6 + s_bass * 0.4, 0.045, 0.052, 0.40, 5.20),
+            )
             painter.save()
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-            painter.drawPixmap(QRectF(0.0, float(h) - float(band_h), float(w), float(band_h)), mist_pm, QRectF(0.0, 0.0, mw_f, mh_f))
+            painter.setPen(Qt.PenStyle.NoPen)
+            for cx_f, cy_f, rad_f, pcol, ba, ev, dx, dy, spd, poff in plumes:
+                cx_p = (cx_f + dx * math.sin(ph * spd + poff)) * wf
+                cy_p = (cy_f + dy * math.cos(ph * spd * 0.85 + poff * 1.3)) * hf
+                r_p = dim * rad_f * (0.88 + 0.20 * (ev if self.playing else 0.0))
+                alpha_p = int(max(0, min(255, ba * (0.55 + 0.85 * ev if self.playing else 0.40) * (0.65 + 0.35 * p_drive))))
+                rg = QRadialGradient(QPointF(cx_p, cy_p), r_p)
+                c_in = QColor(pcol); c_in.setAlpha(alpha_p)
+                c_mid = QColor(pcol); c_mid.setAlpha(int(alpha_p * 0.42))
+                c_out = QColor(pcol); c_out.setAlpha(0)
+                rg.setColorAt(0.0, c_in)
+                rg.setColorAt(0.46, c_mid)
+                rg.setColorAt(1.0, c_out)
+                painter.setBrush(QBrush(rg))
+                painter.drawRect(QRectF(0.0, 0.0, wf, hf))
+
+            # Seamless full-width bottom atmospheric rise (no polygon seam, no mirroring)
+            floor_g = QLinearGradient(0.0, hf * 0.48, 0.0, hf)
+            fa = int((42 if dark_mode else 24) * (0.42 + 0.58 * p_drive) * (0.65 + 0.35 * float(np.mean(raw_h))))
+            floor_g.setColorAt(0.0, QColor(mist_deep.red(), mist_deep.green(), mist_deep.blue(), 0))
+            floor_g.setColorAt(1.0, QColor(mist_deep.red(), mist_deep.green(), mist_deep.blue(), fa))
+            painter.setBrush(QBrush(floor_g))
+            painter.drawRect(QRectF(0.0, hf * 0.48, wf, hf * 0.52))
             painter.restore()
             return
 
@@ -5757,12 +5720,7 @@ class WavyProgressBar(Fluid120HzProgressBar):
             self._wave_phase = (self._wave_phase + dt * 1.65) % math.tau
             dirty = True
         else:
-            if self.capsule:
-                amp_goal = 2.6 + 0.5 * self.hover_t
-            elif self.mini_wave:
-                amp_goal = 1.8 + 0.4 * self.hover_t
-            else:
-                amp_goal = 0.0
+            amp_goal = 0.0
         amp_k = 1.0 - math.exp(-dt * (10.0 if amp_goal > 0.0 else 8.0))
         if abs(amp_goal - self._wave_amp) > 0.015:
             self._wave_amp += (amp_goal - self._wave_amp) * amp_k
@@ -5841,29 +5799,31 @@ class WavyProgressBar(Fluid120HzProgressBar):
         left_end = max(pad, cur_x - gap)
         played_w = left_end - pad
         if played_w > 2.0:
+            amp = self._wave_amp if self._wave_amp > 0.03 else 0.0
             if self.capsule:
-                amp = self._wave_amp if self._wave_amp > 0.05 else (3.3 if self.is_playing else 2.1)
                 amp = min(3.8, amp * 0.68)
                 wl = 42.0
             elif self.mini_wave:
-                amp = self._wave_amp if self._wave_amp > 0.05 else (2.4 if self.is_playing else 1.4)
                 amp = min(3.0, amp * 0.72)
                 wl = 40.0
             else:
-                amp = self._wave_amp if self._wave_amp > 0.05 else (2.2 if self.is_playing else 0.0)
+                amp = min(2.6, amp)
                 wl = 38.0
-            phase = self._wave_phase
-
-            def _wave_y(px_val: float) -> float:
-                d_edge = min(px_val - pad, left_end - px_val)
-                taper = 0.5 * (1.0 - math.cos(min(1.0, max(0.0, d_edge) / 14.0) * math.pi))
-                return cy + amp * taper * math.sin(((px_val - pad) / wl) * math.tau - phase)
-
-            left_p = self._build_wave_path(pad, left_end, _wave_y)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(wave_col, (3.4 if self.capsule else 2.8) + 0.5 * ht,
                                 Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-            painter.drawPath(left_p)
+            if amp <= 0.05:
+                painter.drawLine(QPointF(pad, cy), QPointF(left_end, cy))
+            else:
+                phase = self._wave_phase
+
+                def _wave_y(px_val: float) -> float:
+                    d_edge = min(px_val - pad, left_end - px_val)
+                    taper = 0.5 * (1.0 - math.cos(min(1.0, max(0.0, d_edge) / 14.0) * math.pi))
+                    return cy + amp * taper * math.sin(((px_val - pad) / wl) * math.tau - phase)
+
+                left_p = self._build_wave_path(pad, left_end, _wave_y)
+                painter.drawPath(left_p)
 
         # Clean vertical rounded pill thumb (no harsh outline or neon halo)
         bar_w = (3.8 if self.capsule else 3.4) + 0.7 * ht
