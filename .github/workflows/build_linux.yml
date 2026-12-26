@@ -67,14 +67,33 @@ jobs:
 
           # 2. Universal Linux AppImage
           mkdir -p AppDir/usr/bin AppDir/usr/share/applications \
-                   AppDir/usr/share/icons/hicolor/scalable/apps AppDir/usr/share/metainfo
+                   AppDir/usr/share/icons/hicolor/scalable/apps \
+                   AppDir/usr/share/icons/hicolor/256x256/apps AppDir/usr/share/metainfo
           install -Dm755 dist/OxygenMusic AppDir/usr/bin/oxygenmusic
           install -Dm644 oxygenmusic.desktop AppDir/oxygenmusic.desktop
           install -Dm644 oxygenmusic.desktop AppDir/usr/share/applications/oxygenmusic.desktop
           install -Dm644 oxygenmusic.svg AppDir/oxygenmusic.svg
           install -Dm644 oxygenmusic.svg AppDir/usr/share/icons/hicolor/scalable/apps/oxygenmusic.svg
           install -Dm644 com.github.goddark10251.OxygenMusic.metainfo.xml \
+            AppDir/usr/share/metainfo/oxygenmusic.appdata.xml
+          install -Dm644 com.github.goddark10251.OxygenMusic.metainfo.xml \
             AppDir/usr/share/metainfo/com.github.goddark10251.OxygenMusic.metainfo.xml
+          QT_QPA_PLATFORM=offscreen python3 - <<'PY'
+          import sys
+          from PyQt6.QtGui import QImage, QPainter
+          from PyQt6.QtSvg import QSvgRenderer
+          from PyQt6.QtWidgets import QApplication
+          app = QApplication(sys.argv)
+          r = QSvgRenderer("oxygenmusic.svg")
+          img = QImage(256, 256, QImage.Format.Format_ARGB32)
+          img.fill(0)
+          p = QPainter(img)
+          r.render(p)
+          p.end()
+          img.save("AppDir/.DirIcon", "PNG")
+          img.save("AppDir/oxygenmusic.png", "PNG")
+          img.save("AppDir/usr/share/icons/hicolor/256x256/apps/oxygenmusic.png", "PNG")
+          PY
           cat > AppDir/AppRun <<'EOF'
           #!/bin/sh
           HERE="$(dirname "$(readlink -f "$0")")"
