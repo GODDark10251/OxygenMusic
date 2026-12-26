@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>com.github.goddark10251.OxygenMusic</id>
+  <id>com.github.goddark10251.oxygenmusic</id>
   <name>OxygenMusic</name>
-  <summary>Liquid Glass desktop music player with 120 Hz visualizers, Dolby Atmos 3D DSP, and OxygenCloud server</summary>
+  <summary>Liquid Glass music player with visualizers and Dolby Atmos 3D</summary>
   <metadata_license>FSFAP</metadata_license>
   <project_license>MIT</project_license>
   <developer id="com.github.goddark10251">
@@ -27,7 +27,7 @@
   </description>
   <screenshots>
     <screenshot type="default">
-      <caption>Dark Liquid Glass Now Playing screen with Gaussian Mist plumes, wavy progress capsule, and synced lyrics</caption>
+      <caption>Dark Liquid Glass Now Playing screen with mist plumes and synced lyrics</caption>
       <image>https://raw.githubusercontent.com/GODDark10251/OxygenMusic/main/docs/assets/preview-now-playing-dark.png</image>
     </screenshot>
     <screenshot>

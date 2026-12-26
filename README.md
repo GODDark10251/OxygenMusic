@@ -67,7 +67,7 @@ makepkg -si
 ```
 
 ### Universal Linux (AppImage / Portable Source)
-- **GitHub CI builds ([build_linux.yml](.github/workflows/build_linux.yml)):** Generates `OxygenMusic-<version>-x86_64.AppImage` and portable `.tar.gz` with AppStream store metadata (`com.github.goddark10251.OxygenMusic.metainfo.xml`).
+- **GitHub CI builds ([build_linux.yml](.github/workflows/build_linux.yml)):** Generates `OxygenMusic-<version>-x86_64.AppImage` and portable `.tar.gz` with AppStream store metadata (`com.github.goddark10251.oxygenmusic.metainfo.xml`).
 - **Run from source (any distro with `python` 3.11+ & `ffmpeg` on `PATH`):**
 ```bash
 git clone https://github.com/GODDark10251/OxygenMusic.git

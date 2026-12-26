@@ -6,7 +6,7 @@ Everything below uses free, organic open-source distribution channels with copy-
 
 ## 1. GitHub Repository Setup (Highest Impact First)
 
-1. Push the updated repository files (`LICENSE`, `README.md`, `docs/`, `com.github.goddark10251.OxygenMusic.metainfo.xml`, `CONTRIBUTING.md`, `.github/`) to `main` on `GODDark10251/OxygenMusic`.
+1. Push the updated repository files (`LICENSE`, `README.md`, `docs/`, `com.github.goddark10251.oxygenmusic.metainfo.xml`, `CONTRIBUTING.md`, `.github/`) to `main` on `GODDark10251/OxygenMusic`.
 2. **Enable GitHub Pages (Free Hosting):**
    - Go to **Settings -> Pages -> Build and deployment** -> select **GitHub Actions** (uses [pages.yml](.github/workflows/pages.yml)) or **Deploy from a branch (`main` / `/docs`)**.
    - Live URL: `https://goddark10251.github.io/OxygenMusic/`
@@ -77,7 +77,7 @@ Open clean, single-line PRs (matching each repo's `CONTRIBUTING.md`) to:
 1. **`luong-komorebi/Awesome-Linux-Software`** (Audio -> Music Players)
 2. **`vinta/awesome-python`** / **`PyQt6` showcase lists**
 3. **AUR (`aur.archlinux.org/packages/oxygen-music`):** Publish the `PKGBUILD` pointing `source=("oxygen-music-$pkgver.tar.gz::https://github.com/GODDark10251/OxygenMusic/archive/refs/tags/v$pkgver.tar.gz")` and regenerate `.SRCINFO` with `makepkg --printsrcinfo > .SRCINFO` so Arch/CachyOS/Manjaro users can install in one command (`yay -S oxygen-music` / `paru -S oxygen-music`).
-4. **AppImageHub:** Once the tagged Linux workflow (`build_linux.yml`) attaches `OxygenMusic-v*-x86_64.AppImage` + `com.github.goddark10251.OxygenMusic.metainfo.xml`, submit to `AppImage/appimage.github.io`.
+4. **AppImageHub:** Once the tagged Linux workflow (`build_linux.yml`) attaches `OxygenMusic-v*-x86_64.AppImage` + `com.github.goddark10251.oxygenmusic.metainfo.xml`, submit to `AppImage/appimage.github.io`.
 
 ---
 

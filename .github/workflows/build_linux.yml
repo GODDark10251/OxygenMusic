@@ -43,7 +43,7 @@ jobs:
           cp dist/OxygenMusic "OxygenMusic-${VER}-Linux-x86_64/OxygenMusic"
           cp oxygenmusic.desktop "OxygenMusic-${VER}-Linux-x86_64/"
           cp oxygenmusic.svg "OxygenMusic-${VER}-Linux-x86_64/"
-          cp com.github.goddark10251.OxygenMusic.metainfo.xml "OxygenMusic-${VER}-Linux-x86_64/"
+          cp com.github.goddark10251.oxygenmusic.metainfo.xml "OxygenMusic-${VER}-Linux-x86_64/"
           cat > "OxygenMusic-${VER}-Linux-x86_64/install.sh" <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
@@ -56,8 +56,8 @@ jobs:
             > "$HOME/.local/share/applications/oxygenmusic.desktop"
           install -Dm644 "$DIR/oxygenmusic.svg" \
             "$HOME/.local/share/icons/hicolor/scalable/apps/oxygenmusic.svg"
-          install -Dm644 "$DIR/com.github.goddark10251.OxygenMusic.metainfo.xml" \
-            "$HOME/.local/share/metainfo/com.github.goddark10251.OxygenMusic.metainfo.xml"
+          install -Dm644 "$DIR/com.github.goddark10251.oxygenmusic.metainfo.xml" \
+            "$HOME/.local/share/metainfo/com.github.goddark10251.oxygenmusic.metainfo.xml"
           echo "Installed! Run 'oxygenmusic' (ensure ~/.local/bin is in PATH and ffmpeg is installed)."
           EOF
           chmod +x "OxygenMusic-${VER}-Linux-x86_64/install.sh"
@@ -70,14 +70,14 @@ jobs:
                    AppDir/usr/share/icons/hicolor/scalable/apps \
                    AppDir/usr/share/icons/hicolor/256x256/apps AppDir/usr/share/metainfo
           install -Dm755 dist/OxygenMusic AppDir/usr/bin/oxygenmusic
-          install -Dm644 oxygenmusic.desktop AppDir/oxygenmusic.desktop
-          install -Dm644 oxygenmusic.desktop AppDir/usr/share/applications/oxygenmusic.desktop
+          install -Dm644 oxygenmusic.desktop AppDir/com.github.goddark10251.oxygenmusic.desktop
+          install -Dm644 oxygenmusic.desktop AppDir/usr/share/applications/com.github.goddark10251.oxygenmusic.desktop
           install -Dm644 oxygenmusic.svg AppDir/oxygenmusic.svg
           install -Dm644 oxygenmusic.svg AppDir/usr/share/icons/hicolor/scalable/apps/oxygenmusic.svg
-          install -Dm644 com.github.goddark10251.OxygenMusic.metainfo.xml \
-            AppDir/usr/share/metainfo/oxygenmusic.appdata.xml
-          install -Dm644 com.github.goddark10251.OxygenMusic.metainfo.xml \
-            AppDir/usr/share/metainfo/com.github.goddark10251.OxygenMusic.metainfo.xml
+          mkdir -p AppDir/usr/share/metainfo
+          sed 's|oxygenmusic\.desktop|com.github.goddark10251.oxygenmusic.desktop|g' \
+            com.github.goddark10251.oxygenmusic.metainfo.xml \
+            > AppDir/usr/share/metainfo/com.github.goddark10251.oxygenmusic.metainfo.xml
           QT_QPA_PLATFORM=offscreen python3 - <<'PY'
           import sys
           from PyQt6.QtGui import QImage, QPainter
