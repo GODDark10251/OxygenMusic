@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OxygenMusic v3.0.18 — Free Liquid Glass Spatial Music Player</title>
+  <meta name="description" content="Free open-source PyQt6 music player featuring ColorOS 17 Liquid Glass UI, 120 Hz Mist & Spectrum Visualizers, Dolby Atmos 3D Spatial Audio, AI Studio Mastering, 10-Band EQ, Synced Lyrics, and built-in OxygenCloud LAN streaming." />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="OxygenMusic v3.0.18 — Free Liquid Glass Spatial Music Player" />
+  <meta property="og:description" content="120 Hz optical mist visualizers, Dolby Atmos 3D spatial DSP, AI audio mastering, dynamic cover-synced palettes, synced lyrics, and 320 kbps MP3/FLAC streaming — 100% free and open source." />
+  <meta property="og:image" content="https://goddark10251.github.io/OxygenMusic/assets/preview-now-playing-dark.png" />
+  <meta property="og:url" content="https://goddark10251.github.io/OxygenMusic/" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="OxygenMusic v3.0.18 — Spatial Music Player" />
+  <meta name="twitter:description" content="100% free open-source desktop music player with Liquid Glass optics, Dolby Atmos 3D, AI Enhance & 120 Hz visualizers." />
+  <meta name="twitter:image" content="https://goddark10251.github.io/OxygenMusic/assets/preview-now-playing-dark.png" />
+  <link rel="canonical" href="https://goddark10251.github.io/OxygenMusic/" />
+  <meta name="keywords" content="OxygenMusic, free music player, Linux music player, PyQt6 music player, Liquid Glass UI, Dolby Atmos spatial audio, music visualizer, 10-band equalizer, Subsonic client, lossless FLAC, Windows music player" />
+  <meta name="theme-color" content="#120f0d" />
+  <link rel="icon" type="image/svg+xml" href="assets/oxygenmusic.svg" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "OxygenMusic",
+    "softwareVersion": "3.0.18",
+    "applicationCategory": "MultimediaApplication",
+    "operatingSystem": "Linux, Arch Linux, Windows 10, Windows 11",
+    "description": "Free, open-source PyQt6 desktop music player featuring ColorOS 17 Liquid Glass UI, 120 Hz Mist & Spectrum Visualizers, Dolby Atmos 3D Spatial Audio, AI Mastering, 10-Band EQ, Synced Lyrics, and built-in OxygenCloud server.",
+    "url": "https://goddark10251.github.io/OxygenMusic/",
+    "downloadUrl": "https://github.com/GODDark10251/OxygenMusic/releases/tag/v3.0.18",
+    "license": "https://opensource.org/licenses/MIT",
+    "isAccessibleForFree": true,
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    },
+    "author": {
+      "@type": "Person",
+      "name": "Chetham Gladwin",
+      "url": "https://github.com/GODDark10251"
+    },
+    "featureList": [
+      "ColorOS 17 Liquid Glass Dark and Light themes (Ctrl+T)",
+      "120 Hz Optical Mist, Waves, Peaks, Bars, and Dots Visualizers",
+      "6-State Pixel Material 3 Cursor Morphing",
+      "Dolby Atmos Spatial 3D DSP (Music 3D, Binaural Headphones, Cinema Dome, Arena Hall)",
+      "Adaptive AI Audio Mastering (48 kHz SoXR upscaling) and 10-Band EQ",
+      "Built-in Subsonic-compatible OxygenCloud LAN server and Synced LRC Lyrics"
+    ],
+    "screenshot": [
+      "https://goddark10251.github.io/OxygenMusic/assets/preview-now-playing-dark.png",
+      "https://goddark10251.github.io/OxygenMusic/assets/preview-now-playing-light.png",
+      "https://goddark10251.github.io/OxygenMusic/assets/preview-home.png",
+      "https://goddark10251.github.io/OxygenMusic/assets/preview-settings-atmos.png"
+    ]
+  }
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="ambient-mesh" aria-hidden="true"></div>
+
+  <!-- Top Liquid Glass Navigation -->
+  <header class="topbar-wrap">
+    <nav class="topbar glass-capsule" aria-label="Main navigation">
+      <a href="#top" class="brand">
+        <img src="assets/oxygenmusic.svg" alt="OxygenMusic emblem" width="34" height="34" />
+        <span class="brand-text">OxygenMusic</span>
+        <span class="ver-pill">v3.0.18</span>
+      </a>
+
+      <div class="nav-links">
+        <a href="#playground">Live Effects Lab</a>
+        <a href="#features">All Effects</a>
+        <a href="#gallery">Screenshots</a>
+        <a href="#download">Free Download</a>
+      </div>
+
+      <div class="nav-actions">
+        <button type="button" id="themeToggle" class="icon-btn" title="Toggle Dark / Light theme (Ctrl+T)" aria-label="Toggle dark and light theme">
+          <span class="theme-icon" id="themeIcon">◐</span>
+          <span class="btn-label">Theme</span>
+        </button>
+        <a href="https://github.com/GODDark10251/OxygenMusic/releases/tag/v3.0.18" class="primary-pill" target="_blank" rel="noopener noreferrer">
+          Get v3.0.18 Free
+        </a>
+      </div>
+    </nav>
+  </header>
+
+  <main id="top">
+    <!-- Hero Section -->
+    <section class="hero container">
+      <div class="hero-copy">
+        <div class="eyebrow-row">
+          <span class="status-badge">100% Free &amp; Open Source · MIT</span>
+          <span class="status-badge subtle">Arch / Linux · Windows .exe · Python</span>
+        </div>
+        <h1>
+          Hear every layer. <br />
+          <span class="gradient-text">See every frequency.</span>
+        </h1>
+        <p class="hero-sub">
+          <strong>OxygenMusic v3.0.18</strong> pairs <strong>ColorOS 17 Liquid Glass</strong> optics and album-synced Material 3 palettes with <strong>120 Hz atmospheric mist visualizers</strong>, <strong>Dolby Atmos 3D spatial DSP</strong>, <strong>AI audio mastering</strong>, and built-in cloud streaming — free forever with zero ads or subscriptions.
+        </p>
+
+        <div class="cta-row">
+          <a href="#download" class="cta-primary">Download Free for Linux &amp; Windows</a>
+          <a href="#playground" class="cta-secondary">Try Effects Live Below ↓</a>
+          <a href="https://github.com/GODDark10251/OxygenMusic" class="cta-ghost" target="_blank" rel="noopener noreferrer">Star on GitHub ↗</a>
+        </div>
+
+        <div class="trust-pills" aria-label="Key capabilities">
+          <span>5 Visualizer Engines</span>
+          <span>4 Dolby Atmos 3D Stages</span>
+          <span>48 kHz AI Mastering</span>
+          <span>10-Band EQ</span>
+          <span>OxygenCloud LAN Server</span>
+        </div>
+      </div>
+
+      <!-- Interactive Live Effects Sandbox -->
+      <section id="playground" class="sandbox glass-panel" aria-label="Interactive OxygenMusic v3.0.18 effects simulator">
+        <div class="sandbox-head">
+          <div class="sandbox-title-group">
+            <span class="live-dot" id="liveDot"></span>
+            <span class="sandbox-label">Interactive v3.0.18 Effects Engine</span>
+            <span class="badge-mini" id="activeDspReadout">24-bit · 48 kHz · Atmos 3D · AI Studio</span>
+          </div>
+          <div class="sandbox-head-controls">
+            <button type="button" id="cursorFxBtn" class="mini-pill" title="Preview 6-state M3 cursor halo inside the player">
+              6-State Cursor: Off
+            </button>
+            <button type="button" id="audioToggleBtn" class="mini-pill accent" title="Enable synthesized spatial Web Audio tone">
+              Audio Preview: Muted
+            </button>
+          </div>
+        </div>
+
+        <div class="player-canvas-shell" id="playerStageShell">
+          <canvas id="vizCanvas" width="960" height="440" aria-label="Interactive audio-reactive visualizer preview"></canvas>
+
+          <div class="stage-overlay">
+            <div class="stage-top-bar">
+              <div class="track-pills">
+                <button type="button" class="track-chip is-active" data-track="0">Midnight Aurora</button>
+                <button type="button" class="track-chip" data-track="1">Crystal Horizon</button>
+                <button type="button" class="track-chip" data-track="2">Emerald Tide</button>
+                <button type="button" class="track-chip" data-track="3">Velvet Pulse</button>
+              </div>
+              <div class="dsp-badges">
+                <span class="dsp-pill" id="pillAtmos">DOLBY ATMOS · MUSIC 3D</span>
+                <span class="dsp-pill" id="pillAi">AI: STUDIO MASTER</span>
+              </div>
+            </div>
+
+            <div class="stage-center-grid">
+              <div class="cover-column">
+                <div class="vinyl-art" id="vinylArt" role="img" aria-label="Dynamic synced track artwork">
+                  <div class="vinyl-rings"></div>
+                  <div class="vinyl-hole"></div>
+                </div>
+                <div class="track-meta">
+                  <h2 id="trackTitle">Midnight Aurora (Spatial 3D)</h2>
+                  <p id="trackArtist">Anirudh Ravichander · Studio FLAC</p>
+                </div>
+
+                <!-- Wavy Progress Bar Capsule -->
+                <div class="wavy-row">
+                  <span class="time-txt" id="timeElapsed">1:14</span>
+                  <canvas id="wavyBarCanvas" width="320" height="34" aria-label="Wavy progress scrubber"></canvas>
+                  <span class="time-txt">3:42</span>
+                </div>
+
+                <!-- Transport Controls -->
+                <div class="transport-row">
+                  <button type="button" id="btnPrev" class="ctrl-btn" aria-label="Previous track">⏮</button>
+                  <button type="button" id="btnPlay" class="play-fab" aria-label="Play or pause simulation">❚❚</button>
+                  <button type="button" id="btnNext" class="ctrl-btn" aria-label="Next track">⏭</button>
+                </div>
+              </div>
+
+              <div class="lyrics-column" aria-live="polite">
+                <p class="lyric-line past" id="lyric0">Floating over liquid glass skies tonight</p>
+                <p class="lyric-line active" id="lyric1">Spatial reflections drifting overhead in 3D</p>
+                <p class="lyric-line upcoming" id="lyric2">Synced palette shifting with every drum hit</p>
+                <p class="lyric-line upcoming" id="lyric3">Zero jitter, pure 120 Hz velvet motion</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="morph-cursor" id="morphCursor" aria-hidden="true"></div>
+        </div>
+
+        <!-- Real v3.0.18 Effect Switcher Controls -->
+        <div class="controls-dock">
+          <div class="ctrl-group">
+            <span class="ctrl-label">Visualizer Style</span>
+            <div class="chip-set" id="vizStyleGroup">
+              <button type="button" class="chip is-active" data-style="aurora">Mist + Aurora</button>
+              <button type="button" class="chip" data-style="wave">Waves</button>
+              <button type="button" class="chip" data-style="peaks">Peaks</button>
+              <button type="button" class="chip" data-style="bars">Bars</button>
+              <button type="button" class="chip" data-style="dots">Dots</button>
+            </div>
+          </div>
+
+          <div class="ctrl-group">
+            <span class="ctrl-label">Color Mode</span>
+            <div class="chip-set" id="vizColorGroup">
+              <button type="button" class="chip is-active" data-color="sync">Music Sync</button>
+              <button type="button" class="chip" data-color="accent">Theme Accent</button>
+              <button type="button" class="chip" data-color="rainbow">Rainbow</button>
+              <button type="button" class="chip" data-color="mono">White / Mono</button>
+            </div>
+          </div>
+
+          <div class="ctrl-group">
+            <span class="ctrl-label">Dolby Atmos 3D</span>
+            <select id="atmosSelect" class="glass-select" aria-label="Dolby Atmos spatial profile">
+              <option value="music">Music Spatial 3D</option>
+              <option value="headphone">Headphone Binaural</option>
+              <option value="cinema">Cinema Dome Surround</option>
+              <option value="live">Arena Concert Hall</option>
+              <option value="off">Bypassed (Stereo)</option>
+            </select>
+          </div>
+
+          <div class="ctrl-group">
+            <span class="ctrl-label">AI Enhance</span>
+            <select id="aiSelect" class="glass-select" aria-label="AI audio mastering profile">
+              <option value="studio">AI Studio Master</option>
+              <option value="vocal">AI Vocal Clarity</option>
+              <option value="bass">AI Deep Punch</option>
+              <option value="hires">AI Hi-Res Upscale</option>
+              <option value="off">Off (Bit-Perfect)</option>
+            </select>
+          </div>
+
+          <div class="ctrl-group">
+            <span class="ctrl-label">10-Band EQ Preset</span>
+            <select id="eqSelect" class="glass-select" aria-label="10-band equalizer preset">
+              <option value="Flat">Flat</option>
+              <option value="Bass Boost">Bass Boost</option>
+              <option value="Phonk / 808" selected>Phonk / 808</option>
+              <option value="Late Night">Late Night</option>
+              <option value="Treble Boost">Treble Boost</option>
+              <option value="Vocal">Vocal</option>
+              <option value="Rock">Rock</option>
+              <option value="Pop">Pop</option>
+              <option value="Electronic">Electronic</option>
+              <option value="Acoustic">Acoustic</option>
+            </select>
+          </div>
+        </div>
+      </section>
+    </section>
+
+    <!-- Every Real Effect in OxygenMusic v3.0.18 -->
+    <section id="features" class="section container">
+      <div class="section-head">
+        <span class="section-tag">Every Effect Built Into v3.0.18</span>
+        <h2>Desktop Craftsmanship. Studio Acoustics. Free Forever.</h2>
+        <p>No paywalls, no accounts required to listen, and no compressed web wrapper — OxygenMusic runs natively on PyQt6 + FFmpeg.</p>
+      </div>
+
+      <div class="bento-grid">
+        <article class="bento-card glass-panel wide">
+          <div class="card-badge">Visual Engine</div>
+          <h3>ColorOS 17 Liquid Glass &amp; Dynamic Song Sync</h3>
+          <p>Translucent multi-layer panels, fluid sliding drawers, dark/light themes (<code>Ctrl+T</code>), seven accent presets, and strict per-track palette locking extracted from your album art and live audio spectrum without mid-song flicker.</p>
+          <div class="swatch-strip" aria-label="Official accent presets">
+            <span style="--sw:#f2b872">Peach</span>
+            <span style="--sw:#eb0029">Crimson</span>
+            <span style="--sw:#ff2d78">Rose</span>
+            <span style="--sw:#ff9f0a">Amber</span>
+            <span style="--sw:#16c47f">Emerald</span>
+            <span style="--sw:#0a84ff">Ocean</span>
+            <span style="--sw:#8e5cff">Violet</span>
+          </div>
+        </article>
+
+        <article class="bento-card glass-panel">
+          <div class="card-badge">120 Hz Canvas</div>
+          <h3>5 Optical Visualizers + BPM Pulse</h3>
+          <p>Switch cleanly between <strong>Mist + Thick Bars</strong> (Gaussian feathered atmospheric plumes), <strong>Waves</strong>, <strong>Peaks</strong>, <strong>Bars</strong>, and <strong>Dots</strong> with real-time onset BPM detection.</p>
+        </article>
+
+        <article class="bento-card glass-panel">
+          <div class="card-badge">Dolby Atmos DSP</div>
+          <h3>48 kHz 3D Spatial Soundstage</h3>
+          <p>Choose <strong>Music Spatial 3D</strong>, <strong>Headphone Binaural</strong> (Bauer HRTF crossfeed), <strong>Cinema Dome</strong>, or <strong>Arena Concert Hall</strong> with tunable width (<code>100–180%</code>), overhead air elevation, and psychoacoustic sub-bass.</p>
+        </article>
+
+        <article class="bento-card glass-panel">
+          <div class="card-badge">Neural Audio + EQ</div>
+          <h3>AI Audio Enhance &amp; 10-Band EQ</h3>
+          <p>Process live FFmpeg SoXR 48 kHz upscaling via <strong>AI Studio Master</strong>, <strong>Vocal Clarity</strong>, <strong>Deep Punch</strong>, and <strong>Hi-Res Upscale</strong> alongside a 31 Hz – 16 kHz 10-band EQ with 10 tuned presets.</p>
+        </article>
+
+        <article class="bento-card glass-panel">
+          <div class="card-badge">6-State Cursor</div>
+          <h3>Pixel Material 3 Cursor Morphing</h3>
+          <p>Context-aware Wayland and X11 pointer system morphing smoothly across <strong>Pointer</strong>, <strong>Squircle Halo</strong>, <strong>Playhead</strong>, <strong>Grip</strong>, <strong>I-Beam</strong>, and rotating <strong>Sync Arc</strong> states.</p>
+        </article>
+
+        <article class="bento-card glass-panel wide">
+          <div class="card-badge">Cloud · Lyrics · Linux</div>
+          <h3>OxygenCloud Server, Time-Synced Lyrics &amp; 320 kbps / FLAC</h3>
+          <p>Stream or download free tracks from YouTube Music, JioSaavn, SoundCloud, and Internet Archive FLAC; serve your LAN with the built-in Subsonic-compatible <code>oxygencloud_server.py</code>; export Alexa ASK skills; broadcast metadata via MPRIS v2 D-Bus; and ask the AI assistant via <code>Ctrl+Space</code>.</p>
+        </article>
+      </div>
+    </section>
+
+    <!-- Real Captured v3.0.18 Screenshots -->
+    <section id="gallery" class="section container">
+      <div class="section-head">
+        <span class="section-tag">Real v3.0.18 Captures</span>
+        <h2>Captured Directly from OxygenMusic v3.0.18</h2>
+        <p>Click any screen to inspect the actual PyQt6 desktop UI running Dark Liquid Glass, Light Liquid Glass, Home Discover, and Dolby Atmos 3D Settings.</p>
+      </div>
+
+      <div class="gallery-grid">
+        <figure class="shot-card glass-panel" data-full="assets/preview-now-playing-dark.png" data-caption="Now Playing — Dark Liquid Glass, Gaussian Mist Waves, Wavy Scrubber & Synced Lyrics">
+          <img src="assets/preview-now-playing-dark.png" alt="OxygenMusic v3.0.18 Dark Now Playing screen with mist visualizer and synced lyrics" loading="lazy" />
+          <figcaption>
+            <strong>Dark Now Playing &amp; Mist Plumes</strong>
+            <span>Cover-synced warm palette, 24-bit AI Master badge &amp; wavy progress bar</span>
+          </figcaption>
+        </figure>
+
+        <figure class="shot-card glass-panel" data-full="assets/preview-now-playing-light.png" data-caption="Now Playing — Light Liquid Glass (Ctrl+T), Peaks Spectrum Bars & Sapphires Palette">
+          <img src="assets/preview-now-playing-light.png" alt="OxygenMusic v3.0.18 Light Liquid Glass screen with spectrum peaks visualizer" loading="lazy" />
+          <figcaption>
+            <strong>Light Liquid Glass &amp; Peaks Bars</strong>
+            <span>Full theme invert via Ctrl+T with 96-band peak caps reacting live</span>
+          </figcaption>
+        </figure>
+
+        <figure class="shot-card glass-panel" data-full="assets/preview-home.png" data-caption="Home & Library — Resume Hero Banner, Recently Played, Liked Songs & Curated Mixes">
+          <img src="assets/preview-home.png" alt="OxygenMusic v3.0.18 Home screen with library sidebar and mixes" loading="lazy" />
+          <figcaption>
+            <strong>Home &amp; Unified Library Rail</strong>
+            <span>Collapsible offline/cloud library, fast search (Ctrl+K) &amp; curated mixes</span>
+          </figcaption>
+        </figure>
+
+        <figure class="shot-card glass-panel" data-full="assets/preview-settings-atmos.png" data-caption="Settings — Dolby Atmos 3D Spatial Soundstage, AI Enhance, 10-Band EQ & Visualizer Studio">
+          <img src="assets/preview-settings-atmos.png" alt="OxygenMusic v3.0.18 Dolby Atmos Spatial Audio settings panel" loading="lazy" />
+          <figcaption>
+            <strong>Dolby Atmos 3D &amp; Audio Studio</strong>
+            <span>Configure spatial width, 3D elevation, AI profiles, EQ &amp; auto-updates</span>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <!-- Free Download & Install Section -->
+    <section id="download" class="section container">
+      <div class="download-banner glass-panel">
+        <div class="section-head compact">
+          <span class="section-tag">Zero Cost · Open Source</span>
+          <h2>Install OxygenMusic v3.0.18 Free</h2>
+          <p>Native support for Arch Linux / CachyOS, any Linux distro with Python 3.11+ &amp; FFmpeg, plus pre-built Windows binaries.</p>
+        </div>
+
+        <div class="install-grid">
+          <div class="install-card">
+            <h3>Arch Linux / CachyOS</h3>
+            <p>Includes desktop integration, MPRIS D-Bus, and <code>oxyupdate</code>.</p>
+            <pre><code id="cmdArch">git clone https://github.com/GODDark10251/OxygenMusic.git
+cd OxygenMusic &amp;&amp; makepkg -si</code></pre>
+            <button type="button" class="copy-btn" data-copy="cmdArch">Copy Arch Install</button>
+          </div>
+
+          <div class="install-card">
+            <h3>Universal Linux (AppImage / Source)</h3>
+            <p>Requires Python, PyQt6, NumPy, SciPy, yt-dlp, Mutagen &amp; FFmpeg, or build a portable AppImage via CI.</p>
+            <pre><code id="cmdSrc">git clone https://github.com/GODDark10251/OxygenMusic.git
+cd OxygenMusic &amp;&amp; pip install -r requirements.txt
+python3 oxygen_music.py</code></pre>
+            <button type="button" class="copy-btn" data-copy="cmdSrc">Copy Source Run</button>
+          </div>
+
+          <div class="install-card">
+            <h3>Windows 10 / 11 (.exe)</h3>
+            <p>Pre-packaged release zip with bundled <code>ffmpeg.exe</code> &amp; <code>ffprobe.exe</code>.</p>
+            <div class="win-links">
+              <a href="https://github.com/GODDark10251/OxygenMusic/releases/download/v3.0.18/OxygenMusic-v3.0.18-Windows.zip" class="primary-pill" target="_blank" rel="noopener noreferrer">Download Windows Zip</a>
+              <a href="https://github.com/GODDark10251/OxygenMusic/releases/download/v3.0.18/OxygenMusic.exe" class="secondary-pill" target="_blank" rel="noopener noreferrer">Standalone .exe</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Ready-to-Share Free Promo Copy Kit -->
+    <section id="share" class="section container">
+      <div class="share-box glass-panel">
+        <div>
+          <span class="section-tag">Share &amp; Populate Worldwide Free</span>
+          <h3>One-Click Launch Post Ready for Reddit, HN, Discord &amp; X</h3>
+          <p id="promoSnippet" class="promo-quote">OxygenMusic v3.0.18 is a 100% free, open-source PyQt6 desktop player featuring ColorOS 17 Liquid Glass optics, 120 Hz Mist/Aurora visualizers, Dolby Atmos 3D Spatial Audio, AI Mastering (48 kHz SoXR), 10-band EQ, synced lyrics, and a built-in Subsonic cloud server: https://github.com/GODDark10251/OxygenMusic</p>
+        </div>
+        <div class="share-actions">
+          <button type="button" class="primary-pill" id="nativeShareBtn">Share App</button>
+          <button type="button" class="secondary-pill" id="copyPromoBtn">Copy Blurb</button>
+          <a href="https://twitter.com/intent/tweet?text=Check%20out%20OxygenMusic%20v3.0.18%20%E2%80%94%20a%20free%20open-source%20PyQt6%20music%20player%20with%20Liquid%20Glass%20UI%2C%20120%20Hz%20Mist%20visualizers%2C%20Dolby%20Atmos%203D%20%26%20AI%20Mastering&amp;url=https%3A%2F%2Fgithub.com%2FGODDark10251%2FOxygenMusic" class="copy-btn" target="_blank" rel="noopener noreferrer">Post on X</a>
+          <a href="https://www.reddit.com/submit?url=https%3A%2F%2Fgithub.com%2FGODDark10251%2FOxygenMusic&amp;title=OxygenMusic%20v3.0.18%20%E2%80%94%20Free%20open-source%20Linux%20%26%20Windows%20music%20player%20with%20Liquid%20Glass%20UI%2C%20120%20Hz%20visualizers%20%26%20Dolby%20Atmos%203D%20DSP" class="copy-btn" target="_blank" rel="noopener noreferrer">Share on Reddit</a>
+          <a href="https://news.ycombinator.com/submitlink?u=https%3A%2F%2Fgithub.com%2FGODDark10251%2FOxygenMusic&amp;t=Show%20HN%3A%20OxygenMusic%20v3.0.18%20%E2%80%93%20Open-source%20PyQt6%20music%20player%20with%20120%20Hz%20visualizers%20and%20Dolby%20Atmos%203D" class="copy-btn" target="_blank" rel="noopener noreferrer">Show HN</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="container footer">
+    <p>
+      <strong>OxygenMusic v3.0.18</strong> · MIT License · Built by
+      <a href="https://github.com/GODDark10251/OxygenMusic" target="_blank" rel="noopener noreferrer">GODDark10251</a>
+    </p>
+    <p class="footer-note">Shortcuts inside the app: <code>Ctrl+T</code> Theme · <code>Ctrl+K</code> Search · <code>Ctrl+J</code> Queue · <code>Ctrl+,</code> Settings · <code>Ctrl+Space</code> AI Assistant</p>
+  </footer>
+
+  <!-- Screenshot Lightbox -->
+  <div id="lightbox" class="lightbox" hidden aria-modal="true" role="dialog" aria-label="Screenshot preview">
+    <button type="button" id="lightboxClose" class="lightbox-close" aria-label="Close preview">✕</button>
+    <img id="lightboxImg" src="" alt="" />
+    <p id="lightboxCaption"></p>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

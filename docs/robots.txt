@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://goddark10251.github.io/OxygenMusic/sitemap.xml

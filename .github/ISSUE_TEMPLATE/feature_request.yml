@@ -1,0 +1,12 @@
+name: Feature Request
+description: Suggest a new audio effect, visualizer, cloud backend, or platform enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Feature or Effect Idea
+      description: Describe the effect, streaming source, or UX improvement you would love to see in OxygenMusic.
+    validations:
+      required: true

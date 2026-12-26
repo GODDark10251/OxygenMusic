@@ -1,0 +1,29 @@
+name: Bug Report
+description: Report a playback, visualizer, Wayland/Windows UI, or OxygenCloud bug in OxygenMusic
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: OxygenMusic Version
+      placeholder: "v3.0.18"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform / Desktop Environment
+      options:
+        - Arch / CachyOS (Wayland - Hyprland/KDE/GNOME)
+        - Linux X11 / Other Distro
+        - Windows 10 / 11 (.exe)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear steps to reproduce the issue and any visual/audio details.
+    validations:
+      required: true

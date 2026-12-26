@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.github.goddark10251.OxygenMusic</id>
+  <name>OxygenMusic</name>
+  <summary>Liquid Glass desktop music player with 120 Hz visualizers, Dolby Atmos 3D DSP, and OxygenCloud server</summary>
+  <metadata_license>FSFAP</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="com.github.goddark10251">
+    <name>Chetham Gladwin</name>
+  </developer>
+  <launchable type="desktop-id">oxygenmusic.desktop</launchable>
+  <url type="homepage">https://goddark10251.github.io/OxygenMusic/</url>
+  <url type="vcs-browser">https://github.com/GODDark10251/OxygenMusic</url>
+  <url type="bugtracker">https://github.com/GODDark10251/OxygenMusic/issues</url>
+  <description>
+    <p>
+      OxygenMusic is a 100% free, open-source native Linux and Windows music player built with PyQt6 and FFmpeg.
+      It combines ColorOS 17 Liquid Glass surfaces and dynamic cover-synced Material 3 palettes with studio-grade visual and audio engines.
+    </p>
+    <ul>
+      <li>120 Hz optical visualizers (Mist + Aurora plumes, Waves, Peaks, Bars, Dots) with BPM onset detection</li>
+      <li>6-state Material 3 morphing cursor system with Wayland support</li>
+      <li>Dolby Atmos Spatial 3D DSP (Music 3D, Binaural Headphones, Cinema Dome, Arena Hall)</li>
+      <li>Adaptive AI Audio Mastering (48 kHz SoXR upscaling) and 10-Band Studio Equalizer</li>
+      <li>Time-synced LRC lyrics, MPRIS v2 D-Bus controls, 320 kbps MP3/FLAC streaming, and built-in OxygenCloud LAN server</li>
+    </ul>
+  </description>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Dark Liquid Glass Now Playing screen with Gaussian Mist plumes, wavy progress capsule, and synced lyrics</caption>
+      <image>https://raw.githubusercontent.com/GODDark10251/OxygenMusic/main/docs/assets/preview-now-playing-dark.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Light Liquid Glass theme with 96-band Peaks spectrum visualizer</caption>
+      <image>https://raw.githubusercontent.com/GODDark10251/OxygenMusic/main/docs/assets/preview-now-playing-light.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Home discovery view with unified library rail and curated mixes</caption>
+      <image>https://raw.githubusercontent.com/GODDark10251/OxygenMusic/main/docs/assets/preview-home.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Dolby Atmos 3D spatial soundstage settings</caption>
+      <image>https://raw.githubusercontent.com/GODDark10251/OxygenMusic/main/docs/assets/preview-settings-atmos.png</image>
+    </screenshot>
+  </screenshots>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Audio</category>
+    <category>Player</category>
+    <category>Music</category>
+  </categories>
+  <keywords>
+    <keyword>music</keyword>
+    <keyword>player</keyword>
+    <keyword>visualizer</keyword>
+    <keyword>equalizer</keyword>
+    <keyword>dolby atmos</keyword>
+    <keyword>subsonic</keyword>
+    <keyword>lyrics</keyword>
+    <keyword>flac</keyword>
+    <keyword>wayland</keyword>
+  </keywords>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="3.0.18" date="2026-12-19">
+      <description>
+        <p>Backing-store overlay stability fixes, pause wave snap, and hardware Wayland cursor morphing polish.</p>
+      </description>
+    </release>
+  </releases>
+</component>
